@@ -24,6 +24,14 @@ const createSchema = z.object({
   capacity: z.number().int().min(2).max(500).nullable().optional(),
   lookingFor: z.enum(LOOKING_FOR_VALUES).optional(),
   tags: z.array(z.string().trim().min(1).max(24)).max(5).optional(),
+  /** Server-minted key from /api/events/banner. Never a URL. */
+  bannerKey: z
+    .string()
+    .regex(/^event-banners\/[A-Za-z0-9_-]+\/[A-Za-z0-9-]+\.(jpg|jpeg|png|webp|avif)$/)
+    .optional()
+    .nullable(),
+  /** campus = my college only, metro = everywhere in the city. */
+  audience: z.enum(["campus", "metro"]).optional(),
 });
 
 export type CreateEventInput = z.infer<typeof createSchema>;
@@ -66,6 +74,11 @@ export async function createEvent(
     return fail("VALIDATION_FAILED", "Add the link people should join.");
   }
 
+  // A banner key is a claim about storage; only accept one under this user.
+  if (data.bannerKey && !data.bannerKey.startsWith(`event-banners/${userId}/`)) {
+    return fail("VALIDATION_FAILED", "That poster isn't yours. Upload it again.");
+  }
+
   const db = getDb();
   const [host] = await db
     .select({ collegeId: users.collegeId })
@@ -90,6 +103,8 @@ export async function createEvent(
       capacity: data.capacity ?? null,
       lookingFor: data.lookingFor ?? "anyone",
       tags: (data.tags ?? []).map((tag) => tag.toLowerCase()),
+      bannerKey: data.bannerKey ?? null,
+      audience: data.audience ?? "metro",
     })
     .returning({ id: events.id });
 

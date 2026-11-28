@@ -54,7 +54,8 @@ export function TabBar() {
   const active = pending ?? current;
 
   // A conversation is a full-screen room: the composer owns the bottom edge.
-  if (/^\/chat\/[^/]+$/.test(pathname)) return null;
+  // Anonymous chat is the same kind of room, so it hides the bar too.
+  if (/^\/(chat|anon)\/[^/]+$/.test(pathname)) return null;
 
   return (
     <nav

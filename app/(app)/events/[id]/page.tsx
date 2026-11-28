@@ -4,7 +4,13 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import type { Metadata } from "next";
 import { requireEligibleUser } from "@/lib/auth/session";
-import { eventDate, eventKind, lookingForLabel, seatsLabel } from "@/lib/events/meta";
+import {
+  eventDate,
+  eventKind,
+  eventWhen,
+  lookingForLabel,
+  seatsLabel,
+} from "@/lib/events/meta";
 import { getEvent } from "@/lib/events/queries";
 import { JoinButton } from "./join-button";
 
@@ -34,25 +40,57 @@ export default async function EventPage({ params }: { params: Promise<{ id: stri
   return (
     <div className="relative flex flex-1 flex-col">
       <div
-        className={`relative h-[180px] bg-gradient-to-br ${meta.gradient} px-4`}
+        className={`relative h-[240px] overflow-hidden bg-gradient-to-br ${meta.gradient} px-4`}
         style={{ paddingTop: "calc(0.75rem + var(--safe-top))" }}
       >
-        <span
-          aria-hidden
-          className="absolute -right-6 -bottom-10 text-[170px] leading-none opacity-25 select-none"
-        >
-          {meta.emoji}
-        </span>
+        {event.banner ? (
+          <Image
+            src={event.banner}
+            alt=""
+            fill
+            sizes="430px"
+            priority
+            className="object-cover"
+          />
+        ) : (
+          <span
+            aria-hidden
+            className="absolute -right-6 -bottom-10 text-[190px] leading-none opacity-25 select-none"
+          >
+            {meta.emoji}
+          </span>
+        )}
+        <div className="absolute inset-0 bg-gradient-to-t from-[var(--color-canvas)] via-black/30 to-black/25" />
+
         <Link
           href="/events"
           aria-label="Back to events"
-          className="tap relative grid size-10 place-items-center rounded-full bg-black/25 text-white backdrop-blur-md"
+          className="tap relative grid size-10 place-items-center rounded-full bg-black/35 text-white backdrop-blur-md"
         >
           <ArrowLeft size={20} aria-hidden />
         </Link>
-        <p className="relative mt-4 text-[11px] font-bold tracking-[0.18em] text-white/80 uppercase">
-          {meta.label} · {event.mode === "online" ? "Online" : "On campus"}
-        </p>
+
+        <div className="absolute inset-x-4 bottom-8">
+          <div className="flex items-center gap-1.5">
+            <span className="rounded-full bg-black/40 px-2.5 py-1 text-[9.5px] font-bold tracking-[0.12em] text-white uppercase backdrop-blur">
+              {meta.label}
+            </span>
+            <span className="rounded-full bg-black/40 px-2.5 py-1 text-[9.5px] font-bold tracking-wide text-white/85 uppercase backdrop-blur">
+              {event.audience === "campus" ? "My campus" : "Whole metro"}
+            </span>
+            <span className="flex items-center gap-1 rounded-full bg-black/40 px-2.5 py-1 text-[9.5px] font-semibold text-white/85 backdrop-blur">
+              {event.mode === "online" ? (
+                <Video size={10} aria-hidden />
+              ) : (
+                <MapPin size={10} aria-hidden />
+              )}
+              {event.mode === "online" ? "Online" : "On campus"}
+            </span>
+          </div>
+          <p className="mt-2 text-[11px] font-bold tracking-[0.14em] text-[var(--color-accent-soft)] uppercase">
+            {eventWhen(event.startsAt)}
+          </p>
+        </div>
       </div>
 
       <div className="relative -mt-6 flex flex-1 flex-col gap-5 rounded-t-[28px] bg-[var(--color-canvas)] px-4 pt-5 pb-[calc(var(--tabbar-height)+var(--safe-bottom)+5.5rem)]">

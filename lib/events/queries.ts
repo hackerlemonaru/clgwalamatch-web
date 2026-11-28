@@ -27,6 +27,8 @@ export type EventSummary = {
   capacity: number | null;
   lookingFor: string;
   tags: string[];
+  banner: string | null;
+  audience: string;
   going: number;
   joined: boolean;
   isMine: boolean;
@@ -55,6 +57,8 @@ function columns(viewerId: string) {
     capacity: events.capacity,
     lookingFor: events.lookingFor,
     tags: events.tags,
+    bannerKey: events.bannerKey,
+    audience: events.audience,
     going: sql<number>`(
       select count(*)::int from event_members em where em.event_id = ${events.id}
     )`,
@@ -83,6 +87,8 @@ function shape(
     capacity: number | null;
     lookingFor: string;
     tags: string[];
+    bannerKey: string | null;
+    audience: string;
     going: number;
     joined: boolean;
     hostId: string;
@@ -105,11 +111,24 @@ function shape(
     capacity: row.capacity,
     lookingFor: row.lookingFor,
     tags: row.tags ?? [],
+    banner: row.bannerKey
+      ? `/api/media/${row.bannerKey.split("/").map(encodeURIComponent).join("/")}`
+      : null,
+    audience: row.audience ?? "metro",
     going: Number(row.going ?? 0),
     joined: Boolean(row.joined),
     isMine: row.hostId === viewerId,
     host: { userId: row.hostId, name: row.hostName, photo: row.hostPhoto },
   };
+}
+
+/** A "my campus" post is invisible outside that college; metro posts travel. */
+function audienceFor(viewerId: string) {
+  return sql`(
+    ${events.audience} = 'metro'
+    or ${events.collegeId} is null
+    or ${events.collegeId} = (select u.college_id from users u where u.id = ${viewerId})
+  )`;
 }
 
 export async function listEvents(
@@ -124,6 +143,7 @@ export async function listEvents(
       and(
         // Keep events on screen until the evening they end, then let them go.
         gte(events.startsAt, sql`now() - interval '8 hours'`),
+        audienceFor(viewerId),
         options.kind ? eq(events.kind, options.kind) : undefined,
         options.mine
           ? sql`exists (
@@ -147,7 +167,7 @@ export async function getEvent(
     .select(columns(viewerId))
     .from(events)
     .innerJoin(users, eq(users.id, events.hostId))
-    .where(eq(events.id, id))
+    .where(and(eq(events.id, id), audienceFor(viewerId)))
     .limit(1);
 
   if (!row) return null;

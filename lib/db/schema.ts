@@ -283,6 +283,64 @@ export const messageHides = pgTable(
   (t) => [primaryKey({ columns: [t.messageId, t.userId] })],
 );
 
+// --- Anonymous chat ---------------------------------------------------------
+//
+// Two students who have never matched can talk without names or photos. The
+// pairing is a queue: whoever is waiting longest gets the next person. Nothing
+// here is shown to either side except a per-thread mask and a topic.
+
+export const anonQueue = pgTable("anon_queue", {
+  userId: text("user_id")
+    .primaryKey()
+    .references(() => users.id, { onDelete: "cascade" }),
+  /** Ice-breaker the waiting student picked; carried into the thread. */
+  topic: text("topic").notNull().default("anything"),
+  joinedAt: timestamp("joined_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const anonThreads = pgTable(
+  "anon_threads",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    /** Always the lexicographically smaller user id. */
+    userA: text("user_a")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    userB: text("user_b")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    topic: text("topic").notNull().default("anything"),
+    /** active | ended */
+    status: text("status").notNull().default("active"),
+    endedBy: text("ended_by").references(() => users.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+  },
+  (t) => [
+    check("anon_threads_ordered_pair_check", sql`${t.userA} < ${t.userB}`),
+    check("anon_threads_no_self_check", sql`${t.userA} <> ${t.userB}`),
+    index("anon_threads_user_a_idx").on(t.userA, t.createdAt),
+    index("anon_threads_user_b_idx").on(t.userB, t.createdAt),
+  ],
+);
+
+export const anonMessages = pgTable(
+  "anon_messages",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    threadId: uuid("thread_id")
+      .notNull()
+      .references(() => anonThreads.id, { onDelete: "cascade" }),
+    sender: text("sender")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    body: varchar("body", { length: 1000 }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    readAt: timestamp("read_at", { withTimezone: true }),
+  },
+  (t) => [index("anon_messages_thread_created_idx").on(t.threadId, t.createdAt)],
+);
+
 /** Per-user, per-conversation notification mute. */
 export const mutes = pgTable(
   "mutes",
@@ -400,6 +458,10 @@ export const events = pgTable(
     startsAt: timestamp("starts_at", { withTimezone: true }).notNull(),
     endsAt: timestamp("ends_at", { withTimezone: true }),
     capacity: smallint("capacity"),
+    /** Wide poster image: bucket key, served through /api/media. */
+    bannerKey: text("banner_key"),
+    /** campus | metro — how far the post should travel. */
+    audience: text("audience").notNull().default("metro"),
     /** team | members | anyone — what the host is actually looking for. */
     lookingFor: text("looking_for").notNull().default("anyone"),
     tags: jsonb("tags")
@@ -445,4 +507,6 @@ export type Like = typeof likes.$inferSelect;
 export type Pass = typeof passes.$inferSelect;
 export type Match = typeof matches.$inferSelect;
 export type Message = typeof messages.$inferSelect;
+export type AnonThread = typeof anonThreads.$inferSelect;
+export type AnonMessage = typeof anonMessages.$inferSelect;
 export type Photo = typeof photos.$inferSelect;

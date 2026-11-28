@@ -1,0 +1,118 @@
+@import "tailwindcss";
+
+/*
+  clgwalamatch design tokens — Bible §5. Do not freelance the brand.
+  Accent is one hex in one CSS variable: swap --color-accent to rebrand.
+*/
+@theme {
+  --color-canvas: #121417;
+  --color-surface: #1b1e23;
+  --color-raised: #22262d;
+  --color-line: #2b3038;
+  --color-ink: #f4f6f8;
+  --color-muted: #9aa4b2;
+  --color-disabled: #5a6472;
+  --color-accent: #ff4d6d;
+  --color-success: #2ecc8f;
+  --color-warning: #f5a524;
+  --color-danger: #ff4d4d;
+
+  --radius-card: 16px;
+  --radius-sheet: 24px;
+
+  --font-sans:
+    ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
+    "Noto Sans", sans-serif;
+
+  --text-xs: 12px;
+  --text-sm: 14px;
+  --text-base: 16px;
+  --text-lg: 20px;
+  --text-xl: 28px;
+  --text-2xl: 40px;
+}
+
+@layer base {
+  :root {
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --tabbar-height: 60px;
+  }
+
+  html {
+    height: 100%;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    min-height: 100dvh;
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: var(--text-base);
+    line-height: 1.35;
+    -webkit-font-smoothing: antialiased;
+    overscroll-behavior-y: none;
+  }
+
+  h1,
+  h2,
+  h3 {
+    line-height: 1.2;
+    letter-spacing: -0.015em;
+    font-weight: 700;
+  }
+
+  ::selection {
+    background-color: color-mix(in oklab, var(--color-accent) 35%, transparent);
+  }
+
+  :focus-visible {
+    outline: 2px solid color-mix(in oklab, var(--color-accent) 60%, transparent);
+    outline-offset: 2px;
+  }
+
+  input,
+  textarea,
+  select,
+  button {
+    font: inherit;
+  }
+
+  /* Never let a mobile keyboard scroll-jack the shell. */
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+}
+
+@layer utilities {
+  .pt-safe {
+    padding-top: calc(1rem + var(--safe-top));
+  }
+
+  .pb-safe {
+    padding-bottom: calc(1rem + var(--safe-bottom));
+  }
+
+  .pb-tabbar {
+    padding-bottom: calc(var(--tabbar-height) + var(--safe-bottom) + 1rem);
+  }
+
+  .text-balance {
+    text-wrap: balance;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,0 +1,281 @@
+import { sql } from "drizzle-orm";
+import {
+  boolean,
+  check,
+  date,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  primaryKey,
+  smallint,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+  varchar,
+} from "drizzle-orm/pg-core";
+
+/**
+ * Shape of one profile prompt. Stored as jsonb on `profiles.prompts`.
+ * Order in the array is the display order.
+ */
+export type ProfilePrompt = {
+  question: string;
+  answer: string;
+};
+
+export const colleges = pgTable(
+  "colleges",
+  {
+    id: integer("id").primaryKey(),
+    name: text("name").notNull(),
+    city: text("city").notNull(),
+    state: text("state").notNull(),
+    metro: text("metro").notNull(),
+    verified: boolean("verified").notNull().default(true),
+    studentsApprox: integer("students_approx"),
+  },
+  (t) => [index("colleges_metro_idx").on(t.metro), index("colleges_name_idx").on(t.name)],
+);
+
+/**
+ * Canonical user row: it is both the product's `users` table and Better Auth's
+ * `user` model (mapped in lib/auth/server.ts). Better Auth owns credentials in
+ * `accounts`, so no password hash or google id is duplicated here.
+ */
+export const users = pgTable(
+  "users",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    name: text("name").notNull(),
+    email: text("email").notNull(),
+    emailVerified: boolean("email_verified").notNull().default(false),
+    image: text("image"),
+    /** Private. Used only to derive age and to enforce 18+. Never exposed. */
+    dob: date("dob", { mode: "string" }),
+    /** Set once the server has accepted an 18+ date of birth. */
+    ageVerifiedAt: timestamp("age_verified_at", { withTimezone: true }),
+    collegeId: integer("college_id").references(() => colleges.id, {
+      onDelete: "set null",
+    }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => new Date()),
+    /** DPDP soft-delete. Purged by cron; discovery excludes non-null. */
+    deletedAt: timestamp("deleted_at", { withTimezone: true }),
+  },
+  (t) => [
+    // Portable stand-in for citext: no extension required on any host.
+    uniqueIndex("users_email_lower_unique").on(sql`lower(${t.email})`),
+    index("users_college_id_idx").on(t.collegeId),
+    index("users_deleted_at_idx").on(t.deletedAt),
+  ],
+);
+
+// --- Better Auth tables (model names: session, account, verification) --------
+
+export const sessions = pgTable(
+  "sessions",
+  {
+    id: text("id").primaryKey(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    token: text("token").notNull(),
+    ipAddress: text("ip_address"),
+    userAgent: text("user_agent"),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("sessions_token_unique").on(t.token),
+    index("sessions_user_id_idx").on(t.userId),
+  ],
+);
+
+export const accounts = pgTable(
+  "accounts",
+  {
+    id: text("id").primaryKey(),
+    accountId: text("account_id").notNull(),
+    providerId: text("provider_id").notNull(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    accessToken: text("access_token"),
+    refreshToken: text("refresh_token"),
+    idToken: text("id_token"),
+    accessTokenExpiresAt: timestamp("access_token_expires_at", { withTimezone: true }),
+    refreshTokenExpiresAt: timestamp("refresh_token_expires_at", {
+      withTimezone: true,
+    }),
+    scope: text("scope"),
+    password: text("password"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("accounts_user_id_idx").on(t.userId)],
+);
+
+export const verifications = pgTable(
+  "verifications",
+  {
+    id: text("id").primaryKey(),
+    identifier: text("identifier").notNull(),
+    value: text("value").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("verifications_identifier_idx").on(t.identifier)],
+);
+
+// --- Product tables ---------------------------------------------------------
+
+export const profiles = pgTable("profiles", {
+  userId: text("user_id")
+    .primaryKey()
+    .references(() => users.id, { onDelete: "cascade" }),
+  year: smallint("year"),
+  branch: text("branch"),
+  heightCm: smallint("height_cm"),
+  prompts: jsonb("prompts")
+    .$type<ProfilePrompt[]>()
+    .notNull()
+    .default(sql`'[]'::jsonb`),
+  lookingFor: text("looking_for").notNull(),
+  bio: text("bio"),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow()
+    .$onUpdate(() => new Date()),
+});
+
+export const photos = pgTable(
+  "photos",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    r2Key: text("r2_key").notNull(),
+    ord: smallint("ord").notNull().default(0),
+    /** Moderation gate: only reviewed photos make a profile discoverable. */
+    reviewed: boolean("reviewed").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("photos_user_id_idx").on(t.userId),
+    index("photos_user_reviewed_idx").on(t.userId, t.reviewed),
+  ],
+);
+
+export const likes = pgTable(
+  "likes",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    fromUser: text("from_user")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    toUser: text("to_user")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    note: varchar("note", { length: 140 }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("likes_from_to_unique").on(t.fromUser, t.toUser),
+    check("likes_no_self_check", sql`${t.fromUser} <> ${t.toUser}`),
+    index("likes_from_user_idx").on(t.fromUser),
+    index("likes_to_user_idx").on(t.toUser),
+  ],
+);
+
+export const matches = pgTable(
+  "matches",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    /** Always the lexicographically smaller user id. */
+    userA: text("user_a")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    userB: text("user_b")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("matches_pair_unique").on(t.userA, t.userB),
+    check("matches_ordered_pair_check", sql`${t.userA} < ${t.userB}`),
+    index("matches_user_b_idx").on(t.userB),
+  ],
+);
+
+export const messages = pgTable(
+  "messages",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    matchId: uuid("match_id")
+      .notNull()
+      .references(() => matches.id, { onDelete: "cascade" }),
+    sender: text("sender")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    body: varchar("body", { length: 2000 }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    readAt: timestamp("read_at", { withTimezone: true }),
+  },
+  (t) => [index("messages_match_created_idx").on(t.matchId, t.createdAt)],
+);
+
+export const blocks = pgTable(
+  "blocks",
+  {
+    blocker: text("blocker")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    blocked: text("blocked")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.blocker, t.blocked] }),
+    check("blocks_no_self_check", sql`${t.blocker} <> ${t.blocked}`),
+    index("blocks_blocked_idx").on(t.blocked),
+  ],
+);
+
+export const reports = pgTable(
+  "reports",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    reporter: text("reporter")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    subject: text("subject")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    reason: text("reason").notNull(),
+    details: text("details"),
+    status: text("status").notNull().default("open"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("reports_status_created_idx").on(t.status, t.createdAt),
+    index("reports_subject_idx").on(t.subject),
+  ],
+);
+
+export type User = typeof users.$inferSelect;
+export type College = typeof colleges.$inferSelect;
+export type Profile = typeof profiles.$inferSelect;
+export type Like = typeof likes.$inferSelect;
+export type Match = typeof matches.$inferSelect;
+export type Message = typeof messages.$inferSelect;

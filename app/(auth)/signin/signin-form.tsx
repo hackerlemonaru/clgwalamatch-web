@@ -1,0 +1,112 @@
+"use client";
+
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useState, type FormEvent } from "react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { authClient } from "@/lib/auth/client";
+import { isErrorCode, WARM_COPY } from "@/lib/contracts/result";
+
+export function SigninForm({
+  next,
+  googleEnabled,
+}: {
+  next: string;
+  googleEnabled: boolean;
+}) {
+  const router = useRouter();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function onSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError(null);
+    const form = new FormData(event.currentTarget);
+    setPending(true);
+
+    const { error: authError } = await authClient.signIn.email({
+      email: String(form.get("email") ?? "").trim(),
+      password: String(form.get("password") ?? ""),
+    });
+
+    if (authError) {
+      setPending(false);
+      const code = String(authError.code ?? "");
+      setError(
+        isErrorCode(code)
+          ? WARM_COPY[code]
+          : "Email or password didn't match. Try again?",
+      );
+      return;
+    }
+
+    router.replace(next);
+    router.refresh();
+  }
+
+  return (
+    <div className="flex flex-col gap-6">
+      <header className="flex flex-col gap-2">
+        <h1 className="text-xl font-bold">Welcome back</h1>
+        <p className="text-muted text-sm">Log in and pick up where you left off.</p>
+      </header>
+
+      <form onSubmit={onSubmit} className="flex flex-col gap-4" noValidate>
+        <Input
+          name="email"
+          type="email"
+          inputMode="email"
+          label="Email"
+          autoComplete="email"
+          placeholder="you@college.edu"
+        />
+        <Input
+          name="password"
+          type="password"
+          label="Password"
+          autoComplete="current-password"
+        />
+
+        {error ? (
+          <p
+            role="alert"
+            className="bg-danger/10 text-danger rounded-xl px-4 py-3 text-sm"
+          >
+            {error}
+          </p>
+        ) : null}
+
+        <Button type="submit" fullWidth loading={pending}>
+          Log in
+        </Button>
+      </form>
+
+      {googleEnabled ? (
+        <Button
+          type="button"
+          variant="ghost"
+          fullWidth
+          onClick={async () => {
+            setPending(true);
+            await authClient.signIn.social({ provider: "google", callbackURL: next });
+            setPending(false);
+          }}
+          disabled={pending}
+        >
+          Continue with Google
+        </Button>
+      ) : null}
+
+      <p className="text-muted text-center text-sm">
+        New here?{" "}
+        <Link
+          href="/signup"
+          className="text-accent font-semibold underline-offset-4 hover:underline"
+        >
+          Create your profile
+        </Link>
+      </p>
+    </div>
+  );
+}

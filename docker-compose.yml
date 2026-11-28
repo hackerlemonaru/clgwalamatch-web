@@ -1,0 +1,35 @@
+# `docker compose up` on any $6 VPS: web + Postgres, no provider-specific parts.
+# Migrations run on start, so a fresh volume comes up correct.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: cwm
+      POSTGRES_PASSWORD: cwm
+      POSTGRES_DB: cwm
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cwm -d cwm"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  web:
+    build: .
+    environment:
+      APP_ORIGIN: ${APP_ORIGIN:-http://localhost:3000}
+      DATABASE_URL: postgres://cwm:cwm@db:5432/cwm
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?set BETTER_AUTH_SECRET in .env}
+      NODE_ENV: production
+    command: sh -c "pnpm db:migrate && pnpm db:seed && pnpm start"
+    ports:
+      - "3000:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:

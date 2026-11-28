@@ -2,17 +2,21 @@
 
 import { motion } from "framer-motion";
 import {
+  ArrowUpRight,
+  CalendarDays,
+  Check,
+  ChevronDown,
   ChevronRight,
   Cigarette,
   Dumbbell,
+  Gamepad2,
   GraduationCap,
   HelpCircle,
+  Home,
   LogOut,
   MapPin,
-  Martini,
   MoreHorizontal,
   PawPrint,
-  Pencil,
   Plus,
   Ruler,
   Shield,
@@ -20,9 +24,9 @@ import {
   ShieldOff,
   SlidersHorizontal,
   Sparkles,
+  Target,
   Trash2,
   Wine,
-  X,
 } from "lucide-react";
 import Image from "next/image";
 import Link from "next/link";
@@ -35,6 +39,7 @@ import { SelectField } from "@/components/ui/select-field";
 import { Sheet } from "@/components/ui/sheet";
 import { authClient } from "@/lib/auth/client";
 import { PROMPT_QUESTIONS, type ProfilePromptValue } from "@/lib/profile/prompts";
+import { promptAnswerError } from "@/lib/profile/prompt-validation";
 import type { BlockedPerson, OwnProfile, ProfilePulse } from "@/lib/social/queries";
 import { deleteAccount } from "@/server/actions/account";
 import { unblockUser } from "@/server/actions/discovery";
@@ -48,24 +53,13 @@ const INTENTS = [
 
 type Intent = (typeof INTENTS)[number]["value"];
 
-/** The shortlist campus profiles actually use; free text is allowed too. */
-const INTEREST_IDEAS = [
-  "Football",
-  "Cricket",
-  "Gym",
-  "Coffee",
-  "Anime",
-  "Music",
-  "Photography",
-  "Startups",
-  "Coding",
-  "Debate",
-  "Books",
-  "Travel",
-  "Gaming",
-  "Dance",
-  "Art",
-  "Volunteering",
+const LIVING_OPTIONS = ["Hostel", "PG", "Day scholar", "With family"] as const;
+const YEARS = [
+  { value: "1", label: "Year 1" },
+  { value: "2", label: "Year 2" },
+  { value: "3", label: "Year 3" },
+  { value: "4", label: "Year 4" },
+  { value: "5", label: "Passout" },
 ] as const;
 
 const LIFESTYLE: {
@@ -73,7 +67,6 @@ const LIFESTYLE: {
   label: string;
   options: string[];
   icon: typeof Wine;
-  /** "r, g, b" so each row can tint its own selection without new tokens. */
   hue: string;
 }[] = [
   {
@@ -106,6 +99,57 @@ const LIFESTYLE: {
   },
 ];
 
+const INTEREST_TILES = [
+  { label: "Cricket", icon: "🏏" },
+  { label: "Badminton", icon: "🏸" },
+  { label: "Music", icon: "🎧" },
+  { label: "Movies", icon: "🎬" },
+  { label: "Reading", icon: "📚" },
+  { label: "Coding", icon: "💻" },
+  { label: "Gym", icon: "🏋️" },
+  { label: "Travel", icon: "🧭" },
+  { label: "Food", icon: "🍜" },
+  { label: "Photography", icon: "📷" },
+  { label: "Art", icon: "🎨" },
+  { label: "Dance", icon: "💃" },
+  { label: "Chai", icon: "☕" },
+  { label: "Standup", icon: "🎤" },
+  { label: "Chess", icon: "♟️" },
+  { label: "Gaming", icon: "🎮" },
+] as const;
+
+const GAME_TILES = [
+  "Valorant",
+  "BGMI",
+  "FC Mobile",
+  "Chess",
+  "Ludo",
+  "Free Fire",
+  "COD Mobile",
+  "GTA SA",
+  "Elden Ring",
+] as const;
+
+type SheetKey =
+  | "living"
+  | "height"
+  | "course"
+  | "year"
+  | "connections"
+  | "hometown"
+  | "bio"
+  | "prompt"
+  | "interest"
+  | "games"
+  | null;
+
+function capitalise(name: string) {
+  return name
+    .split(" ")
+    .map((part) => (part ? part[0]!.toUpperCase() + part.slice(1) : part))
+    .join(" ");
+}
+
 export function ProfileEditor({
   profile,
   blocked,
@@ -120,77 +164,105 @@ export function ProfileEditor({
   const [bio, setBio] = useState(profile.bio ?? "");
   const [year, setYear] = useState(profile.year ? String(profile.year) : "");
   const [branch, setBranch] = useState(profile.branch ?? "");
-  const [height, setHeight] = useState(profile.heightCm ? String(profile.heightCm) : "");
+  const [height, setHeight] = useState<number | null>(profile.heightCm);
+  const [living, setLiving] = useState(profile.living ?? "");
   const [intent, setIntent] = useState<Intent>(profile.lookingFor as Intent);
   const [ageMin, setAgeMin] = useState(profile.ageMin);
   const [ageMax, setAgeMax] = useState(profile.ageMax);
-
   const [prompts, setPrompts] = useState<ProfilePromptValue[]>(profile.prompts);
   const [hometown, setHometown] = useState(profile.hometown ?? "");
   const [interests, setInterests] = useState<string[]>(profile.interests);
-  const [lifestyle, setLifestyle] = useState<Record<string, string>>(profile.lifestyle);
-  const [interestsOpen, setInterestsOpen] = useState(false);
-  const [newInterest, setNewInterest] = useState("");
+  const [games, setGames] = useState<string[]>(profile.games ?? []);
+  const [lifestyle, setLifestyle] = useState<Record<string, string>>(
+    profile.lifestyle ?? {},
+  );
 
-  const [saving, setSaving] = useState(false);
+  const [sheet, setSheet] = useState<SheetKey>(null);
+  const [promptIndex, setPromptIndex] = useState<number | null>(null);
+  const [newInterest, setNewInterest] = useState("");
+  const [addingInterest, setAddingInterest] = useState(false);
+
+  const [savedKey, setSavedKey] = useState<string | null>(null);
   const [status, setStatus] = useState<{ kind: "ok" | "error"; text: string } | null>(
     null,
   );
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [basicsOpen, setBasicsOpen] = useState(true);
+  const [lifestyleOpen, setLifestyleOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
-  const [promptsOpen, setPromptsOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const [blockedList, setBlockedList] = useState(blocked);
+  const [blockedList] = useState(blocked);
+  const [savingIntent, setSavingIntent] = useState(false);
 
-  const dirty =
-    bio !== (profile.bio ?? "") ||
-    year !== (profile.year ? String(profile.year) : "") ||
-    branch !== (profile.branch ?? "") ||
-    height !== (profile.heightCm ? String(profile.heightCm) : "") ||
-    intent !== (profile.lookingFor as Intent) ||
-    ageMin !== profile.ageMin ||
-    ageMax !== profile.ageMax ||
-    hometown !== (profile.hometown ?? "") ||
-    interests.join("|") !== profile.interests.join("|") ||
-    JSON.stringify(lifestyle) !== JSON.stringify(profile.lifestyle);
+  const cover = profile.photos[0]?.url ?? null;
+
+  function flashSaved(key: string) {
+    setSavedKey(key);
+    window.setTimeout(
+      () => setSavedKey((current) => (current === key ? null : current)),
+      1500,
+    );
+  }
+
+  async function saveField(key: string, patch: Parameters<typeof updateProfile>[0]) {
+    const result = await updateProfile(patch);
+    if (!result.ok) {
+      setStatus({ kind: "error", text: result.message });
+      return false;
+    }
+    setStatus(null);
+    flashSaved(key);
+    return true;
+  }
 
   const completeness = useMemo(() => {
     const checks = [
       profile.photos.length > 0,
-      Boolean(profile.bio),
-      profile.prompts.length >= 3,
-      Boolean(profile.year),
-      Boolean(profile.branch),
+      Boolean(bio.trim()),
+      prompts.length >= 3,
+      Boolean(year),
+      Boolean(branch.trim()),
       Boolean(profile.collegeName),
+      Boolean(hometown.trim()),
+      Boolean(height),
+      Boolean(living),
+      interests.length > 0,
     ];
     return Math.round((checks.filter(Boolean).length / checks.length) * 100);
-  }, [profile]);
+  }, [
+    profile.photos.length,
+    profile.collegeName,
+    bio,
+    prompts,
+    year,
+    branch,
+    hometown,
+    height,
+    living,
+    interests,
+  ]);
 
-  async function save() {
-    setSaving(true);
-    setStatus(null);
+  const nextStep = !profile.photos.length
+    ? "One clear photo does more than any other field here."
+    : prompts.length < 3
+      ? `Add ${3 - prompts.length} more prompt${3 - prompts.length === 1 ? "" : "s"} — they are what people reply to.`
+      : !bio.trim()
+        ? "Write one line that isn't your branch and year."
+        : !hometown.trim()
+          ? "Add your hometown: it gives people an easy first message."
+          : !height
+            ? "Height is optional, but it fills out your card."
+            : !living
+              ? "Hostel, PG or day scholar — one tap."
+              : !interests.length
+                ? "Pick a few interests so people have an opener."
+                : "Your profile is doing the work. Go reply to someone.";
 
-    const result = await updateProfile({
-      bio,
-      year: year ? Number(year) : null,
-      branch: branch || undefined,
-      heightCm: height ? Number(height) : null,
-      lookingFor: intent,
-      ageMin,
-      ageMax: Math.max(ageMax, ageMin),
-      hometown: hometown || null,
-      interests,
-      lifestyle,
-    });
-
-    setSaving(false);
-    if (!result.ok) {
-      setStatus({ kind: "error", text: result.message });
-      return;
-    }
-    setStatus({ kind: "ok", text: "Saved. Your deck uses this from the next card." });
-    router.refresh();
-  }
+  const basicsFilled = [year, branch, living, hometown, height].filter((value) =>
+    typeof value === "number" ? value > 0 : Boolean(value && String(value).trim()),
+  ).length;
+  const lifestyleFilled = Object.values(lifestyle).filter(Boolean).length;
 
   async function savePrompts(next: ProfilePromptValue[]) {
     const result = await updateProfile({ prompts: next });
@@ -199,12 +271,41 @@ export function ProfileEditor({
       return;
     }
     setPrompts(next);
-    setPromptsOpen(false);
+    setSheet(null);
+    setPromptIndex(null);
+    flashSaved("prompts");
     router.refresh();
   }
 
+  async function toggleInterest(label: string) {
+    const active = interests.includes(label);
+    if (!active && interests.length >= 8) return;
+    const next = active
+      ? interests.filter((item) => item !== label)
+      : [...interests, label];
+    setInterests(next);
+    await saveField("interests", { interests: next });
+  }
+
+  async function addInterest() {
+    const value = newInterest.trim().slice(0, 24);
+    if (!value || interests.length >= 8 || interests.includes(value)) return;
+    const next = [...interests, value];
+    setInterests(next);
+    setNewInterest("");
+    setAddingInterest(false);
+    await saveField("interests", { interests: next });
+  }
+
+  async function toggleGame(label: string) {
+    const active = games.includes(label);
+    if (!active && games.length >= 4) return;
+    const next = active ? games.filter((item) => item !== label) : [...games, label];
+    setGames(next);
+    await saveField("games", { games: next });
+  }
+
   async function unblock(userId: string) {
-    setBlockedList((current) => current.filter((person) => person.userId !== userId));
     await unblockUser({ targetId: userId });
     router.refresh();
   }
@@ -222,29 +323,12 @@ export function ProfileEditor({
     router.refresh();
   }
 
-  const cover = profile.photos[0]?.url ?? null;
-  const maxAge = Math.max(45, ageMax);
-  const yearOptions = [
-    { value: "", label: "Not saying" },
-    ...[1, 2, 3, 4, 5, 6].map((value) => ({
-      value: String(value),
-      label: `Year ${value}`,
-    })),
-  ];
-  const nextStep = !profile.photos.length
-    ? "One clear photo does more than any other field here."
-    : profile.prompts.length < 3
-      ? `Add ${3 - profile.prompts.length} more prompt${3 - profile.prompts.length === 1 ? "" : "s"} — they are what people reply to.`
-      : !profile.bio
-        ? "Write one line that isn't your branch and year."
-        : !profile.hometown
-          ? "Add your hometown: it gives people an easy first message."
-          : "Add a few interests and you're done.";
+  const yearLabel = year
+    ? (YEARS.find((item) => item.value === year)?.label ?? `Year ${year}`)
+    : null;
 
   return (
-    <div className="relative flex flex-col gap-3.5 px-3 pb-[calc(var(--tabbar-height)+var(--safe-bottom)+5.5rem)]">
-      {/* Full-bleed cover with the identity block overlapping it, the way a
-          profile header reads on Hinge or Instagram. No bar sitting on top. */}
+    <div className="relative flex flex-col gap-3.5 px-3">
       <section className="relative -mx-3 overflow-hidden">
         <BannerPicker
           initialUrl={profile.banner}
@@ -281,43 +365,96 @@ export function ProfileEditor({
           </button>
         </div>
 
-        <div className="relative -mt-16 px-4">
+        <div className="relative -mt-14 px-4">
           <div className="flex items-end gap-3">
-            <span className="relative size-[92px] shrink-0 overflow-hidden rounded-[30px] bg-[var(--color-raised)] ring-[3px] ring-[var(--color-canvas)]">
+            <button
+              type="button"
+              onClick={() => setPreviewOpen(true)}
+              className="tap relative size-[62px] shrink-0 overflow-hidden rounded-2xl bg-[var(--color-raised)] ring-[3px] ring-[var(--color-canvas)]"
+              aria-label="Preview your card"
+            >
               {cover ? (
                 <Image
                   src={cover}
                   alt={profile.name}
                   fill
-                  sizes="92px"
+                  sizes="62px"
                   className="object-cover"
                 />
-              ) : null}
-            </span>
-            <div className="mb-1.5 min-w-0 flex-1">
-              <h2 className="truncate text-[23px] leading-tight">{profile.name}</h2>
-              <p className="text-muted truncate text-[12px]">
+              ) : (
+                <span className="grid size-full place-items-center text-[18px] font-bold text-white/60">
+                  {profile.name.slice(0, 1)}
+                </span>
+              )}
+            </button>
+
+            <div className="mb-1 min-w-0 flex-1">
+              <h2 className="flex items-center gap-1.5 truncate text-[20px] leading-tight">
+                <span className="truncate">{capitalise(profile.name)}</span>
+                <ShieldCheck
+                  size={15}
+                  className="shrink-0 text-[var(--color-success)]"
+                  aria-label="Verified"
+                />
+              </h2>
+              <p className="text-muted flex items-center gap-1.5 truncate text-[11.5px]">
                 {profile.age ? `${profile.age} · ` : ""}
                 {profile.collegeName ?? "Add your college"}
+                <span className="bg-success/14 text-success shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-bold">
+                  18+
+                </span>
               </p>
             </div>
-            <span className="bg-success/14 text-success mb-2 flex shrink-0 items-center gap-1 rounded-full px-2 py-1 text-[10px] font-bold">
-              <ShieldCheck size={11} aria-hidden /> 18+
-            </span>
-          </div>
 
-          <div className="mt-3 flex flex-wrap gap-1.5">
-            {profile.branch ? <Pill>{profile.branch}</Pill> : null}
-            {profile.year ? <Pill>Year {profile.year}</Pill> : null}
-            {profile.heightCm ? (
-              <Pill>
-                <Ruler size={10} aria-hidden /> {profile.heightCm} cm
-              </Pill>
-            ) : null}
-            {profile.collegeCity ? <Pill>{profile.collegeCity}</Pill> : null}
+            <button
+              type="button"
+              onClick={() => setPreviewOpen(true)}
+              className="tap mb-1 flex shrink-0 items-center gap-0.5 rounded-full border border-white/12 bg-white/8 py-1.5 pr-1 pl-2.5 text-[10.5px] font-bold"
+            >
+              Preview <ChevronRight size={12} aria-hidden />
+            </button>
           </div>
         </div>
       </section>
+
+      {/* Icon + value chips. One bottom sheet per field, autosaved. */}
+      <div className="no-scrollbar -mx-3 flex gap-2 overflow-x-auto px-3 pb-1">
+        <Chip
+          icon={<Home size={11} aria-hidden />}
+          label="Living in"
+          value={living}
+          onClick={() => setSheet("living")}
+          saved={savedKey === "living"}
+        />
+        <Chip
+          icon={<Ruler size={11} aria-hidden />}
+          label="Height"
+          value={height ? `${height} cm` : ""}
+          onClick={() => setSheet("height")}
+          saved={savedKey === "height"}
+        />
+        <Chip
+          icon={<GraduationCap size={11} aria-hidden />}
+          label="Course"
+          value={branch}
+          onClick={() => setSheet("course")}
+          saved={savedKey === "branch"}
+        />
+        <Chip
+          icon={<CalendarDays size={11} aria-hidden />}
+          label="Year"
+          value={yearLabel ?? ""}
+          onClick={() => setSheet("year")}
+          saved={savedKey === "year"}
+        />
+        <Chip
+          icon={<Target size={11} aria-hidden />}
+          label="Connections"
+          value={INTENTS.find((item) => item.value === intent)?.label ?? ""}
+          onClick={() => setSheet("connections")}
+          saved={savedKey === "connections"}
+        />
+      </div>
 
       <section className="card flex flex-col gap-2.5 p-4">
         <div className="flex items-baseline justify-between">
@@ -326,295 +463,367 @@ export function ProfileEditor({
           </p>
           <p className="text-[13px] font-extrabold tabular-nums">{completeness}%</p>
         </div>
-        <div className="h-2 overflow-hidden rounded-full bg-white/8">
+        <div className="h-1.5 overflow-hidden rounded-full bg-white/8">
           <motion.div
             initial={{ width: 0 }}
             animate={{ width: `${completeness}%` }}
             transition={{ type: "spring", stiffness: 160, damping: 26 }}
-            className="accent-gradient h-full rounded-full shadow-[0_0_16px_-2px_rgba(255,77,109,0.8)]"
+            className="accent-gradient h-full rounded-full"
           />
         </div>
         <p className="text-disabled text-[11px] leading-snug">{nextStep}</p>
       </section>
 
-      {/* Matches already have a home in Chat, so the profile shows the shape of
-          the week instead of a second grid of faces. */}
       <PulseCard pulse={pulse} />
 
-      <Card title="Your photos" icon={<Pencil size={12} aria-hidden />}>
-        <PhotoUploader
-          initial={profile.photos.map((photo) => ({ id: photo.id, url: photo.url }))}
-          max={5}
-          hint="Tap ★ to make a photo your profile picture."
+      <PhotoUploader
+        initial={profile.photos.map((photo) => ({ id: photo.id, url: photo.url }))}
+        max={5}
+        layout="strip"
+        hint={
+          profile.photos.length === 0
+            ? "add photos — your chai face counts"
+            : profile.photos.length < 3
+              ? "add 1–2 more — action shots get 2× more matches"
+              : undefined
+        }
+      />
+
+      <section className="card flex flex-col gap-3 p-4">
+        <div className="flex items-center justify-between">
+          <h3 className="flex items-center gap-2 text-[11px] font-bold tracking-[0.14em] text-[var(--color-ink)]/75 uppercase">
+            <Sparkles size={12} className="text-accent" aria-hidden /> My prompts
+          </h3>
+          <span className="text-muted rounded-full bg-white/6 px-2 py-0.5 text-[10.5px] font-bold">
+            {prompts.length}/3
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          {prompts.map((prompt, index) => (
+            <button
+              key={`${prompt.question}-${index}`}
+              type="button"
+              onClick={() => {
+                setPromptIndex(index);
+                setSheet("prompt");
+              }}
+              className="tap flex min-h-[104px] flex-col gap-1.5 rounded-2xl border border-white/8 bg-white/[0.04] p-3 text-left"
+            >
+              <span className="text-muted text-[8.5px] font-bold tracking-[0.1em] uppercase">
+                {prompt.question}
+              </span>
+              <span
+                className="line-clamp-3 text-[15px] leading-snug"
+                style={{
+                  fontFamily: "Georgia, 'Times New Roman', serif",
+                  fontWeight: 700,
+                }}
+              >
+                {prompt.answer}
+              </span>
+            </button>
+          ))}
+          {prompts.length < 3 ? (
+            <button
+              type="button"
+              onClick={() => {
+                setPromptIndex(null);
+                setSheet("prompt");
+              }}
+              className="tap flex min-h-[104px] flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed border-white/14 text-[11px] font-bold text-[var(--color-muted)]"
+            >
+              <Plus size={16} aria-hidden />
+              Add prompt
+            </button>
+          ) : null}
+        </div>
+      </section>
+
+      <section className="card flex flex-col overflow-hidden">
+        <AccordionHeader
+          title="Basics"
+          count={`${basicsFilled}/5`}
+          open={basicsOpen}
+          onToggle={() => setBasicsOpen((value) => !value)}
         />
-      </Card>
-
-      <Card
-        title="Prompts"
-        aside={prompts.length < 3 ? `${3 - prompts.length} left` : "3/3"}
-        icon={<Pencil size={12} aria-hidden />}
-        onEdit={() => setPromptsOpen(true)}
-      >
-        {prompts.length === 0 ? (
-          <button
-            type="button"
-            onClick={() => setPromptsOpen(true)}
-            className="tap flex items-center justify-between rounded-2xl border border-dashed border-white/12 px-4 py-3 text-left text-[12px] font-semibold text-[var(--color-muted)]"
-          >
-            Add three prompts — the easiest way to get a real first message.
-            <ChevronRight size={15} aria-hidden />
-          </button>
-        ) : (
-          <ul className="flex flex-col gap-2">
-            {prompts.map((prompt) => (
-              <li key={prompt.question} className="rounded-2xl bg-white/4 p-3">
-                <p className="text-muted text-[10px] font-bold tracking-[0.1em] uppercase">
-                  {prompt.question}
-                </p>
-                <p className="mt-0.5 text-[13px] font-medium">{prompt.answer}</p>
-              </li>
-            ))}
-          </ul>
-        )}
-      </Card>
-
-      <Card title="About you" icon={<GraduationCap size={12} aria-hidden />}>
-        <div className="flex flex-col gap-3">
-          <label className="flex flex-col gap-1.5">
-            <span className="text-muted text-[11px] font-semibold">Bio</span>
-            <textarea
-              value={bio}
-              onChange={(event) => setBio(event.target.value.slice(0, 240))}
-              rows={3}
-              placeholder="One line that isn't just your branch and year."
-              className={textareaClass}
+        {basicsOpen ? (
+          <div className="flex flex-col divide-y divide-white/5 border-t border-white/6">
+            <BasicRow label="Year" value={yearLabel} onClick={() => setSheet("year")} />
+            <BasicRow label="Branch" value={branch} onClick={() => setSheet("course")} />
+            <BasicRow
+              label="Living in"
+              value={living}
+              onClick={() => setSheet("living")}
             />
-            <span className="text-disabled text-right text-[10px]">{bio.length}/240</span>
-          </label>
-
-          {/* Full-width rows: the old two-column grid squeezed Year and Branch
-              into two small boxes with an OS-coloured dropdown. */}
-          <div className="flex flex-col gap-1.5">
-            <span className="text-muted text-[11px] font-semibold">Year</span>
-            <SelectField
-              value={year}
-              options={yearOptions}
-              onChange={setYear}
-              columns={3}
-              placeholder="Pick your year"
+            <BasicRow
+              label="Hometown"
+              value={hometown}
+              onClick={() => setSheet("hometown")}
+            />
+            <BasicRow
+              label="Height"
+              value={height ? `${height} cm` : null}
+              onClick={() => setSheet("height")}
             />
           </div>
+        ) : null}
+      </section>
 
-          <label className="flex flex-col gap-1.5">
-            <span className="text-muted text-[11px] font-semibold">Branch</span>
-            <input
-              value={branch}
-              onChange={(event) => setBranch(event.target.value.slice(0, 60))}
-              placeholder="CSE"
-              className={inputClass}
-            />
-          </label>
-
-          <label className="flex flex-col gap-1.5">
-            <span className="text-muted text-[11px] font-semibold">
-              Height <span className="font-normal">(optional)</span>
-            </span>
-            <span className="relative">
-              <input
-                value={height}
-                onChange={(event) => setHeight(event.target.value.replace(/\D/g, ""))}
-                inputMode="numeric"
-                placeholder="170"
-                className={`${inputClass} pr-12`}
-              />
-              <span className="text-disabled pointer-events-none absolute inset-y-0 right-4 grid place-items-center text-[12px] font-bold">
-                cm
-              </span>
-            </span>
-          </label>
-
-          <label className="flex flex-col gap-1.5">
-            <span className="text-muted flex items-center gap-1 text-[11px] font-semibold">
-              <MapPin size={10} aria-hidden /> Hometown{" "}
-              <span className="font-normal">(optional)</span>
-            </span>
-            <input
-              value={hometown}
-              onChange={(event) => setHometown(event.target.value.slice(0, 40))}
-              placeholder="Where you're from"
-              className={inputClass}
-            />
-          </label>
-        </div>
-      </Card>
-
-      <Card
-        title="Interests"
-        aside={`${interests.length}/8`}
-        icon={<Sparkles size={12} aria-hidden />}
-        onEdit={() => setInterestsOpen(true)}
-      >
-        {interests.length === 0 ? (
-          <button
-            type="button"
-            onClick={() => setInterestsOpen(true)}
-            className="tap flex items-center justify-between rounded-2xl border border-dashed border-white/12 px-4 py-3 text-left text-[12px] font-semibold text-[var(--color-muted)]"
-          >
-            Add a few things you actually do on campus.
-            <Plus size={14} aria-hidden />
-          </button>
-        ) : (
-          <ul className="flex flex-wrap gap-1.5">
-            {interests.map((interest) => (
-              <li key={interest}>
-                <span className="border-accent/25 bg-accent/10 flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11.5px] font-semibold text-[var(--color-ink)]">
-                  {interest}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setInterests((current) =>
-                        current.filter((item) => item !== interest),
-                      )
-                    }
-                    aria-label={`Remove ${interest}`}
-                    className="text-muted"
-                  >
-                    <X size={10} aria-hidden />
-                  </button>
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </Card>
-
-      <Card title="Lifestyle" icon={<Martini size={12} aria-hidden />}>
-        <div className="flex flex-col gap-2.5">
-          {LIFESTYLE.map((row) => {
-            const Icon = row.icon;
-            const selected = lifestyle[row.key] ?? "";
-            return (
-              <div
-                key={row.key}
-                className="rounded-[18px] border border-white/[0.06] bg-gradient-to-b from-white/[0.04] to-white/[0.012] p-2.5"
-              >
-                <div className="mb-2 flex items-center justify-between gap-2">
-                  <span className="flex min-w-0 items-center gap-2">
-                    <span
-                      aria-hidden
-                      className="grid size-[26px] shrink-0 place-items-center rounded-full border"
-                      style={{
-                        backgroundColor: `rgba(${row.hue}, 0.12)`,
-                        borderColor: `rgba(${row.hue}, 0.22)`,
-                        color: `rgb(${row.hue})`,
-                      }}
-                    >
-                      <Icon size={12} />
-                    </span>
-                    <span className="truncate text-[12px] font-semibold">
-                      {row.label}
-                    </span>
-                  </span>
-                  <span
-                    className={[
-                      "shrink-0 text-[10.5px] font-semibold",
-                      selected ? "text-white/65" : "text-[var(--color-disabled)]",
-                    ].join(" ")}
-                  >
-                    {selected || "Not set"}
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-3 gap-1 rounded-xl border border-white/[0.06] bg-black/25 p-1">
-                  {row.options.map((option) => {
-                    const active = selected === option;
-                    return (
-                      <button
-                        key={option}
-                        type="button"
-                        onClick={() =>
-                          setLifestyle((current) => ({
-                            ...current,
-                            [row.key]: active ? "" : option,
-                          }))
-                        }
-                        aria-pressed={active}
-                        className={[
-                          "tap relative h-10 touch-manipulation overflow-hidden rounded-[9px] text-[11.5px] font-semibold select-none",
-                          active ? "text-ink" : "text-muted",
-                        ].join(" ")}
+      <section className="card flex flex-col overflow-hidden">
+        <AccordionHeader
+          title="Lifestyle"
+          count={`${lifestyleFilled}/4`}
+          open={lifestyleOpen}
+          onToggle={() => setLifestyleOpen((value) => !value)}
+        />
+        {lifestyleOpen ? (
+          <div className="flex flex-col gap-2.5 border-t border-white/6 p-3">
+            {LIFESTYLE.map((row) => {
+              const Icon = row.icon;
+              const selected = lifestyle[row.key] ?? "";
+              return (
+                <div key={row.key}>
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        aria-hidden
+                        className="grid size-[22px] shrink-0 place-items-center rounded-full border"
+                        style={{
+                          backgroundColor: `rgba(${row.hue}, 0.12)`,
+                          borderColor: `rgba(${row.hue}, 0.22)`,
+                          color: `rgb(${row.hue})`,
+                        }}
                       >
-                        {active ? (
-                          <motion.span
-                            layoutId={`lifestyle-${row.key}`}
-                            transition={{ type: "spring", stiffness: 520, damping: 38 }}
-                            className="absolute inset-0 rounded-[9px] border"
-                            style={{
-                              backgroundImage: `linear-gradient(140deg, rgba(${row.hue}, 0.30), rgba(${row.hue}, 0.08))`,
-                              borderColor: `rgba(${row.hue}, 0.34)`,
-                              boxShadow: `inset 0 1px 0 rgba(255,255,255,0.12), 0 6px 16px -12px rgba(${row.hue}, 0.9)`,
-                            }}
-                          />
-                        ) : null}
-                        <span className="relative z-10 flex items-center justify-center gap-1.5">
+                        <Icon size={11} />
+                      </span>
+                      <span className="text-[12px] font-semibold">{row.label}</span>
+                    </span>
+                    <span className="text-disabled text-[10px] font-semibold">
+                      {selected || "Not set"}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1 rounded-xl border border-white/[0.06] bg-black/25 p-1">
+                    {row.options.map((option) => {
+                      const active = selected === option;
+                      return (
+                        <button
+                          key={option}
+                          type="button"
+                          onClick={() => {
+                            const next = {
+                              ...lifestyle,
+                              [row.key]: active ? "" : option,
+                            };
+                            setLifestyle(next);
+                            void saveField("lifestyle", { lifestyle: next });
+                          }}
+                          aria-pressed={active}
+                          className={[
+                            "tap relative h-9 touch-manipulation overflow-hidden rounded-[8px] text-[11px] font-semibold select-none",
+                            active ? "text-ink" : "text-muted",
+                          ].join(" ")}
+                        >
                           {active ? (
-                            <span
-                              aria-hidden
-                              className="size-1 rounded-full"
-                              style={{ backgroundColor: `rgb(${row.hue})` }}
+                            <motion.span
+                              layoutId={`lifestyle-${row.key}`}
+                              transition={{ type: "spring", stiffness: 520, damping: 38 }}
+                              className="absolute inset-0 rounded-[8px] border"
+                              style={{
+                                backgroundImage: `linear-gradient(140deg, rgba(${row.hue}, 0.30), rgba(${row.hue}, 0.08))`,
+                                borderColor: `rgba(${row.hue}, 0.34)`,
+                              }}
                             />
                           ) : null}
-                          {option}
-                        </span>
-                      </button>
-                    );
-                  })}
+                          <span className="relative z-10">{option}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            );
-          })}
-          <p className="px-0.5 text-[10.5px] leading-snug text-[var(--color-disabled)]">
-            Small signals only — they tune who you see, never a score.
-          </p>
+              );
+            })}
+          </div>
+        ) : null}
+      </section>
+
+      <section className="card flex flex-col gap-3 p-4">
+        <div className="flex items-center justify-between">
+          <h3 className="text-[11px] font-bold tracking-[0.14em] text-[var(--color-ink)]/75 uppercase">
+            Interests
+          </h3>
+          <span className="text-muted rounded-full bg-white/6 px-2 py-0.5 text-[10.5px] font-bold">
+            {interests.length}/8
+          </span>
         </div>
-      </Card>
+        <div className="flex flex-wrap gap-2">
+          {INTEREST_TILES.map((tile) => (
+            <Tile
+              key={tile.label}
+              icon={tile.icon}
+              label={tile.label}
+              active={interests.includes(tile.label)}
+              onClick={() => void toggleInterest(tile.label)}
+            />
+          ))}
+          {interests
+            .filter((interest) => !INTEREST_TILES.some((tile) => tile.label === interest))
+            .map((interest) => (
+              <Tile
+                key={interest}
+                icon="✦"
+                label={interest}
+                active
+                onClick={() => void toggleInterest(interest)}
+              />
+            ))}
+          {addingInterest ? (
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                void addInterest();
+              }}
+              className="flex items-center gap-1"
+            >
+              <input
+                autoFocus
+                value={newInterest}
+                onChange={(event) => setNewInterest(event.target.value.slice(0, 24))}
+                placeholder="one word"
+                className="h-[58px] w-[86px] rounded-xl border border-white/12 bg-white/5 px-2 text-[11px] focus:outline-none"
+              />
+            </form>
+          ) : interests.length < 8 ? (
+            <button
+              type="button"
+              onClick={() => setAddingInterest(true)}
+              className="tap flex h-[58px] w-[64px] flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-white/14 text-[9px] font-semibold text-[var(--color-muted)]"
+            >
+              <Plus size={14} aria-hidden />
+              Your own
+            </button>
+          ) : null}
+        </div>
+        <p className="text-disabled text-[10px]">
+          Optional. Any one counts as a filled profile.
+        </p>
+      </section>
 
-      <Card title="Who you see" icon={<SlidersHorizontal size={12} aria-hidden />}>
-        <div className="flex flex-col gap-3">
-          <RangeSlider
-            min={18}
-            max={maxAge}
-            value={[ageMin, ageMax]}
-            onChange={([nextMin, nextMax]) => {
-              setAgeMin(nextMin);
-              setAgeMax(nextMax);
-            }}
-            label="Age range"
-            ticks={[21, 25, 30, 35, 40]}
-          />
-
-          <div className="grid grid-cols-3 gap-1 rounded-full border border-white/8 bg-white/4 p-1">
-            {INTENTS.map((option) => (
+      <section className="card flex flex-col gap-3 p-4">
+        <div className="flex items-center justify-between">
+          <h3 className="flex items-center gap-1.5 text-[11px] font-bold tracking-[0.14em] text-[var(--color-ink)]/75 uppercase">
+            <Gamepad2 size={12} aria-hidden /> Games you play
+          </h3>
+          <span className="text-muted rounded-full bg-white/6 px-2 py-0.5 text-[10.5px] font-bold">
+            {games.length}/4
+          </span>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {GAME_TILES.map((game) => {
+            const active = games.includes(game);
+            return (
               <button
-                key={option.value}
+                key={game}
                 type="button"
-                onClick={() => setIntent(option.value)}
-                aria-pressed={intent === option.value}
+                aria-pressed={active}
+                onClick={() => void toggleGame(game)}
                 className={[
-                  "tap h-9 rounded-full border text-[12px] font-semibold",
-                  intent === option.value
-                    ? "border-accent/30 bg-accent/18 text-ink"
-                    : "text-muted border-transparent",
+                  "tap h-9 rounded-full border px-3 text-[11.5px] font-semibold",
+                  active
+                    ? "border-accent/40 bg-accent/16 text-ink"
+                    : "text-muted border-white/10 bg-white/4",
                 ].join(" ")}
               >
-                {option.label}
+                {game}
               </button>
-            ))}
-          </div>
+            );
+          })}
         </div>
-      </Card>
+        <p className="text-disabled text-[10px]">
+          Optional, max four. Someone will challenge you.
+        </p>
+      </section>
 
-      <Card id="blocked" title="Blocked" aside={`${blockedList.length}`}>
+      <section className="card flex flex-col gap-3 p-4">
+        <h3 className="text-[11px] font-bold tracking-[0.14em] text-[var(--color-ink)]/75 uppercase">
+          About you
+        </h3>
+        <button
+          type="button"
+          onClick={() => setSheet("bio")}
+          className="tap rounded-2xl bg-white/4 px-4 py-3 text-left"
+        >
+          <span className="text-muted text-[10px] font-bold tracking-[0.1em] uppercase">
+            Bio
+          </span>
+          <span className="mt-0.5 line-clamp-2 block text-[13px]">
+            {bio || (
+              <span className="text-disabled">
+                Write one line that isn&apos;t your branch.
+              </span>
+            )}
+          </span>
+        </button>
+      </section>
+
+      <section className="card flex flex-col gap-3 p-4">
+        <h3 className="flex items-center gap-2 text-[11px] font-bold tracking-[0.14em] text-[var(--color-ink)]/75 uppercase">
+          <SlidersHorizontal size={12} aria-hidden /> Who you see
+        </h3>
+        <RangeSlider
+          min={18}
+          max={Math.max(45, ageMax)}
+          value={[ageMin, ageMax]}
+          onChange={([nextMin, nextMax]) => {
+            setAgeMin(nextMin);
+            setAgeMax(nextMax);
+          }}
+          label="Age range"
+          ticks={[21, 25, 30, 35, 40]}
+        />
+        <div className="grid grid-cols-3 gap-1 rounded-full border border-white/8 bg-white/4 p-1">
+          {INTENTS.map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              onClick={async () => {
+                setIntent(option.value);
+                setSavingIntent(true);
+                await saveField("connections", { lookingFor: option.value });
+                setSavingIntent(false);
+              }}
+              aria-pressed={intent === option.value}
+              className={[
+                "tap h-9 rounded-full border text-[12px] font-semibold",
+                intent === option.value
+                  ? "border-accent/30 bg-accent/18 text-ink"
+                  : "text-muted border-transparent",
+              ].join(" ")}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          onClick={() =>
+            void saveField("age", { ageMin, ageMax: Math.max(ageMax, ageMin) })
+          }
+          className="text-muted tap h-9 rounded-full border border-white/10 text-[11.5px] font-bold"
+        >
+          {savedKey === "age" ? "Saved ✓" : savingIntent ? "Saving…" : "Save age range"}
+        </button>
+      </section>
+
+      <section id="blocked" className="card flex scroll-mt-24 flex-col gap-3 p-4">
+        <div className="flex items-center justify-between">
+          <h3 className="text-[11px] font-bold tracking-[0.14em] text-[var(--color-ink)]/75 uppercase">
+            Blocked
+          </h3>
+          <span className="text-muted rounded-full bg-white/6 px-2 py-0.5 text-[10.5px] font-bold">
+            {blockedList.length}
+          </span>
+        </div>
         {blockedList.length === 0 ? (
           <p className="text-disabled text-[12px]">Nobody blocked. Good.</p>
         ) : (
@@ -636,7 +845,7 @@ export function ProfileEditor({
             ))}
           </ul>
         )}
-      </Card>
+      </section>
 
       <div className="flex flex-col gap-2 px-1">
         <Link
@@ -672,133 +881,271 @@ export function ProfileEditor({
         </p>
       ) : null}
 
-      {/* Save bar: only exists while something is actually unsaved. */}
-      {dirty ? (
-        <div
-          className="fixed inset-x-0 z-30 mx-auto w-full max-w-[430px] px-4"
-          style={{ bottom: "calc(var(--tabbar-height) + var(--safe-bottom) + 0.6rem)" }}
-        >
-          <div className="glass flex items-center gap-3 rounded-full p-1.5 pl-4">
-            <span className="text-muted flex-1 text-[11px] font-semibold">
-              Unsaved changes
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                setBio(profile.bio ?? "");
-                setYear(profile.year ? String(profile.year) : "");
-                setBranch(profile.branch ?? "");
-                setHeight(profile.heightCm ? String(profile.heightCm) : "");
-                setIntent(profile.lookingFor as Intent);
-                setAgeMin(profile.ageMin);
-                setAgeMax(profile.ageMax);
-                setHometown(profile.hometown ?? "");
-                setInterests(profile.interests);
-                setLifestyle(profile.lifestyle);
-                setStatus(null);
-              }}
-              aria-label="Discard changes"
-              className="text-muted grid size-9 place-items-center rounded-full"
-            >
-              <X size={16} aria-hidden />
-            </button>
-            <button
-              type="button"
-              onClick={() => void save()}
-              disabled={saving}
-              className="accent-gradient text-canvas tap h-11 flex-1 rounded-full text-[14px] font-bold disabled:opacity-60"
-            >
-              {saving ? "Saving…" : "Save changes"}
-            </button>
-          </div>
-        </div>
-      ) : null}
+      <p className="text-disabled flex min-h-[18px] items-center justify-center gap-1.5 pb-1 text-[10.5px]">
+        {savedKey ? (
+          <>
+            <Check size={11} aria-hidden /> Saved
+          </>
+        ) : null}
+      </p>
 
-      <Sheet
-        open={interestsOpen}
-        onClose={() => setInterestsOpen(false)}
-        title="Your interests"
-      >
+      {/* --- sheets ------------------------------------------------------- */}
+
+      <Sheet open={sheet === "living"} onClose={() => setSheet(null)} title="Living in">
+        <Segmented
+          options={LIVING_OPTIONS.map((option) => ({ value: option, label: option }))}
+          value={living}
+          onPick={(value) => {
+            const next = living === value ? "" : value;
+            setLiving(next);
+            void saveField("living", { living: next || null }).then((okay) => {
+              if (okay) setSheet(null);
+            });
+          }}
+        />
+      </Sheet>
+
+      <Sheet open={sheet === "height"} onClose={() => setSheet(null)} title="Height">
         <div className="flex flex-col gap-4 pb-2">
-          <p className="text-muted text-[12px]">
-            Up to eight. They show up on your card and give people an opener.
+          <p className="text-center text-[28px] font-extrabold tabular-nums">
+            {height ?? 172}
+            <span className="text-muted ml-1 text-[13px] font-semibold">cm</span>
           </p>
-          <div className="flex flex-wrap gap-1.5">
-            {Array.from(new Set([...INTEREST_IDEAS, ...interests])).map((idea) => {
-              const active = interests.includes(idea);
-              return (
-                <button
-                  key={idea}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() =>
-                    setInterests((current) =>
-                      active
-                        ? current.filter((item) => item !== idea)
-                        : current.length >= 8
-                          ? current
-                          : [...current, idea],
-                    )
-                  }
-                  className={[
-                    "tap h-9 rounded-full border px-3 text-[12px] font-semibold",
-                    active
-                      ? "border-accent/35 bg-accent/15 text-ink"
-                      : "text-muted border-white/10 bg-white/4",
-                  ].join(" ")}
-                >
-                  {idea}
-                </button>
-              );
-            })}
+          <input
+            type="range"
+            min={130}
+            max={230}
+            step={1}
+            value={height ?? 172}
+            onChange={(event) => setHeight(Number(event.target.value))}
+            onPointerUp={() => void saveField("height", { heightCm: height })}
+            onKeyUp={() => void saveField("height", { heightCm: height })}
+            className="h-11 w-full touch-manipulation accent-[var(--color-accent)]"
+            aria-label="Height in centimetres"
+          />
+          <div className="flex justify-between px-1 text-[10px] font-semibold text-[var(--color-disabled)]">
+            <span>130</span>
+            <span>230</span>
           </div>
-
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              const value = newInterest.trim().slice(0, 24);
-              if (!value) return;
-              if (interests.length >= 8 || interests.includes(value)) return;
-              setInterests((current) => [...current, value]);
-              setNewInterest("");
-            }}
-            className="flex gap-2"
-          >
-            <input
-              value={newInterest}
-              onChange={(event) => setNewInterest(event.target.value.slice(0, 24))}
-              placeholder="Something else…"
-              className={inputClass}
-            />
-            <button
-              type="submit"
-              aria-label="Add interest"
-              className="accent-gradient text-canvas grid size-11 shrink-0 place-items-center rounded-xl"
-            >
-              <Plus size={16} aria-hidden />
-            </button>
-          </form>
-
-          <button
-            type="button"
-            onClick={() => setInterestsOpen(false)}
-            className="accent-gradient text-canvas h-11 rounded-full text-[13px] font-bold"
-          >
-            Done · {interests.length}/8
-          </button>
         </div>
       </Sheet>
 
+      <Sheet open={sheet === "course"} onClose={() => setSheet(null)} title="Course">
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void saveField("branch", { branch }).then((okay) => {
+              if (okay) setSheet(null);
+            });
+          }}
+          className="flex flex-col gap-3 pb-2"
+        >
+          <input
+            list="course-options"
+            value={branch}
+            onChange={(event) => setBranch(event.target.value.slice(0, 60))}
+            placeholder="CSE"
+            className={inputClass}
+          />
+          <datalist id="course-options">
+            {["CSE", "ECE", "EE", "IT", "ME", "CIVIL", "MBA", "BBA", "OTHER"].map(
+              (course) => (
+                <option key={course} value={course} />
+              ),
+            )}
+          </datalist>
+          <div className="flex flex-wrap gap-1.5">
+            {["CSE", "ECE", "EE", "IT", "ME", "CIVIL", "MBA", "BBA"].map((course) => (
+              <button
+                key={course}
+                type="button"
+                onClick={() => setBranch(course)}
+                className="tap h-8 rounded-full border border-white/10 bg-white/4 px-3 text-[11.5px] font-semibold"
+              >
+                {course}
+              </button>
+            ))}
+          </div>
+          <button
+            type="submit"
+            className="accent-gradient text-canvas h-11 rounded-full text-[13px] font-bold"
+          >
+            Save
+          </button>
+        </form>
+      </Sheet>
+
+      <Sheet open={sheet === "year"} onClose={() => setSheet(null)} title="Year">
+        <Segmented
+          options={YEARS.map((option) => ({ value: option.value, label: option.label }))}
+          value={year}
+          columns={2}
+          onPick={(value) => {
+            setYear(value);
+            void saveField("year", { year: value ? Number(value) : null }).then(
+              (okay) => {
+                if (okay) setSheet(null);
+              },
+            );
+          }}
+        />
+      </Sheet>
+
       <Sheet
-        open={promptsOpen}
-        onClose={() => setPromptsOpen(false)}
-        title="Your prompts"
+        open={sheet === "connections"}
+        onClose={() => setSheet(null)}
+        title="Connections"
       >
-        <PromptEditor
+        <Segmented
+          options={INTENTS.map((option) => ({
+            value: option.value,
+            label: option.label,
+          }))}
+          value={intent}
+          onPick={(value) => {
+            const next = value as Intent;
+            setIntent(next);
+            void saveField("connections", { lookingFor: next }).then((okay) => {
+              if (okay) setSheet(null);
+            });
+          }}
+        />
+      </Sheet>
+
+      <Sheet open={sheet === "hometown"} onClose={() => setSheet(null)} title="Hometown">
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void saveField("hometown", { hometown: hometown || null }).then((okay) => {
+              if (okay) setSheet(null);
+            });
+          }}
+          className="flex flex-col gap-3 pb-2"
+        >
+          <div className="relative">
+            <MapPin
+              size={15}
+              className="text-muted pointer-events-none absolute top-1/2 left-4 -translate-y-1/2"
+              aria-hidden
+            />
+            <input
+              autoFocus
+              value={hometown}
+              onChange={(event) => setHometown(event.target.value.slice(0, 40))}
+              placeholder="Where you're from"
+              className={`${inputClass} pl-11`}
+            />
+          </div>
+          <button
+            type="submit"
+            className="accent-gradient text-canvas h-11 rounded-full text-[13px] font-bold"
+          >
+            Save
+          </button>
+        </form>
+      </Sheet>
+
+      <Sheet open={sheet === "bio"} onClose={() => setSheet(null)} title="Your line">
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void saveField("bio", { bio }).then((okay) => {
+              if (okay) setSheet(null);
+            });
+          }}
+          className="flex flex-col gap-3 pb-2"
+        >
+          <textarea
+            autoFocus
+            value={bio}
+            onChange={(event) => setBio(event.target.value.slice(0, 240))}
+            rows={4}
+            placeholder="One line that isn't just your branch and year."
+            className={textareaClass}
+          />
+          <span className="text-disabled text-right text-[10px]">{bio.length}/240</span>
+          <button
+            type="submit"
+            className="accent-gradient text-canvas h-11 rounded-full text-[13px] font-bold"
+          >
+            Save
+          </button>
+        </form>
+      </Sheet>
+
+      <Sheet
+        open={sheet === "prompt"}
+        onClose={() => {
+          setSheet(null);
+          setPromptIndex(null);
+        }}
+        title="Your prompt"
+      >
+        <PromptSheet
           initial={prompts}
-          onCancel={() => setPromptsOpen(false)}
+          index={promptIndex}
+          onCancel={() => {
+            setSheet(null);
+            setPromptIndex(null);
+          }}
           onSave={(next) => void savePrompts(next)}
         />
+      </Sheet>
+
+      <Sheet
+        open={previewOpen}
+        onClose={() => setPreviewOpen(false)}
+        title="How you appear"
+      >
+        <div className="flex flex-col gap-3 pb-2">
+          <div className="relative mx-auto w-full max-w-[300px] overflow-hidden rounded-[26px] border border-white/10 bg-[var(--color-surface)]">
+            <div className="relative aspect-[3/4]">
+              {cover ? (
+                <Image
+                  src={cover}
+                  alt={profile.name}
+                  fill
+                  sizes="300px"
+                  className="object-cover"
+                />
+              ) : (
+                <div className="aurora absolute inset-0" />
+              )}
+              <div className="absolute inset-0 bg-gradient-to-t from-black/92 via-black/10 to-transparent" />
+              <div className="absolute inset-x-0 bottom-0 p-4">
+                <p className="text-[19px] leading-tight font-extrabold text-white">
+                  {capitalise(profile.name)}
+                  <span className="font-medium text-white/75">
+                    {profile.age ? `, ${profile.age}` : ""}
+                  </span>
+                </p>
+                <p className="mt-0.5 text-[11px] text-white/70">
+                  {[branch, year ? `Year ${year}` : null, profile.collegeName]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </p>
+                {prompts[0] ? (
+                  <p
+                    className="mt-2 line-clamp-2 text-[11.5px] leading-snug text-white/85"
+                    style={{ fontFamily: "Georgia, 'Times New Roman', serif" }}
+                  >
+                    {prompts[0].answer}
+                  </p>
+                ) : null}
+              </div>
+            </div>
+          </div>
+          <p className="text-disabled text-center text-[10.5px]">
+            This is the card people see in Discover.
+          </p>
+          <button
+            type="button"
+            onClick={() => setPreviewOpen(false)}
+            className="accent-gradient text-canvas h-11 rounded-full text-[13px] font-bold"
+          >
+            Close
+          </button>
+        </div>
       </Sheet>
 
       <Sheet open={moreOpen} onClose={() => setMoreOpen(false)} title="Account">
@@ -928,65 +1275,231 @@ export function ProfileEditor({
   );
 }
 
-function PromptEditor({
+function Chip({
+  icon,
+  label,
+  value,
+  onClick,
+  saved,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  value: string;
+  onClick: () => void;
+  saved: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="tap flex h-10 shrink-0 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.05] pr-2 pl-3 text-[11.5px] font-semibold"
+    >
+      <span className="text-accent">{icon}</span>
+      <span className={value ? "" : "text-muted"}>
+        {saved ? "Saved ✓" : value || label}
+      </span>
+      <span className="grid size-5 place-items-center rounded-full bg-white/8 text-[var(--color-muted)]">
+        <Plus size={10} aria-hidden />
+      </span>
+    </button>
+  );
+}
+
+function AccordionHeader({
+  title,
+  count,
+  open,
+  onToggle,
+}: {
+  title: string;
+  count: string;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-expanded={open}
+      className="tap flex w-full items-center justify-between px-4 py-3.5"
+    >
+      <span className="flex items-baseline gap-2">
+        <span className="text-[11px] font-bold tracking-[0.14em] text-[var(--color-ink)]/75 uppercase">
+          {title}
+        </span>
+        <span className="text-muted text-[10.5px] font-bold">({count})</span>
+      </span>
+      <motion.span
+        animate={{ rotate: open ? 180 : 0 }}
+        transition={{ type: "spring", stiffness: 460, damping: 30 }}
+        className="text-muted"
+      >
+        <ChevronDown size={16} aria-hidden />
+      </motion.span>
+    </button>
+  );
+}
+
+function BasicRow({
+  label,
+  value,
+  onClick,
+}: {
+  label: string;
+  value: string | null;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="tap flex h-12 w-full items-center justify-between px-4 text-left"
+    >
+      <span className="text-muted text-[12px] font-semibold">{label}</span>
+      <span className="flex items-center gap-1.5">
+        <span
+          className={value ? "text-[12.5px] font-semibold" : "text-disabled text-[12px]"}
+        >
+          {value || "not set"}
+        </span>
+        <ChevronRight size={14} className="text-disabled" aria-hidden />
+      </span>
+    </button>
+  );
+}
+
+function Segmented({
+  options,
+  value,
+  onPick,
+  columns = 1,
+}: {
+  options: { value: string; label: string }[];
+  value: string;
+  onPick: (value: string) => void;
+  columns?: number;
+}) {
+  return (
+    <div
+      className="grid gap-2 pb-2"
+      style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}
+    >
+      {options.map((option) => {
+        const active = value === option.value;
+        return (
+          <button
+            key={option.value}
+            type="button"
+            aria-pressed={active}
+            onClick={() => onPick(option.value)}
+            className={[
+              "tap flex h-12 items-center justify-between rounded-2xl border px-4 text-[13px] font-semibold",
+              active
+                ? "border-accent/40 bg-accent/14 text-ink"
+                : "text-muted border-white/10 bg-white/3",
+            ].join(" ")}
+          >
+            {option.label}
+            {active ? <Check size={14} className="text-accent" aria-hidden /> : null}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function Tile({
+  icon,
+  label,
+  active,
+  onClick,
+}: {
+  icon: string;
+  label: string;
+  active: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      onClick={onClick}
+      className={[
+        "tap flex h-[58px] w-[64px] flex-col items-center justify-center gap-0.5 rounded-xl border",
+        active ? "border-accent/45 bg-accent/14" : "border-white/10 bg-white/[0.04]",
+      ].join(" ")}
+    >
+      <span className="text-[17px] leading-none" aria-hidden>
+        {icon}
+      </span>
+      <span className="max-w-full truncate px-1 text-[8.5px] font-semibold">{label}</span>
+    </button>
+  );
+}
+
+function PromptSheet({
   initial,
+  index,
   onCancel,
   onSave,
 }: {
   initial: ProfilePromptValue[];
+  index: number | null;
   onCancel: () => void;
   onSave: (next: ProfilePromptValue[]) => void;
 }) {
-  const [rows, setRows] = useState<{ question: string; answer: string }[]>(() => {
-    const seed = [...initial];
-    while (seed.length < 3) {
-      seed.push({
-        question: PROMPT_QUESTIONS[seed.length] ?? PROMPT_QUESTIONS[0],
-        answer: "",
-      });
-    }
-    return seed.slice(0, 3);
-  });
+  const editing = index !== null ? initial[index] : null;
+  const [question, setQuestion] = useState(
+    editing?.question ??
+      PROMPT_QUESTIONS.find((item) => !initial.some((row) => row.question === item)) ??
+      PROMPT_QUESTIONS[0],
+  );
+  const [answer, setAnswer] = useState(editing?.answer ?? "");
 
-  const valid = rows.every((row) => row.answer.trim().length > 0);
+  const error = promptAnswerError(answer);
+  const valid = error === null;
+
+  function submit() {
+    if (!valid) return;
+    const next = [...initial];
+    if (index !== null) {
+      next[index] = { question, answer: answer.trim() };
+    } else {
+      next.push({ question, answer: answer.trim() });
+    }
+    onSave(next.slice(0, 3));
+  }
 
   return (
-    <div className="flex max-h-[65vh] flex-col gap-3 overflow-y-auto pb-2">
-      <p className="text-muted text-[12px]">
-        Three answers, 160 characters each. This is what people reply to.
-      </p>
-      {rows.map((row, index) => (
-        <div key={index} className="flex flex-col gap-2 rounded-2xl bg-white/4 p-3">
-          <SelectField
-            value={row.question}
-            options={PROMPT_QUESTIONS.map((question) => ({
-              value: question,
-              label: question,
-            }))}
-            onChange={(question) =>
-              setRows((current) =>
-                current.map((item, itemIndex) =>
-                  itemIndex === index ? { ...item, question } : item,
-                ),
-              )
-            }
-          />
-          <input
-            value={row.answer}
-            onChange={(event) =>
-              setRows((current) =>
-                current.map((item, itemIndex) =>
-                  itemIndex === index
-                    ? { ...item, answer: event.target.value.slice(0, 160) }
-                    : item,
-                ),
-              )
-            }
-            placeholder="Keep it specific…"
-            className="border-b border-white/8 bg-transparent pb-2 text-[14px] focus:border-[var(--color-accent)]/60 focus:outline-none"
-          />
-        </div>
-      ))}
+    <div className="flex flex-col gap-3 pb-2">
+      <SelectField
+        value={question}
+        options={PROMPT_QUESTIONS.map((item) => ({ value: item, label: item }))}
+        onChange={setQuestion}
+      />
+      <textarea
+        autoFocus
+        value={answer}
+        onChange={(event) => setAnswer(event.target.value.slice(0, 160))}
+        rows={3}
+        placeholder="Keep it specific…"
+        className={textareaClass}
+      />
+      <div className="flex items-center justify-between">
+        <span className="text-danger text-[10.5px]">{error}</span>
+        <span className="text-disabled text-[10px]">{answer.length}/160</span>
+      </div>
+
+      {initial.length > 1 && index !== null ? (
+        <button
+          type="button"
+          onClick={() => onSave(initial.filter((_, itemIndex) => itemIndex !== index))}
+          className="text-danger h-9 text-[11.5px] font-semibold"
+        >
+          Remove this prompt
+        </button>
+      ) : null}
+
       <div className="flex gap-2">
         <button
           type="button"
@@ -998,10 +1511,10 @@ function PromptEditor({
         <button
           type="button"
           disabled={!valid}
-          onClick={() => onSave(rows)}
+          onClick={submit}
           className="accent-gradient text-canvas h-11 flex-1 rounded-full text-[13px] font-bold disabled:opacity-40"
         >
-          Save prompts
+          Save prompt
         </button>
       </div>
     </div>
@@ -1045,7 +1558,7 @@ function AccountRow({
           <span className="text-disabled block truncate text-[10.5px]">{detail}</span>
         ) : null}
       </span>
-      <ChevronRight size={15} className="text-disabled shrink-0" aria-hidden />
+      <ArrowUpRight size={14} className="text-disabled shrink-0" aria-hidden />
     </>
   );
 
@@ -1103,8 +1616,7 @@ function PulseCard({ pulse }: { pulse: ProfilePulse }) {
           href="/chat"
           className="tap flex shrink-0 items-center gap-0.5 rounded-full border border-white/10 bg-white/[0.05] py-1 pr-1.5 pl-2.5 text-[10.5px] font-bold text-[var(--color-muted)]"
         >
-          Chats
-          <ChevronRight size={12} aria-hidden />
+          Chats <ChevronRight size={12} aria-hidden />
         </Link>
       </div>
 
@@ -1163,59 +1675,6 @@ function PulseCard({ pulse }: { pulse: ProfilePulse }) {
         {caption}
       </p>
     </section>
-  );
-}
-
-function Card({
-  id,
-  title,
-  aside,
-  icon,
-  onEdit,
-  children,
-}: {
-  id?: string;
-  title: string;
-  aside?: string;
-  icon?: React.ReactNode;
-  onEdit?: () => void;
-  children: React.ReactNode;
-}) {
-  return (
-    <section id={id} className="card flex scroll-mt-24 flex-col gap-3.5 p-4">
-      <div className="flex items-center justify-between gap-2">
-        <h3 className="flex items-center gap-2 text-[11px] font-bold tracking-[0.14em] text-[var(--color-ink)]/75 uppercase">
-          {icon ? (
-            <span className="border-accent/25 bg-accent/12 text-accent grid size-6 shrink-0 place-items-center rounded-full border">
-              {icon}
-            </span>
-          ) : null}
-          {title}
-        </h3>
-        {onEdit ? (
-          <button
-            type="button"
-            onClick={onEdit}
-            className="border-accent/25 bg-accent/10 text-accent tap flex h-7 items-center rounded-full border px-2.5 text-[11px] font-bold"
-          >
-            Edit
-          </button>
-        ) : aside ? (
-          <span className="text-muted shrink-0 rounded-full bg-white/6 px-2 py-0.5 text-[10.5px] font-bold">
-            {aside}
-          </span>
-        ) : null}
-      </div>
-      {children}
-    </section>
-  );
-}
-
-function Pill({ children }: { children: React.ReactNode }) {
-  return (
-    <span className="flex items-center gap-1 rounded-full border border-white/8 bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-[var(--color-ink)]/85">
-      {children}
-    </span>
   );
 }
 

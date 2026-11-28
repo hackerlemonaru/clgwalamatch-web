@@ -403,6 +403,8 @@ export type OwnProfile = {
   interests: string[];
   hometown: string | null;
   lifestyle: Record<string, string>;
+  living: string | null;
+  games: string[];
 };
 
 export async function getOwnProfile(userId: string): Promise<OwnProfile | null> {
@@ -431,6 +433,8 @@ export async function getOwnProfile(userId: string): Promise<OwnProfile | null> 
         interests: profiles.interests,
         hometown: profiles.hometown,
         lifestyle: profiles.lifestyle,
+        living: profiles.living,
+        games: profiles.games,
       })
       .from(users)
       .leftJoin(colleges, eq(users.collegeId, colleges.id))
@@ -475,6 +479,8 @@ export async function getOwnProfile(userId: string): Promise<OwnProfile | null> 
     interests: row.interests ?? [],
     hometown: row.hometown ?? null,
     lifestyle: row.lifestyle ?? {},
+    living: row.living ?? null,
+    games: row.games ?? [],
   };
 }
 

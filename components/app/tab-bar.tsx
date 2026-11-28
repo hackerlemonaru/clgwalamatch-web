@@ -1,14 +1,14 @@
 "use client";
 
 import { motion } from "framer-motion";
-import { CalendarDays, Compass, Heart, MessageCircle, User } from "lucide-react";
+import { CalendarDays, Compass, MessageCircle, Newspaper, User } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
 const TABS = [
   { href: "/discover", label: "Discover", icon: Compass },
-  { href: "/matches", label: "Matches", icon: Heart },
+  { href: "/samachar", label: "Samachar", icon: Newspaper },
   { href: "/events", label: "Events", icon: CalendarDays },
   { href: "/chat", label: "Chat", icon: MessageCircle },
   { href: "/settings", label: "Profile", icon: User },

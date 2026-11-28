@@ -172,6 +172,13 @@ export const profiles = pgTable("profiles", {
     .$type<Record<string, string>>()
     .notNull()
     .default(sql`'{}'::jsonb`),
+  /** Hostel / PG / Day scholar / With family — the "Living in" chip. */
+  living: text("living"),
+  /** Optional game tiles (valorant, bgmi, …). Cap is enforced in the action. */
+  games: jsonb("games")
+    .$type<string[]>()
+    .notNull()
+    .default(sql`'[]'::jsonb`),
   updatedAt: timestamp("updated_at", { withTimezone: true })
     .notNull()
     .defaultNow()
@@ -498,6 +505,113 @@ export const eventMembers = pgTable(
   ],
 );
 
+// --- Samachar ---------------------------------------------------------------
+//
+// The anonymous campus newspaper. A post is public, but authorship is never
+// rendered: the wall only carries a section tag, an optional branch flair and
+// the text itself. `user_id` exists for moderation and is selected ONLY by the
+// owner audit route.
+
+export const samacharPosts = pgTable(
+  "samachar_posts",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: text("user_id").references(() => users.id, { onDelete: "set null" }),
+    collegeId: integer("college_id"),
+    branchFlair: text("branch_flair"),
+    section: text("section").notNull(),
+    heading: varchar("heading", { length: 50 }).notNull(),
+    body: varchar("body", { length: 600 }).notNull(),
+    upvotes: integer("upvotes").notNull().default(0),
+    hidden: boolean("hidden").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    deletedAt: timestamp("deleted_at", { withTimezone: true }),
+  },
+  (t) => [
+    check(
+      "samachar_posts_section_check",
+      sql`${t.section} in ('gossip','notice','appreciation','rant','question')`,
+    ),
+    index("samachar_posts_created_idx").on(sql`${t.createdAt} desc`),
+    index("samachar_posts_upvotes_idx").on(sql`${t.upvotes} desc`),
+    index("samachar_posts_hidden_created_idx").on(t.hidden, sql`${t.createdAt} desc`),
+  ],
+);
+
+/** One upvote per student per post; the counter on `samachar_posts` is the read. */
+export const samacharUpvotes = pgTable(
+  "samachar_upvotes",
+  {
+    postId: uuid("post_id")
+      .notNull()
+      .references(() => samacharPosts.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.postId, t.userId] })],
+);
+
+export const samacharReactions = pgTable(
+  "samachar_reactions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    postId: uuid("post_id")
+      .notNull()
+      .references(() => samacharPosts.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    emoji: text("emoji").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("samachar_reactions_post_user_unique").on(t.postId, t.userId),
+    check(
+      "samachar_reactions_emoji_check",
+      sql`${t.emoji} in ('😂','💀','👀','🥲','❤️')`,
+    ),
+    index("samachar_reactions_post_idx").on(t.postId),
+  ],
+);
+
+export const samacharReports = pgTable(
+  "samachar_reports",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    postId: uuid("post_id")
+      .notNull()
+      .references(() => samacharPosts.id, { onDelete: "cascade" }),
+    reporterId: text("reporter_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    reason: text("reason").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("samachar_reports_post_reporter_unique").on(t.postId, t.reporterId),
+    check(
+      "samachar_reports_reason_check",
+      sql`${t.reason} in ('abusive','harassment','defamatory','spam')`,
+    ),
+    index("samachar_reports_post_idx").on(t.postId),
+  ],
+);
+
+/** Every visit to the owner audit surface leaves a row. */
+export const samacharAuditLog = pgTable(
+  "samachar_audit_log",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    actorId: text("actor_id").references(() => users.id, { onDelete: "set null" }),
+    action: text("action").notNull(),
+    postId: uuid("post_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("samachar_audit_log_created_idx").on(sql`${t.createdAt} desc`)],
+);
+
 export type User = typeof users.$inferSelect;
 export type Event = typeof events.$inferSelect;
 export type EventMember = typeof eventMembers.$inferSelect;
@@ -510,3 +624,4 @@ export type Message = typeof messages.$inferSelect;
 export type AnonThread = typeof anonThreads.$inferSelect;
 export type AnonMessage = typeof anonMessages.$inferSelect;
 export type Photo = typeof photos.$inferSelect;
+export type SamacharPost = typeof samacharPosts.$inferSelect;

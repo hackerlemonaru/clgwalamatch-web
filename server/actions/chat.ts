@@ -323,7 +323,6 @@ export async function unmatch(input: { matchId: string }): Promise<ActionResult<
   await getDb().delete(matches).where(eq(matches.id, match.id));
 
   logger.info("unmatched", { userId, matchId: match.id });
-  revalidatePath("/matches");
   revalidatePath("/chat");
   return ok(null);
 }

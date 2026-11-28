@@ -150,7 +150,6 @@ export async function likeUser(input: {
     // optimistically, and re-rendering the whole page on every like is a
     // round trip the phone should not pay for (or fail on).
     if (result.matched) {
-      revalidatePath("/matches");
       revalidatePath("/chat");
     }
     return ok(result);
@@ -230,7 +229,6 @@ export async function blockUser(input: {
 
   logger.info("user_blocked", { userId, targetId });
   revalidatePath("/discover");
-  revalidatePath("/matches");
   revalidatePath("/chat");
   revalidatePath("/settings");
   return ok(null);

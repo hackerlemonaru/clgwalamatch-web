@@ -9,6 +9,7 @@ import { getDb } from "@/lib/db";
 import { colleges, profiles, users } from "@/lib/db/schema";
 import { ageFromDob } from "@/lib/dates";
 import { logger, newRequestId } from "@/lib/observability/logger";
+import { promptAnswerError } from "@/lib/profile/prompt-validation";
 
 const INTENTS = ["dating", "friends", "see-where-it-goes"] as const;
 
@@ -23,7 +24,13 @@ const basicsSchema = z.object({
 
 const promptSchema = z.object({
   question: z.string().trim().min(3).max(80),
-  answer: z.string().trim().min(1).max(160),
+  answer: z
+    .string()
+    .trim()
+    .max(160)
+    .refine((value) => promptAnswerError(value) === null, {
+      message: "write something real…",
+    }),
 });
 
 const intentSchema = z.object({
@@ -44,6 +51,8 @@ const editSchema = z.object({
   hometown: z.string().trim().max(40).nullable().optional(),
   interests: z.array(z.string().trim().min(1).max(24)).max(8).optional(),
   lifestyle: z.record(z.string().max(24), z.string().max(30)).optional(),
+  living: z.string().trim().max(24).nullable().optional(),
+  games: z.array(z.string().trim().min(1).max(24)).max(4).optional(),
 });
 
 export type OnboardingInput = {
@@ -156,6 +165,8 @@ export async function updateProfile(
       hometown: data.hometown ?? null,
       ...(data.interests ? { interests: data.interests } : {}),
       ...(data.lifestyle ? { lifestyle: data.lifestyle } : {}),
+      ...(data.living ? { living: data.living } : {}),
+      ...(data.games ? { games: data.games } : {}),
     })
     .onConflictDoUpdate({
       target: profiles.userId,
@@ -171,6 +182,8 @@ export async function updateProfile(
         ...(data.hometown !== undefined ? { hometown: data.hometown } : {}),
         ...(data.interests !== undefined ? { interests: data.interests } : {}),
         ...(data.lifestyle !== undefined ? { lifestyle: data.lifestyle } : {}),
+        ...(data.living !== undefined ? { living: data.living } : {}),
+        ...(data.games !== undefined ? { games: data.games } : {}),
         updatedAt: new Date(),
       },
     });

@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { requireVerifiedUserId } from "@/lib/auth/guard";
 import { fail, ok, type ActionResult } from "@/lib/contracts/result";
 import { getDb } from "@/lib/db";
-import { photos, users } from "@/lib/db/schema";
+import { photos, samacharPosts, users } from "@/lib/db/schema";
 import { logger, newRequestId } from "@/lib/observability/logger";
 import { deleteObject } from "@/lib/storage/r2";
 
@@ -32,6 +32,11 @@ export async function deleteAccount(): Promise<ActionResult<null>> {
       .set({ deletedAt: new Date(), email: `deleted+${userId}@clgwalamatch.invalid` })
       .where(eq(users.id, userId));
     await tx.delete(photos).where(eq(photos.userId, userId));
+    // Samachar posts outlive the account but lose every link to it.
+    await tx
+      .update(samacharPosts)
+      .set({ userId: null, branchFlair: null, collegeId: null })
+      .where(eq(samacharPosts.userId, userId));
   });
 
   await Promise.all(

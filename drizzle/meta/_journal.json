@@ -43,6 +43,13 @@
       "when": 1795882653072,
       "tag": "0005_aberrant_screwball",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1795906798745,
+      "tag": "0006_samachar_and_profile_fields",
+      "breakpoints": true
     }
   ]
 }

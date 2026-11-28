@@ -1,0 +1,301 @@
+"use server";
+
+import { and, count, eq, sql } from "drizzle-orm";
+import { revalidatePath } from "next/cache";
+import { z } from "zod";
+import { requireVerifiedUserId } from "@/lib/auth/guard";
+import { getSession } from "@/lib/auth/session";
+import { fail, ok, type ActionResult } from "@/lib/contracts/result";
+import { getDb } from "@/lib/db";
+import {
+  samacharPosts,
+  samacharReactions,
+  samacharReports,
+  samacharUpvotes,
+  users,
+} from "@/lib/db/schema";
+import { isOwnerEmail } from "@/lib/env";
+import { findBanned } from "@/lib/moderation/banned-words";
+import { logger, newRequestId } from "@/lib/observability/logger";
+import { checkLimit } from "@/lib/ratelimit";
+import { getViewerFlair } from "@/lib/samachar/queries";
+import {
+  REACTIONS,
+  REPORT_REASONS,
+  SECTIONS,
+  type Reaction,
+  type SamacharPostView,
+  type Section,
+} from "@/lib/samachar/types";
+
+const ABUSIVE_COPY = "abusive words not allowed — rephrase and post";
+
+const composeSchema = z.object({
+  section: z.enum(SECTIONS),
+  heading: z.string().trim().min(3).max(50),
+  body: z.string().trim().min(3).max(600),
+});
+
+/**
+ * One enforcement point here, one in the composer. This is the backstop for a
+ * modified or scripted client; ordinary taps never reach it with a bad word.
+ * The word itself is never echoed back.
+ */
+export async function createSamacharPost(input: {
+  section: Section;
+  heading: string;
+  body: string;
+}): Promise<ActionResult<SamacharPostView>> {
+  const requestId = newRequestId();
+  const userId = await requireVerifiedUserId();
+  if (!userId) return fail("AUTH_UNAUTHENTICATED");
+  if (!checkLimit("samacharPost", userId)) return fail("RATE_LIMITED");
+
+  const parsed = composeSchema.safeParse(input);
+  if (!parsed.success) return fail("VALIDATION_FAILED");
+
+  const { section, heading, body } = parsed.data;
+  if (findBanned(heading) || findBanned(body)) {
+    return fail("VALIDATION_FAILED", ABUSIVE_COPY);
+  }
+
+  const flair = await getViewerFlair(userId);
+  const [created] = await getDb()
+    .insert(samacharPosts)
+    .values({
+      userId,
+      collegeId: flair.collegeId,
+      branchFlair: flair.branch,
+      section,
+      heading,
+      body,
+    })
+    .returning({
+      id: samacharPosts.id,
+      createdAt: samacharPosts.createdAt,
+      upvotes: samacharPosts.upvotes,
+      branchFlair: samacharPosts.branchFlair,
+    });
+
+  if (!created) return fail("INTERNAL");
+
+  logger.info("samachar_posted", { requestId, userId, postId: created.id });
+  revalidatePath("/samachar");
+
+  return ok({
+    id: created.id,
+    section,
+    heading,
+    body,
+    branchFlair: created.branchFlair,
+    upvotes: created.upvotes,
+    reactionCount: 0,
+    reactions: {},
+    viewerUpvoted: false,
+    viewerReaction: null,
+    createdAt: created.createdAt.toISOString(),
+  });
+}
+
+/** Toggle. The counter is maintained in the same transaction as the row. */
+export async function toggleSamacharUpvote(input: {
+  postId: string;
+}): Promise<ActionResult<{ upvoted: boolean; upvotes: number }>> {
+  const userId = await requireVerifiedUserId();
+  if (!userId) return fail("AUTH_UNAUTHENTICATED");
+  if (!checkLimit("samacharUpvote", userId)) return fail("RATE_LIMITED");
+
+  const parsed = z.object({ postId: z.string().uuid() }).safeParse(input);
+  if (!parsed.success) return fail("VALIDATION_FAILED");
+  const { postId } = parsed.data;
+
+  type Update = { direction: 1 | -1; existing: boolean };
+
+  const result = await getDb().transaction(async (tx): Promise<Update | null> => {
+    const [post] = await tx
+      .select({ id: samacharPosts.id })
+      .from(samacharPosts)
+      .where(and(eq(samacharPosts.id, postId), eq(samacharPosts.hidden, false)))
+      .limit(1);
+    if (!post) return null;
+
+    const [existing] = await tx
+      .select({ postId: samacharUpvotes.postId })
+      .from(samacharUpvotes)
+      .where(and(eq(samacharUpvotes.postId, postId), eq(samacharUpvotes.userId, userId)))
+      .limit(1);
+
+    if (existing) {
+      await tx
+        .delete(samacharUpvotes)
+        .where(
+          and(eq(samacharUpvotes.postId, postId), eq(samacharUpvotes.userId, userId)),
+        );
+      await tx
+        .update(samacharPosts)
+        .set({ upvotes: sql`greatest(${samacharPosts.upvotes} - 1, 0)` })
+        .where(eq(samacharPosts.id, postId));
+      return { direction: -1, existing: true };
+    }
+
+    await tx.insert(samacharUpvotes).values({ postId, userId }).onConflictDoNothing();
+    await tx
+      .update(samacharPosts)
+      .set({ upvotes: sql`${samacharPosts.upvotes} + 1` })
+      .where(eq(samacharPosts.id, postId));
+    return { direction: 1, existing: false };
+  });
+
+  if (!result) return fail("NOT_FOUND");
+
+  const [row] = await getDb()
+    .select({ upvotes: samacharPosts.upvotes })
+    .from(samacharPosts)
+    .where(eq(samacharPosts.id, postId))
+    .limit(1);
+
+  return ok({ upvoted: result.direction === 1, upvotes: row?.upvotes ?? 0 });
+}
+
+/** One reaction per student per post; tapping another emoji switches it. */
+export async function reactToSamacharPost(input: {
+  postId: string;
+  emoji: Reaction;
+}): Promise<ActionResult<{ emoji: Reaction }>> {
+  const userId = await requireVerifiedUserId();
+  if (!userId) return fail("AUTH_UNAUTHENTICATED");
+  if (!checkLimit("samacharReact", userId)) return fail("RATE_LIMITED");
+
+  const parsed = z
+    .object({ postId: z.string().uuid(), emoji: z.enum(REACTIONS) })
+    .safeParse(input);
+  if (!parsed.success) return fail("VALIDATION_FAILED");
+
+  const [post] = await getDb()
+    .select({ id: samacharPosts.id })
+    .from(samacharPosts)
+    .where(and(eq(samacharPosts.id, parsed.data.postId), eq(samacharPosts.hidden, false)))
+    .limit(1);
+  if (!post) return fail("NOT_FOUND");
+
+  await getDb()
+    .insert(samacharReactions)
+    .values({
+      postId: parsed.data.postId,
+      userId,
+      emoji: parsed.data.emoji,
+    })
+    .onConflictDoUpdate({
+      target: [samacharReactions.postId, samacharReactions.userId],
+      set: { emoji: parsed.data.emoji },
+    });
+
+  revalidatePath("/samachar");
+  return ok({ emoji: parsed.data.emoji });
+}
+
+/** Three independent reports auto-hide a post until the owner reviews it. */
+export async function reportSamacharPost(input: {
+  postId: string;
+  reason: string;
+}): Promise<ActionResult<null>> {
+  const userId = await requireVerifiedUserId();
+  if (!userId) return fail("AUTH_UNAUTHENTICATED");
+  if (!checkLimit("report", userId)) return fail("RATE_LIMITED");
+
+  const parsed = z
+    .object({ postId: z.string().uuid(), reason: z.enum(REPORT_REASONS) })
+    .safeParse(input);
+  if (!parsed.success) return fail("VALIDATION_FAILED");
+
+  const db = getDb();
+  await db
+    .insert(samacharReports)
+    .values({
+      postId: parsed.data.postId,
+      reporterId: userId,
+      reason: parsed.data.reason,
+    })
+    .onConflictDoNothing();
+
+  const [row] = await db
+    .select({ total: count() })
+    .from(samacharReports)
+    .where(eq(samacharReports.postId, parsed.data.postId));
+
+  if (Number(row?.total ?? 0) >= 3) {
+    await db
+      .update(samacharPosts)
+      .set({ hidden: true })
+      .where(eq(samacharPosts.id, parsed.data.postId));
+  }
+
+  logger.info("samachar_reported", { userId, postId: parsed.data.postId });
+  revalidatePath("/samachar");
+  return ok(null);
+}
+
+async function requireOwner(): Promise<{ userId: string } | null> {
+  const session = await getSession();
+  if (!session?.user?.id) return null;
+  if (!isOwnerEmail(session.user.email)) return null;
+  return { userId: session.user.id };
+}
+
+export async function ownerSetPostHidden(input: {
+  postId: string;
+  hidden: boolean;
+}): Promise<ActionResult<null>> {
+  const owner = await requireOwner();
+  if (!owner) return fail("AUTH_UNAUTHENTICATED");
+
+  const parsed = z
+    .object({ postId: z.string().uuid(), hidden: z.boolean() })
+    .safeParse(input);
+  if (!parsed.success) return fail("VALIDATION_FAILED");
+
+  await getDb()
+    .update(samacharPosts)
+    .set({ hidden: parsed.data.hidden })
+    .where(eq(samacharPosts.id, parsed.data.postId));
+
+  logger.info("samachar_owner_hide", {
+    ownerId: owner.userId,
+    postId: parsed.data.postId,
+    hidden: parsed.data.hidden,
+  });
+  revalidatePath("/samachar");
+  revalidatePath("/settings/samachar-audit");
+  return ok(null);
+}
+
+/** Ban = the existing DPDP soft-delete, plus their posts leave the wall. */
+export async function ownerBanSamacharUser(input: {
+  userId: string;
+}): Promise<ActionResult<null>> {
+  const owner = await requireOwner();
+  if (!owner) return fail("AUTH_UNAUTHENTICATED");
+
+  const parsed = z.object({ userId: z.string().uuid() }).safeParse(input);
+  if (!parsed.success) return fail("VALIDATION_FAILED");
+  if (parsed.data.userId === owner.userId) return fail("CONFLICT");
+
+  await getDb().transaction(async (tx) => {
+    await tx
+      .update(samacharPosts)
+      .set({ hidden: true })
+      .where(eq(samacharPosts.userId, parsed.data.userId));
+    await tx
+      .update(users)
+      .set({ deletedAt: new Date() })
+      .where(eq(users.id, parsed.data.userId));
+  });
+
+  logger.info("samachar_owner_ban", {
+    ownerId: owner.userId,
+    userId: parsed.data.userId,
+  });
+  revalidatePath("/samachar");
+  revalidatePath("/settings/samachar-audit");
+  return ok(null);
+}

@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { getActiveAnonThread } from "@/lib/anon/queries";
 import { requireEligibleUser } from "@/lib/auth/session";
-import { getMatchesForUser } from "@/lib/social/queries";
+import { getLikesYou, getMatchesForUser } from "@/lib/social/queries";
 import { ChatList } from "./chat-list";
 
 export const metadata: Metadata = { title: "Chat" };
@@ -9,9 +9,10 @@ export const dynamic = "force-dynamic";
 
 export default async function ChatPage() {
   const session = await requireEligibleUser();
-  const [matches, anonThread] = await Promise.all([
+  const [matches, anonThread, likes] = await Promise.all([
     getMatchesForUser(session.user.id),
     getActiveAnonThread(session.user.id),
+    getLikesYou(session.user.id),
   ]);
 
   const conversations = [...matches].sort((a, b) => {
@@ -27,6 +28,13 @@ export default async function ChatPage() {
         ...conversation,
         matchedAt: conversation.matchedAt.toISOString(),
         lastMessageAt: conversation.lastMessageAt?.toISOString() ?? null,
+      }))}
+      likes={likes.map((like) => ({
+        userId: like.userId,
+        name: like.name,
+        age: like.age,
+        photo: like.photo,
+        note: like.note,
       }))}
     />
   );

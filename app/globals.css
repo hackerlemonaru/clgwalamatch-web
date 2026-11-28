@@ -166,8 +166,11 @@
     padding-bottom: calc(1rem + var(--safe-bottom));
   }
 
+  /* One global reservation for the floating tab bar. Every page scrolls the
+     document, so this is the only place that needs to know the bar exists —
+     list tails, event cards and lifestyle rows can never be sliced by it. */
   .pb-tabbar {
-    padding-bottom: calc(var(--tabbar-height) + var(--safe-bottom) + 1.5rem);
+    padding-bottom: calc(88px + env(safe-area-inset-bottom, 0px) + 1rem);
   }
 
   .text-balance {

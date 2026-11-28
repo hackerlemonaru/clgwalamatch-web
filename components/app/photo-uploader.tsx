@@ -21,13 +21,17 @@ export function PhotoUploader({
   initial,
   max = 5,
   hint,
+  layout = "grid",
   onChange,
 }: {
   initial: Photo[];
   max?: number;
   hint?: string;
+  /** "strip" is the profile's horizontal film-strip; grid suits onboarding. */
+  layout?: "grid" | "strip";
   onChange?: (photos: Photo[]) => void;
 }) {
+  const strip = layout === "strip";
   const [photos, setPhotos] = useState<Photo[]>(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -97,11 +101,20 @@ export function PhotoUploader({
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="grid grid-cols-3 gap-2">
+      <div
+        className={
+          strip
+            ? "no-scrollbar -mx-1 flex snap-x gap-2 overflow-x-auto px-1 pb-1"
+            : "grid grid-cols-3 gap-2"
+        }
+      >
         {photos.map((photo, index) => (
           <div
             key={photo.id}
-            className="relative aspect-[3/4] overflow-hidden rounded-2xl bg-[var(--color-raised)] ring-1 ring-white/8"
+            className={[
+              "relative aspect-[3/4] overflow-hidden rounded-2xl bg-[var(--color-raised)] ring-1 ring-white/8",
+              strip ? "w-[112px] shrink-0 snap-start" : "",
+            ].join(" ")}
           >
             <Image
               src={photo.url}
@@ -144,7 +157,10 @@ export function PhotoUploader({
             type="button"
             onClick={() => inputRef.current?.click()}
             disabled={busy}
-            className="tap flex aspect-[3/4] flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed border-white/12 bg-white/3 text-[11px] font-semibold text-[var(--color-muted)] disabled:opacity-60"
+            className={[
+              "tap flex aspect-[3/4] flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed border-white/12 bg-white/3 text-[11px] font-semibold text-[var(--color-muted)] disabled:opacity-60",
+              strip ? "w-[112px] shrink-0 snap-start" : "",
+            ].join(" ")}
           >
             {busy ? (
               <Loader2 size={18} className="animate-spin" aria-hidden />

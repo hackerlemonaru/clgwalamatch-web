@@ -15,6 +15,7 @@ import {
 import Image from "next/image";
 import Link from "next/link";
 import { useMemo, useState } from "react";
+import { MatchesSection, type LikeTile } from "./matches-section";
 
 type Conversation = {
   matchId: string;
@@ -52,9 +53,11 @@ function firstName(name: string) {
 export function ChatList({
   conversations,
   anonThreadId,
+  likes,
 }: {
   conversations: Conversation[];
   anonThreadId: string | null;
+  likes: LikeTile[];
 }) {
   const [query, setQuery] = useState("");
   const [onlyUnread, setOnlyUnread] = useState(false);
@@ -168,6 +171,22 @@ export function ChatList({
           </span>
         </Link>
       </motion.div>
+
+      {/* The old Matches tab lives here now, collapsed so the inbox still
+          opens on conversations. */}
+      <MatchesSection
+        matches={conversations.map((conversation) => ({
+          matchId: conversation.matchId,
+          name: conversation.name,
+          age: conversation.age,
+          photo: conversation.photo,
+          lastMessage: conversation.lastMessage,
+          unread: conversation.unread,
+          matchedAt: conversation.matchedAt,
+          lastMessageAt: conversation.lastMessageAt,
+        }))}
+        likes={likes}
+      />
 
       {fresh.length > 0 ? (
         <section className="flex flex-col gap-2.5">

@@ -476,6 +476,28 @@ export function ProfileEditor({
 
       <PulseCard pulse={pulse} />
 
+      <section className="card flex flex-col gap-3 p-4">
+        <h3 className="text-[11px] font-bold tracking-[0.14em] text-[var(--color-ink)]/75 uppercase">
+          About you
+        </h3>
+        <button
+          type="button"
+          onClick={() => setSheet("bio")}
+          className="tap rounded-2xl bg-white/4 px-4 py-3 text-left"
+        >
+          <span className="text-muted text-[10px] font-bold tracking-[0.1em] uppercase">
+            Bio
+          </span>
+          <span className="mt-0.5 line-clamp-2 block text-[13px]">
+            {bio || (
+              <span className="text-disabled">
+                Write one line that isn&apos;t your branch.
+              </span>
+            )}
+          </span>
+        </button>
+      </section>
+
       <PhotoUploader
         initial={profile.photos.map((photo) => ({ id: photo.id, url: photo.url }))}
         max={5}
@@ -742,28 +764,6 @@ export function ProfileEditor({
         <p className="text-disabled text-[10px]">
           Optional, max four. Someone will challenge you.
         </p>
-      </section>
-
-      <section className="card flex flex-col gap-3 p-4">
-        <h3 className="text-[11px] font-bold tracking-[0.14em] text-[var(--color-ink)]/75 uppercase">
-          About you
-        </h3>
-        <button
-          type="button"
-          onClick={() => setSheet("bio")}
-          className="tap rounded-2xl bg-white/4 px-4 py-3 text-left"
-        >
-          <span className="text-muted text-[10px] font-bold tracking-[0.1em] uppercase">
-            Bio
-          </span>
-          <span className="mt-0.5 line-clamp-2 block text-[13px]">
-            {bio || (
-              <span className="text-disabled">
-                Write one line that isn&apos;t your branch.
-              </span>
-            )}
-          </span>
-        </button>
       </section>
 
       <section className="card flex flex-col gap-3 p-4">

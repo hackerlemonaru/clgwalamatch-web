@@ -24,6 +24,7 @@ export const LIMITS = {
   samacharPost: { points: 5, windowMs: 24 * 60 * 60 * 1000 },
   samacharUpvote: { points: 200, windowMs: 60 * 60 * 1000 },
   samacharReact: { points: 300, windowMs: 60 * 60 * 1000 },
+  samacharComment: { points: 30, windowMs: 60 * 60 * 1000 },
   media: { points: 1200, windowMs: 60 * 60 * 1000 },
 } satisfies Record<string, Limit>;
 

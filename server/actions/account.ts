@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { requireVerifiedUserId } from "@/lib/auth/guard";
 import { fail, ok, type ActionResult } from "@/lib/contracts/result";
 import { getDb } from "@/lib/db";
-import { photos, samacharPosts, users } from "@/lib/db/schema";
+import { photos, samacharComments, samacharPosts, users } from "@/lib/db/schema";
 import { logger, newRequestId } from "@/lib/observability/logger";
 import { deleteObject } from "@/lib/storage/r2";
 
@@ -37,6 +37,10 @@ export async function deleteAccount(): Promise<ActionResult<null>> {
       .update(samacharPosts)
       .set({ userId: null, branchFlair: null, collegeId: null })
       .where(eq(samacharPosts.userId, userId));
+    await tx
+      .update(samacharComments)
+      .set({ userId: null })
+      .where(eq(samacharComments.userId, userId));
   });
 
   await Promise.all(

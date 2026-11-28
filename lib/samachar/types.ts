@@ -25,7 +25,14 @@ export type SamacharPostView = {
   upvotes: number;
   reactionCount: number;
   reactions: Record<string, number>;
+  commentCount: number;
   viewerUpvoted: boolean;
   viewerReaction: Reaction | null;
+  createdAt: string;
+};
+
+export type SamacharCommentView = {
+  id: string;
+  body: string;
   createdAt: string;
 };

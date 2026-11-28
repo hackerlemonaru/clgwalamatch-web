@@ -1,6 +1,6 @@
 "use server";
 
-import { and, count, eq, sql } from "drizzle-orm";
+import { and, count, eq, isNull, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { requireVerifiedUserId } from "@/lib/auth/guard";
@@ -8,6 +8,7 @@ import { getSession } from "@/lib/auth/session";
 import { fail, ok, type ActionResult } from "@/lib/contracts/result";
 import { getDb } from "@/lib/db";
 import {
+  samacharComments,
   samacharPosts,
   samacharReactions,
   samacharReports,
@@ -18,12 +19,13 @@ import { isOwnerEmail } from "@/lib/env";
 import { findBanned } from "@/lib/moderation/banned-words";
 import { logger, newRequestId } from "@/lib/observability/logger";
 import { checkLimit } from "@/lib/ratelimit";
-import { getViewerFlair } from "@/lib/samachar/queries";
+import { getSamacharComments, getViewerFlair } from "@/lib/samachar/queries";
 import {
   REACTIONS,
   REPORT_REASONS,
   SECTIONS,
   type Reaction,
+  type SamacharCommentView,
   type SamacharPostView,
   type Section,
 } from "@/lib/samachar/types";
@@ -91,6 +93,7 @@ export async function createSamacharPost(input: {
     upvotes: created.upvotes,
     reactionCount: 0,
     reactions: {},
+    commentCount: 0,
     viewerUpvoted: false,
     viewerReaction: null,
     createdAt: created.createdAt.toISOString(),
@@ -154,6 +157,8 @@ export async function toggleSamacharUpvote(input: {
     .where(eq(samacharPosts.id, postId))
     .limit(1);
 
+  // No revalidatePath: the counter is already on screen optimistically, and a
+  // router refresh here is what made a second tap feel two seconds late.
   return ok({ upvoted: result.direction === 1, upvotes: row?.upvotes ?? 0 });
 }
 
@@ -190,8 +195,76 @@ export async function reactToSamacharPost(input: {
       set: { emoji: parsed.data.emoji },
     });
 
-  revalidatePath("/samachar");
   return ok({ emoji: parsed.data.emoji });
+}
+
+/** Payload for the detail overlay; a direct query import would drag pg into the client bundle. */
+export async function loadSamacharComments(input: {
+  postId: string;
+}): Promise<ActionResult<SamacharCommentView[]>> {
+  const userId = await requireVerifiedUserId();
+  if (!userId) return fail("AUTH_UNAUTHENTICATED");
+
+  const parsed = z.object({ postId: z.string().uuid() }).safeParse(input);
+  if (!parsed.success) return fail("VALIDATION_FAILED");
+
+  return ok(await getSamacharComments(parsed.data.postId));
+}
+
+/** Anonymous reply. Loaded lazily by the detail overlay, never with the wall. */
+export async function addSamacharComment(input: {
+  postId: string;
+  body: string;
+}): Promise<ActionResult<SamacharCommentView>> {
+  const userId = await requireVerifiedUserId();
+  if (!userId) return fail("AUTH_UNAUTHENTICATED");
+  if (!checkLimit("samacharComment", userId)) return fail("RATE_LIMITED");
+
+  const parsed = z
+    .object({ postId: z.string().uuid(), body: z.string().trim().min(1).max(280) })
+    .safeParse(input);
+  if (!parsed.success) return fail("VALIDATION_FAILED");
+
+  if (findBanned(parsed.data.body)) {
+    return fail("VALIDATION_FAILED", ABUSIVE_COPY);
+  }
+
+  const db = getDb();
+  const [post] = await db
+    .select({ id: samacharPosts.id })
+    .from(samacharPosts)
+    .where(
+      and(
+        eq(samacharPosts.id, parsed.data.postId),
+        eq(samacharPosts.hidden, false),
+        isNull(samacharPosts.deletedAt),
+      ),
+    )
+    .limit(1);
+  if (!post) return fail("NOT_FOUND");
+
+  const [created] = await db
+    .insert(samacharComments)
+    .values({ postId: parsed.data.postId, userId, body: parsed.data.body })
+    .returning({
+      id: samacharComments.id,
+      body: samacharComments.body,
+      createdAt: samacharComments.createdAt,
+    });
+
+  if (!created) return fail("INTERNAL");
+
+  logger.info("samachar_comment", {
+    userId,
+    postId: parsed.data.postId,
+    commentId: created.id,
+  });
+
+  return ok({
+    id: created.id,
+    body: created.body,
+    createdAt: created.createdAt.toISOString(),
+  });
 }
 
 /** Three independent reports auto-hide a post until the owner reviews it. */

@@ -50,6 +50,13 @@
       "when": 1795906798745,
       "tag": "0006_samachar_and_profile_fields",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1795908742677,
+      "tag": "0007_nervous_beast",
+      "breakpoints": true
     }
   ]
 }

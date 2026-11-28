@@ -553,6 +553,26 @@ export const samacharUpvotes = pgTable(
   (t) => [primaryKey({ columns: [t.postId, t.userId] })],
 );
 
+/**
+ * Anonymous replies. No author column is ever selected outside moderation; the
+ * counter on the wall is a grouped read, and the bodies load only when a post
+ * is opened so the wall never pays for comments nobody read.
+ */
+export const samacharComments = pgTable(
+  "samachar_comments",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    postId: uuid("post_id")
+      .notNull()
+      .references(() => samacharPosts.id, { onDelete: "cascade" }),
+    userId: text("user_id").references(() => users.id, { onDelete: "set null" }),
+    body: varchar("body", { length: 280 }).notNull(),
+    hidden: boolean("hidden").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("samachar_comments_post_idx").on(t.postId, t.createdAt)],
+);
+
 export const samacharReactions = pgTable(
   "samachar_reactions",
   {

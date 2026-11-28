@@ -2,12 +2,13 @@ import { and, desc, eq, gte, ilike, inArray, isNull, sql } from "drizzle-orm";
 import { getDb } from "@/lib/db";
 import {
   profiles,
+  samacharComments,
   samacharPosts,
   samacharReactions,
   samacharUpvotes,
   users,
 } from "@/lib/db/schema";
-import type { Reaction, SamacharPostView, Section } from "./types";
+import type { Reaction, SamacharCommentView, SamacharPostView, Section } from "./types";
 
 const LIVE = () => and(eq(samacharPosts.hidden, false), isNull(samacharPosts.deletedAt));
 
@@ -44,7 +45,7 @@ export async function getSamacharWall(userId: string): Promise<SamacharPostView[
 
   const ids = posts.map((post) => post.id);
 
-  const [countRows, voteRows, reactRows] = await Promise.all([
+  const [countRows, voteRows, reactRows, commentRows] = await Promise.all([
     db
       .select({
         postId: samacharReactions.postId,
@@ -66,6 +67,16 @@ export async function getSamacharWall(userId: string): Promise<SamacharPostView[
       .where(
         and(inArray(samacharReactions.postId, ids), eq(samacharReactions.userId, userId)),
       ),
+    db
+      .select({
+        postId: samacharComments.postId,
+        total: sql<number>`count(*)::int`,
+      })
+      .from(samacharComments)
+      .where(
+        and(inArray(samacharComments.postId, ids), eq(samacharComments.hidden, false)),
+      )
+      .groupBy(samacharComments.postId),
   ]);
 
   const reactionsByPost = new Map<string, Record<string, number>>();
@@ -77,6 +88,9 @@ export async function getSamacharWall(userId: string): Promise<SamacharPostView[
 
   const voted = new Set(voteRows.map((row) => row.postId));
   const myReaction = new Map(reactRows.map((row) => [row.postId, row.emoji as Reaction]));
+  const commentCounts = new Map(
+    commentRows.map((row) => [row.postId, Number(row.total)]),
+  );
 
   return posts.map((post) => {
     const reactions = reactionsByPost.get(post.id) ?? {};
@@ -89,6 +103,7 @@ export async function getSamacharWall(userId: string): Promise<SamacharPostView[
       upvotes: post.upvotes,
       reactionCount: Object.values(reactions).reduce((sum, value) => sum + value, 0),
       reactions,
+      commentCount: commentCounts.get(post.id) ?? 0,
       viewerUpvoted: voted.has(post.id),
       viewerReaction: myReaction.get(post.id) ?? null,
       createdAt: post.createdAt.toISOString(),
@@ -124,20 +139,46 @@ export async function getMostTalked(): Promise<FeaturedPost | null> {
   };
 }
 
-const LAUNCH = Date.UTC(2026, 11, 1);
+/** Everyone reads it in IST, whatever the server's clock is set to. */
+export const SAMACHAR_TZ = "Asia/Kolkata";
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+const LAUNCH_IST = Date.UTC(2026, 11, 1) - IST_OFFSET_MS;
 
-/** Issue #1 on launch day; a simple day counter, no stored state. */
+/** Issue #1 on launch day; a simple IST day counter, no stored state. */
 export function issueNumber(now = new Date()): number {
-  const days = Math.floor((now.getTime() - LAUNCH) / 86_400_000);
+  const days = Math.floor((now.getTime() - LAUNCH_IST) / 86_400_000);
   return Math.max(1, days + 1);
 }
 
 export function issueDate(now = new Date()): string {
   return now.toLocaleDateString("en-IN", {
+    timeZone: SAMACHAR_TZ,
     weekday: "long",
     day: "numeric",
     month: "long",
   });
+}
+
+/** Fetched only when a post is opened, so the wall stays one page-load cheap. */
+export async function getSamacharComments(
+  postId: string,
+): Promise<SamacharCommentView[]> {
+  const rows = await getDb()
+    .select({
+      id: samacharComments.id,
+      body: samacharComments.body,
+      createdAt: samacharComments.createdAt,
+    })
+    .from(samacharComments)
+    .where(and(eq(samacharComments.postId, postId), eq(samacharComments.hidden, false)))
+    .orderBy(samacharComments.createdAt)
+    .limit(200);
+
+  return rows.map((row) => ({
+    id: row.id,
+    body: row.body,
+    createdAt: row.createdAt.toISOString(),
+  }));
 }
 
 /** Branch flair for the composer: CSE, ECE, … only when the profile has it. */

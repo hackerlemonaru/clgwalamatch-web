@@ -1,8 +1,8 @@
 "use client";
 
 import { AnimatePresence, motion } from "framer-motion";
-import { Flag, Loader2, Plus, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { Flag, Loader2, MessageCircle, Plus, Send, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Sheet } from "@/components/ui/sheet";
 import { findBanned } from "@/lib/moderation/banned-words";
 import type { FeaturedPost } from "@/lib/samachar/queries";
@@ -13,11 +13,14 @@ import {
   SECTION_LABEL,
   type Reaction,
   type ReportReason,
+  type SamacharCommentView,
   type SamacharPostView,
   type Section,
 } from "@/lib/samachar/types";
 import {
+  addSamacharComment,
   createSamacharPost,
+  loadSamacharComments,
   reactToSamacharPost,
   reportSamacharPost,
   toggleSamacharUpvote,
@@ -91,26 +94,57 @@ export function SamacharFeed({
   const [reportOpen, setReportOpen] = useState(false);
   const [trayOpen, setTrayOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [comments, setComments] = useState<Record<string, SamacharCommentView[]>>({});
+  const [commentsLoading, setCommentsLoading] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  /** One serial queue per post: taps never wait, the server still sees them in order. */
+  const queues = useRef(new Map<string, Promise<unknown>>());
 
   const detail = useMemo(
     () => posts.find((post) => post.id === detailId) ?? null,
     [detailId, posts],
   );
+  const detailComments = detail ? (comments[detail.id] ?? []) : [];
+  const draftBanned = Boolean(findBanned(draft));
 
   useEffect(() => {
     setTrayOpen(false);
+    setDraft("");
   }, [detailId]);
+
+  /** Nothing in the UI awaits this; the action runs behind the optimistic state. */
+  const enqueue = useCallback((key: string, task: () => Promise<void>) => {
+    const previous = queues.current.get(key) ?? Promise.resolve();
+    const next = previous.then(task, task);
+    queues.current.set(key, next);
+    void next.finally(() => {
+      if (queues.current.get(key) === next) queues.current.delete(key);
+    });
+  }, []);
 
   function flash(text: string) {
     setToast(text);
     window.setTimeout(() => setToast(null), 2200);
   }
 
-  async function upvote(post: SamacharPostView) {
-    if (busyId) return;
-    setBusyId(post.id);
-    const snapshot = post;
+  useEffect(() => {
+    if (!detailId) return;
+    const postId = detailId;
+    if (comments[postId]) return;
+    setCommentsLoading(postId);
+    void loadSamacharComments({ postId })
+      .then((result) => {
+        if (result.ok) {
+          setComments((current) => ({ ...current, [postId]: result.data }));
+        }
+      })
+      .finally(() => {
+        setCommentsLoading((current) => (current === postId ? null : current));
+      });
+  }, [detailId, comments]);
+
+  function upvote(post: SamacharPostView) {
     setPosts((current) =>
       current.map((item) =>
         item.id === post.id
@@ -122,28 +156,28 @@ export function SamacharFeed({
           : item,
       ),
     );
-    const result = await toggleSamacharUpvote({ postId: post.id });
-    setBusyId(null);
-    if (!result.ok) {
+    enqueue(`vote:${post.id}`, async () => {
+      const result = await toggleSamacharUpvote({ postId: post.id });
+      if (!result.ok) {
+        flash(result.message);
+        return;
+      }
       setPosts((current) =>
-        current.map((item) => (item.id === snapshot.id ? snapshot : item)),
+        current.map((item) =>
+          item.id === post.id
+            ? {
+                ...item,
+                viewerUpvoted: result.data.upvoted,
+                upvotes: result.data.upvotes,
+              }
+            : item,
+        ),
       );
-      flash(result.message);
-      return;
-    }
-    setPosts((current) =>
-      current.map((item) =>
-        item.id === post.id
-          ? { ...item, viewerUpvoted: result.data.upvoted, upvotes: result.data.upvotes }
-          : item,
-      ),
-    );
+    });
   }
 
-  async function react(post: SamacharPostView, emoji: Reaction) {
-    if (busyId) return;
+  function react(post: SamacharPostView, emoji: Reaction) {
     if (post.viewerReaction === emoji) return;
-    setBusyId(post.id);
     const previous = post.viewerReaction;
     setPosts((current) =>
       current.map((item) => {
@@ -159,9 +193,58 @@ export function SamacharFeed({
         };
       }),
     );
-    const result = await reactToSamacharPost({ postId: post.id, emoji });
-    setBusyId(null);
-    if (!result.ok) flash(result.message);
+    enqueue(`react:${post.id}`, async () => {
+      const result = await reactToSamacharPost({ postId: post.id, emoji });
+      if (!result.ok) flash(result.message);
+    });
+  }
+
+  function submitComment() {
+    if (!detail) return;
+    const body = draft.trim();
+    if (!body || sending || body.length > 280 || findBanned(body)) return;
+    const postId = detail.id;
+    const tempId = `pending-${Date.now()}`;
+    setDraft("");
+    setSending(true);
+    setComments((current) => ({
+      ...current,
+      [postId]: [
+        ...(current[postId] ?? []),
+        { id: tempId, body, createdAt: new Date().toISOString() },
+      ],
+    }));
+    setPosts((current) =>
+      current.map((item) =>
+        item.id === postId ? { ...item, commentCount: item.commentCount + 1 } : item,
+      ),
+    );
+    void addSamacharComment({ postId, body })
+      .then((result) => {
+        if (!result.ok) {
+          setComments((current) => ({
+            ...current,
+            [postId]: (current[postId] ?? []).filter((item) => item.id !== tempId),
+          }));
+          setPosts((current) =>
+            current.map((item) =>
+              item.id === postId
+                ? { ...item, commentCount: Math.max(0, item.commentCount - 1) }
+                : item,
+            ),
+          );
+          setDraft(body);
+          flash(result.message);
+          return;
+        }
+        setComments((current) => ({
+          ...current,
+          [postId]: (current[postId] ?? []).map((item) =>
+            item.id === tempId ? result.data : item,
+          ),
+        }));
+      })
+      .finally(() => setSending(false));
   }
 
   async function report(reason: ReportReason) {
@@ -265,6 +348,11 @@ export function SamacharFeed({
                   {post.reactionCount > 0 ? (
                     <span>{post.reactionCount} react</span>
                   ) : null}
+                  {post.commentCount > 0 ? (
+                    <span className="flex items-center gap-1">
+                      <MessageCircle size={10} aria-hidden /> {post.commentCount}
+                    </span>
+                  ) : null}
                 </div>
               </button>
             </li>
@@ -335,11 +423,76 @@ export function SamacharFeed({
                 {detail.body}
               </p>
 
+              <section className="mt-7">
+                <p className="text-muted text-[10px] font-bold tracking-[0.16em] uppercase">
+                  Comments · {detail.commentCount}
+                </p>
+
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    submitComment();
+                  }}
+                  className="mt-2.5 flex items-center gap-2"
+                >
+                  <input
+                    value={draft}
+                    onChange={(event) => setDraft(event.target.value.slice(0, 280))}
+                    maxLength={280}
+                    placeholder="comment anonymously…"
+                    aria-label="Write a comment"
+                    className="h-11 min-w-0 flex-1 rounded-full border border-white/10 bg-white/5 px-4 text-[13px] focus:border-[var(--color-accent)]/60 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!draft.trim() || sending || draftBanned}
+                    aria-label="Send comment"
+                    className="tap grid size-11 shrink-0 place-items-center rounded-full text-white disabled:opacity-40"
+                    style={{ backgroundColor: "#ff3b5c" }}
+                  >
+                    {sending ? (
+                      <Loader2 size={15} className="animate-spin" aria-hidden />
+                    ) : (
+                      <Send size={15} aria-hidden />
+                    )}
+                  </button>
+                </form>
+                {draftBanned ? (
+                  <p className="bg-danger/10 text-danger mt-2 rounded-xl px-3 py-2 text-[11px]">
+                    abusive words not allowed — rephrase and post
+                  </p>
+                ) : null}
+
+                {commentsLoading === detail.id ? (
+                  <p className="text-disabled mt-3 text-[11.5px]">loading the trail…</p>
+                ) : detailComments.length === 0 ? (
+                  <p className="text-disabled mt-3 text-[11.5px]">
+                    no comments yet. say the thing.
+                  </p>
+                ) : (
+                  <ul className="mt-3 flex flex-col gap-2">
+                    {detailComments.map((comment) => (
+                      <li
+                        key={comment.id}
+                        className="rounded-2xl border border-white/8 bg-white/[0.04] px-3.5 py-2.5"
+                      >
+                        <p className="text-[13.5px] leading-relaxed whitespace-pre-wrap">
+                          {comment.body}
+                        </p>
+                        <p className="text-disabled mt-1.5 text-[9.5px] font-semibold tracking-wide uppercase">
+                          {timeAgo(comment.createdAt)} · anonymous
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+
               <div className="mt-auto pt-8">
                 <div className="flex items-stretch gap-2">
                   <button
                     type="button"
-                    onClick={() => void upvote(detail)}
+                    onClick={() => upvote(detail)}
                     aria-pressed={detail.viewerUpvoted}
                     className={[
                       "tap flex h-12 flex-1 items-center justify-center gap-2 rounded-full border text-[13px] font-extrabold",
@@ -381,7 +534,7 @@ export function SamacharFeed({
                             <button
                               key={emoji}
                               type="button"
-                              onClick={() => void react(detail, emoji)}
+                              onClick={() => react(detail, emoji)}
                               aria-pressed={mine}
                               aria-label={`React ${emoji}`}
                               className={[
@@ -467,18 +620,18 @@ function Masthead({ issue, today }: { issue: number; today: string }) {
     >
       <div className="flex items-start justify-between gap-2">
         <h1
-          className="text-[clamp(40px,11.5vw,52px)] leading-none"
-          style={{ fontFamily: SERIF, fontWeight: 900, letterSpacing: "0.18em" }}
+          className="min-w-0 text-[clamp(26px,8.2vw,38px)] leading-none whitespace-nowrap"
+          style={{ fontFamily: SERIF, fontWeight: 900, letterSpacing: "0.12em" }}
         >
           SAMACHAR
         </h1>
-        <span className="mt-1 shrink-0 opacity-90">
-          <Kabootar />
+        <span className="mt-0.5 shrink-0 opacity-90">
+          <Kabootar size={38} />
         </span>
       </div>
 
       <p
-        className="mt-3 text-[10.5px] font-bold tracking-[0.16em] uppercase"
+        className="mt-3 text-[10px] font-bold tracking-[0.13em] uppercase"
         style={{ color: INK_SOFT }}
       >
         Issue #{issue} · {today} · Price: free

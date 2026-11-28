@@ -53,6 +53,7 @@ pnpm typecheck && pnpm lint && pnpm test && pnpm build
 
 ```bash
 pnpm db:seed:demo    # 4 demo profiles per metro + matches, chats, inbound likes
+pnpm db:seed:events  # a demo campus board (hackathon, meetup, workshop, ...)
 pnpm db:demo:clean   # removes every is_demo row and everything they created
 ```
 

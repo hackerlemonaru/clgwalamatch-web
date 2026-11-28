@@ -18,6 +18,9 @@ export const LIMITS = {
   message: { points: 120, windowMs: 60 * 60 * 1000 },
   report: { points: 20, windowMs: 60 * 60 * 1000 },
   upload: { points: 30, windowMs: 60 * 60 * 1000 },
+  event: { points: 8, windowMs: 60 * 60 * 1000 },
+  eventJoin: { points: 40, windowMs: 60 * 60 * 1000 },
+  media: { points: 1200, windowMs: 60 * 60 * 1000 },
 } satisfies Record<string, Limit>;
 
 function sweep(now: number): void {

@@ -26,10 +26,23 @@ function createDb() {
     // Small pool: managed Postgres (Neon pooled/session) and a ₹0 plan do not
     // want ten sockets per serverless instance, and a burst of connections is
     // exactly how a campus-WiFi user ends up with a 500.
-    max: Number(process.env.DATABASE_POOL_MAX ?? 5),
-    idle_timeout: 30,
-    connect_timeout: 30,
-    max_lifetime: 60 * 10,
+    max: Number(process.env.DATABASE_POOL_MAX ?? 10),
+    /**
+     * Keep sockets warm. A Neon pooler handshake from India to ap-southeast-1
+     * measured 1.5s here, versus 150ms for a warm query — so an idle socket is
+     * far cheaper than a fresh one. 4 minutes sits just under Neon's own idle
+     * cutoff, so we never hand back a connection the pooler already dropped.
+     */
+    idle_timeout: 240,
+    connect_timeout: 15,
+    max_lifetime: 60 * 30,
+    /**
+     * Skip the type-introspection round trip postgres.js fires on every new
+     * connection (110ms each from here). Safe because no query returns a bare
+     * `text[]` — every list column is jsonb and every aggregate is `json_agg`,
+     * which is parsed regardless of this flag.
+     */
+    fetch_types: false,
     // Neon/Supabase/pg all work over this single client.
     prepare: false,
   });

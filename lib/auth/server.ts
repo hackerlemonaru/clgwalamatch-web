@@ -49,10 +49,18 @@ function buildAuth() {
       expiresIn: 60 * 60 * 24 * 30,
       updateAge: 60 * 60 * 24,
       /**
-       * No cookie cache: the 18+ gate and every safety change must be true on
-       * the very next request, not up to five minutes later. One indexed read.
+       * The signed cookie carries the session payload for 60 seconds. This is
+       * measured, not theoretical: resolving the session from Postgres cost
+       * ~620ms per page from India to the Singapore region, and it is the first
+       * of four sequential reads, so it set the floor for every tab tap.
+       *
+       * The gate that actually matters — 18+ verified and not deleted — is
+       * still read from `users` on every request (lib/auth/verified.ts), so a
+       * deleted account or an unverified one is blocked immediately. Only
+       * session revocation lags, by at most a minute, and the cookie is
+       * HMAC-signed with BETTER_AUTH_SECRET so it cannot be forged.
        */
-      cookieCache: { enabled: false },
+      cookieCache: { enabled: true, maxAge: 60 },
     },
     emailAndPassword: {
       enabled: true,

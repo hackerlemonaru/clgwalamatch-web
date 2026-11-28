@@ -5,6 +5,7 @@ import { requireEligibleUser } from "@/lib/auth/session";
 export const dynamic = "force-dynamic";
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
+  // Layout and page share this read: requireEligibleUser is request-cached.
   await requireEligibleUser();
 
   return (

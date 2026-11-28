@@ -3,46 +3,55 @@
 /*
   clgwalamatch design tokens — Bible §5. Do not freelance the brand.
   Accent is one hex in one CSS variable: swap --color-accent to rebrand.
+
+  The surfaces below are a deeper, layered version of the same palette: a
+  near-black canvas so photography carries the screen, two raised levels for
+  glass cards, and a single accent used sparingly. Everything else is neutral.
 */
 @theme {
-  --color-canvas: #121417;
-  --color-surface: #1b1e23;
-  --color-raised: #22262d;
-  --color-line: #2b3038;
-  --color-ink: #f4f6f8;
-  --color-muted: #9aa4b2;
-  --color-disabled: #5a6472;
+  --color-canvas: #0b0c0f;
+  --color-surface: #14161b;
+  --color-raised: #1d2027;
+  --color-line: #282c35;
+  --color-ink: #f6f7f9;
+  --color-muted: #98a1b0;
+  --color-disabled: #5b6472;
   --color-accent: #ff4d6d;
+  --color-accent-soft: #ff8fa3;
+  --color-accent-deep: #d62f52;
   --color-success: #2ecc8f;
   --color-warning: #f5a524;
-  --color-danger: #ff4d4d;
+  --color-danger: #ff5a5a;
 
-  --radius-card: 16px;
-  --radius-sheet: 24px;
+  --radius-card: 20px;
+  --radius-sheet: 28px;
 
   --font-sans:
-    ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
-    "Noto Sans", sans-serif;
+    var(--font-manrope), ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, "Noto Sans", sans-serif;
+  --font-display: var(--font-manrope), ui-sans-serif, system-ui, sans-serif;
 
-  --text-xs: 12px;
-  --text-sm: 14px;
-  --text-base: 16px;
-  --text-lg: 20px;
-  --text-xl: 28px;
-  --text-2xl: 40px;
+  --text-xs: 11px;
+  --text-sm: 13px;
+  --text-base: 15px;
+  --text-lg: 19px;
+  --text-xl: 26px;
+  --text-2xl: 34px;
 }
 
 @layer base {
   :root {
     --safe-top: env(safe-area-inset-top, 0px);
     --safe-bottom: env(safe-area-inset-bottom, 0px);
-    --tabbar-height: 60px;
+    --tabbar-height: 68px;
+    --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   html {
     height: 100%;
     -webkit-tap-highlight-color: transparent;
     -webkit-text-size-adjust: 100%;
+    color-scheme: dark;
   }
 
   body {
@@ -51,17 +60,19 @@
     color: var(--color-ink);
     font-family: var(--font-sans);
     font-size: var(--text-base);
-    line-height: 1.35;
+    line-height: 1.4;
+    letter-spacing: -0.01em;
     -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
     overscroll-behavior-y: none;
   }
 
   h1,
   h2,
   h3 {
-    line-height: 1.2;
-    letter-spacing: -0.015em;
-    font-weight: 700;
+    line-height: 1.15;
+    letter-spacing: -0.03em;
+    font-weight: 800;
   }
 
   ::selection {
@@ -69,7 +80,7 @@
   }
 
   :focus-visible {
-    outline: 2px solid color-mix(in oklab, var(--color-accent) 60%, transparent);
+    outline: 2px solid color-mix(in oklab, var(--color-accent) 70%, transparent);
     outline-offset: 2px;
   }
 
@@ -86,6 +97,20 @@
   select {
     font-size: 16px;
   }
+
+  /* A quiet ambient wash instead of flat black: two soft brand glows that make
+     glass surfaces read as glass. Fixed, so it never repaints on scroll. */
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    background:
+      radial-gradient(60% 40% at 12% 0%, rgba(255, 77, 109, 0.16), transparent 70%),
+      radial-gradient(55% 45% at 92% 8%, rgba(120, 90, 255, 0.14), transparent 72%),
+      radial-gradient(70% 50% at 50% 108%, rgba(255, 77, 109, 0.08), transparent 70%);
+  }
 }
 
 @layer utilities {
@@ -98,11 +123,95 @@
   }
 
   .pb-tabbar {
-    padding-bottom: calc(var(--tabbar-height) + var(--safe-bottom) + 1rem);
+    padding-bottom: calc(var(--tabbar-height) + var(--safe-bottom) + 1.5rem);
   }
 
   .text-balance {
     text-wrap: balance;
+  }
+
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Frosted layer used by the tab bar, headers and sheets. The inset ring is
+     what sells the "glass edge" — a 1px highlight inside the border. */
+  .glass {
+    background-color: color-mix(in oklab, #14161b 68%, transparent);
+    backdrop-filter: blur(22px) saturate(160%);
+    -webkit-backdrop-filter: blur(22px) saturate(160%);
+    box-shadow:
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.07),
+      0 18px 40px -18px rgba(0, 0, 0, 0.9);
+  }
+
+  .glass-strong {
+    background-color: color-mix(in oklab, #101216 86%, transparent);
+    backdrop-filter: blur(30px) saturate(170%);
+    -webkit-backdrop-filter: blur(30px) saturate(170%);
+    box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.09);
+  }
+
+  .card {
+    background-color: color-mix(in oklab, #14161b 92%, transparent);
+    border: 1px solid color-mix(in oklab, #ffffff 7%, transparent);
+    border-radius: var(--radius-card);
+    box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.04);
+  }
+
+  .accent-gradient {
+    background-image: linear-gradient(135deg, #ff5f7e 0%, #ff4d6d 45%, #e02a58 100%);
+  }
+
+  .text-gradient {
+    background-image: linear-gradient(120deg, #ffffff 20%, #ffb3c1 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  .tap {
+    transition:
+      transform 180ms var(--ease-spring),
+      background-color 180ms var(--ease-spring),
+      opacity 180ms var(--ease-spring);
+  }
+
+  .tap:active {
+    transform: scale(0.96);
+  }
+
+  .enter {
+    animation: enter 420ms var(--ease-spring) both;
+  }
+
+  .enter-2 {
+    animation: enter 420ms var(--ease-spring) 60ms both;
+  }
+
+  .enter-3 {
+    animation: enter 420ms var(--ease-spring) 120ms both;
+  }
+}
+
+@keyframes enter {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes shimmer {
+  100% {
+    transform: translateX(100%);
   }
 }
 

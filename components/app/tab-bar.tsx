@@ -1,41 +1,104 @@
 "use client";
 
-import { Compass, Heart, MessageCircle, User } from "lucide-react";
+import { motion } from "framer-motion";
+import { CalendarDays, Compass, Heart, MessageCircle, User } from "lucide-react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
+import { useEffect, useState } from "react";
 
 const TABS = [
   { href: "/discover", label: "Discover", icon: Compass },
   { href: "/matches", label: "Matches", icon: Heart },
+  { href: "/events", label: "Events", icon: CalendarDays },
   { href: "/chat", label: "Chat", icon: MessageCircle },
   { href: "/settings", label: "Profile", icon: User },
 ] as const;
 
-/** Bottom navigation only — thumb territory, 56px targets, no hover states. */
+/**
+ * Floating glass tab bar.
+ *
+ * Three things make it feel native rather than web:
+ *  - it detaches from the edge and floats over the content,
+ *  - the active pill slides between tabs on a spring,
+ *  - the tapped tab highlights on pointer-down, before navigation, so the app
+ *    never feels like it is waiting on the network.
+ *
+ * All five destinations are warmed with router.prefetch() after mount: the
+ * data is usually already in the client router cache by the time a thumb
+ * reaches the bar.
+ */
 export function TabBar() {
   const pathname = usePathname();
+  const router = useRouter();
+  const [pending, setPending] = useState<string | null>(null);
+
+  useEffect(() => {
+    for (const tab of TABS) router.prefetch(tab.href);
+    setPending(null);
+  }, [pathname, router]);
+
+  const current =
+    TABS.find((tab) => pathname === tab.href || pathname.startsWith(`${tab.href}/`))
+      ?.href ?? null;
+  const active = pending ?? current;
+
+  // A conversation is a full-screen room: the composer owns the bottom edge.
+  if (/^\/chat\/[^/]+$/.test(pathname)) return null;
 
   return (
     <nav
       aria-label="Main"
-      className="border-line bg-canvas/95 fixed inset-x-0 bottom-0 z-40 mx-auto w-full max-w-[430px] border-t backdrop-blur"
-      style={{ paddingBottom: "var(--safe-bottom)" }}
+      className="fixed inset-x-0 bottom-0 z-40 mx-auto w-full max-w-[430px] px-3"
+      style={{ paddingBottom: "calc(0.5rem + var(--safe-bottom))" }}
     >
-      <ul className="flex h-[var(--tabbar-height)] items-stretch">
+      <ul className="glass relative flex h-[var(--tabbar-height)] items-stretch rounded-[26px] border border-white/8 p-1.5">
         {TABS.map(({ href, label, icon: Icon }) => {
-          const active = pathname === href || pathname.startsWith(`${href}/`);
+          const isActive = active === href;
           return (
-            <li key={href} className="flex-1">
+            <li key={href} className="relative flex-1">
               <Link
                 href={href}
-                aria-current={active ? "page" : undefined}
-                className={[
-                  "flex h-full flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors",
-                  active ? "text-accent" : "text-muted",
-                ].join(" ")}
+                prefetch
+                aria-current={current === href ? "page" : undefined}
+                onPointerDown={() => {
+                  setPending(href);
+                  if (typeof navigator !== "undefined" && "vibrate" in navigator) {
+                    navigator.vibrate?.(8);
+                  }
+                }}
+                className="relative flex h-full flex-col items-center justify-center gap-1"
               >
-                <Icon size={22} strokeWidth={active ? 2 : 1.5} aria-hidden />
-                {label}
+                {isActive ? (
+                  <motion.span
+                    layoutId="tab-pill"
+                    transition={{ type: "spring", stiffness: 420, damping: 34 }}
+                    className="absolute inset-x-1 inset-y-0 rounded-[20px] bg-white/8"
+                    aria-hidden
+                  />
+                ) : null}
+                <motion.span
+                  animate={{
+                    y: isActive ? -1 : 0,
+                    scale: isActive ? 1.08 : 1,
+                  }}
+                  transition={{ type: "spring", stiffness: 420, damping: 26 }}
+                  className="relative z-10"
+                >
+                  <Icon
+                    size={21}
+                    strokeWidth={isActive ? 2.1 : 1.6}
+                    className={isActive ? "text-accent" : "text-muted"}
+                    aria-hidden
+                  />
+                </motion.span>
+                <span
+                  className={[
+                    "relative z-10 text-[10px] font-semibold tracking-tight transition-colors",
+                    isActive ? "text-ink" : "text-muted",
+                  ].join(" ")}
+                >
+                  {label}
+                </span>
               </Link>
             </li>
           );

@@ -3,18 +3,23 @@
 import { Camera, Loader2, Plus, Star, Trash2 } from "lucide-react";
 import Image from "next/image";
 import { useRef, useState } from "react";
-import { Button } from "@/components/ui/button";
 import { deletePhoto, makePrimaryPhoto } from "@/server/actions/photos";
 
 type Photo = { id: string; url: string };
 
+const MAX_BYTES = 8 * 1024 * 1024;
+
 /**
  * Uploads straight to our route handler, which streams the bytes to R2. No
  * presigned URL in the browser, no bucket key in the client, no CORS.
+ *
+ * The size limit is not advertised up front — a rule printed under a photo grid
+ * is noise. It appears only when a photo actually breaks it, with the file's
+ * real weight, so the message is about their file and not about our policy.
  */
 export function PhotoUploader({
   initial,
-  max = 6,
+  max = 5,
   hint,
   onChange,
 }: {
@@ -24,18 +29,34 @@ export function PhotoUploader({
   onChange?: (photos: Photo[]) => void;
 }) {
   const [photos, setPhotos] = useState<Photo[]>(initial);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   function update(next: Photo[]) {
     setPhotos(next);
     onChange?.(next);
   }
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
 
   async function upload(file: File) {
-    setBusy(true);
     setError(null);
+
+    if (photos.length >= max) {
+      setError(
+        `You've got ${max} photos — that's the limit. Remove one to upload another.`,
+      );
+      return;
+    }
+
+    if (file.size > MAX_BYTES) {
+      const size = (file.size / (1024 * 1024)).toFixed(1);
+      setError(
+        `That photo is ${size} MB, which is over the 8 MB limit. Try a smaller version — a compressed JPEG works fine.`,
+      );
+      return;
+    }
+
+    setBusy(true);
     const body = new FormData();
     body.append("file", file);
 
@@ -58,6 +79,7 @@ export function PhotoUploader({
   }
 
   async function remove(id: string) {
+    setError(null);
     update(photos.filter((photo) => photo.id !== id));
     const result = await deletePhoto({ photoId: id });
     if (!result.ok) setError(result.message);
@@ -79,7 +101,7 @@ export function PhotoUploader({
         {photos.map((photo, index) => (
           <div
             key={photo.id}
-            className="bg-raised relative aspect-[4/5] overflow-hidden rounded-xl"
+            className="relative aspect-[3/4] overflow-hidden rounded-2xl bg-[var(--color-raised)] ring-1 ring-white/8"
           >
             <Image
               src={photo.url}
@@ -88,28 +110,32 @@ export function PhotoUploader({
               sizes="120px"
               className="object-cover"
             />
+            <div className="absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-black/70 to-transparent" />
             {index === 0 ? (
-              <span className="bg-accent text-canvas absolute top-1 left-1 rounded-full px-2 py-0.5 text-[10px] font-bold">
-                Main
+              <span className="accent-gradient absolute top-1.5 left-1.5 rounded-full px-2 py-0.5 text-[9px] font-extrabold tracking-wide text-white uppercase">
+                Profile pic
               </span>
             ) : (
               <button
                 type="button"
                 onClick={() => makePrimary(photo.id)}
-                aria-label="Make this the main photo"
-                className="absolute top-1 left-1 grid size-7 place-items-center rounded-full bg-black/60 text-white"
+                aria-label="Make this the profile picture"
+                className="absolute top-1.5 left-1.5 grid size-7 place-items-center rounded-full bg-black/55 text-white backdrop-blur"
               >
-                <Star size={13} aria-hidden />
+                <Star size={12} aria-hidden />
               </button>
             )}
             <button
               type="button"
               onClick={() => remove(photo.id)}
               aria-label={`Remove photo ${index + 1}`}
-              className="absolute top-1 right-1 grid size-7 place-items-center rounded-full bg-black/60 text-white"
+              className="absolute top-1.5 right-1.5 grid size-7 place-items-center rounded-full bg-black/55 text-white backdrop-blur"
             >
-              <Trash2 size={13} aria-hidden />
+              <Trash2 size={12} aria-hidden />
             </button>
+            <span className="absolute bottom-1.5 left-2 text-[9px] font-bold text-white/80">
+              {index + 1}
+            </span>
           </div>
         ))}
 
@@ -118,14 +144,16 @@ export function PhotoUploader({
             type="button"
             onClick={() => inputRef.current?.click()}
             disabled={busy}
-            className="border-line text-muted hover:text-ink flex aspect-[4/5] flex-col items-center justify-center gap-1 rounded-xl border border-dashed text-xs disabled:opacity-60"
+            className="tap flex aspect-[3/4] flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed border-white/12 bg-white/3 text-[11px] font-semibold text-[var(--color-muted)] disabled:opacity-60"
           >
             {busy ? (
               <Loader2 size={18} className="animate-spin" aria-hidden />
             ) : (
-              <Plus size={18} aria-hidden />
+              <span className="grid size-9 place-items-center rounded-full bg-white/6">
+                <Plus size={16} aria-hidden />
+              </span>
             )}
-            {busy ? "Uploading" : "Add"}
+            {busy ? "Uploading" : "Add photo"}
           </button>
         ) : null}
       </div>
@@ -141,21 +169,20 @@ export function PhotoUploader({
         }}
       />
 
-      <p className="text-disabled flex items-center gap-1.5 text-xs">
-        <Camera size={13} aria-hidden />
-        {hint ?? "First photo is your main. JPG/PNG/WebP, up to 8 MB each."}
-      </p>
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-disabled flex items-center gap-1.5 text-[11px]">
+          <Camera size={12} aria-hidden />
+          {hint ?? "Tap ★ to make a photo your profile picture."}
+        </p>
+        <p className="text-disabled shrink-0 text-[11px] font-semibold">
+          {photos.length}/{max}
+        </p>
+      </div>
 
       {error ? (
         <p role="alert" className="bg-danger/10 text-danger rounded-xl px-3 py-2 text-xs">
           {error}
         </p>
-      ) : null}
-
-      {photos.length === 0 ? (
-        <Button variant="ghost" onClick={() => inputRef.current?.click()} disabled={busy}>
-          Choose a photo
-        </Button>
       ) : null}
     </div>
   );

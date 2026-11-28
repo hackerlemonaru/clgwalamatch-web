@@ -158,7 +158,7 @@ export function Thread({
   }
 
   return (
-    <div className="fixed inset-x-0 top-0 bottom-[calc(var(--tabbar-height)+var(--safe-bottom))] z-30 mx-auto flex w-full max-w-[430px] flex-col bg-[var(--color-canvas)]">
+    <div className="fixed inset-x-0 top-0 bottom-0 z-30 mx-auto flex w-full max-w-[430px] flex-col bg-[var(--color-canvas)]">
       <header
         className="border-line flex items-center gap-2 border-b px-3 pb-2"
         style={{ paddingTop: "calc(0.75rem + var(--safe-top))" }}

@@ -8,7 +8,14 @@ import { NextResponse, type NextRequest } from "next/server";
  * not import Better Auth here: its cookie utilities pull Node APIs that the
  * Edge runtime lacks.
  */
-const PROTECTED = ["/onboarding", "/discover", "/matches", "/chat", "/settings"] as const;
+const PROTECTED = [
+  "/onboarding",
+  "/discover",
+  "/matches",
+  "/chat",
+  "/events",
+  "/settings",
+] as const;
 
 // Better Auth prefixes the cookie with our cookiePrefix, and adds __Secure- in
 // production because the cookie is Secure there.
@@ -43,6 +50,7 @@ export const config = {
     "/discover/:path*",
     "/matches/:path*",
     "/chat/:path*",
+    "/events/:path*",
     "/settings/:path*",
   ],
 };

@@ -26,11 +26,58 @@ function allowedOrigins(): string[] | undefined {
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
-  allowedDevOrigins: ["localhost", "127.0.0.1"],
+  /**
+   * Next 15 renders a floating "N" badge over the app in development. It is
+   * not part of the product and it sat on top of the tab bar.
+   */
+  devIndicators: false,
   experimental: {
+    /**
+     * Tab navigation is the whole app. Next 15 changed the client router cache
+     * for dynamic pages to 0 seconds, so every tap re-ran the session read and
+     * every query before painting — the 3-4 second taps. 30 seconds makes a
+     * revisit instant (and still fresh enough for a dating feed), while
+     * server actions call revalidatePath() for the paths they change.
+     */
+    staleTimes: { dynamic: 30, static: 300 },
+    // Tree-shake the two icon/animation barrels instead of shipping all of them.
+    optimizePackageImports: ["lucide-react", "framer-motion"],
     serverActions: {
       allowedOrigins: allowedOrigins(),
+      // Photo upload is the biggest body we accept: 8 MB + multipart overhead.
+      bodySizeLimit: "9mb",
     },
+  },
+  images: {
+    // Uploads are already served at display size and immutable; let the browser
+    // cache them for a year instead of paying for re-optimisation.
+    minimumCacheTTL: 31536000,
+  },
+  async headers() {
+    return [
+      {
+        source: "/:path*",
+        headers: [
+          { key: "X-Content-Type-Options", value: "nosniff" },
+          { key: "X-Frame-Options", value: "DENY" },
+          { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+          {
+            key: "Permissions-Policy",
+            value: "camera=(), microphone=(), geolocation=(), payment=()",
+          },
+          {
+            key: "Cross-Origin-Opener-Policy",
+            value: "same-origin",
+          },
+          { key: "X-DNS-Prefetch-Control", value: "off" },
+        ],
+      },
+      {
+        // Bucket keys and signed URLs must never sit in a shared cache.
+        source: "/api/:path*",
+        headers: [{ key: "Cache-Control", value: "private, no-store" }],
+      },
+    ];
   },
 };
 

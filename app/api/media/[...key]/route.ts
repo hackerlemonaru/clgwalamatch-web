@@ -1,38 +1,61 @@
 import { NextResponse } from "next/server";
+import { checkLimit } from "@/lib/ratelimit";
 import { getObject } from "@/lib/storage/r2";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /**
- * Private bucket -> browser. Only `photos/` keys are reachable, so the bucket
- * cannot be used as a general file host. Long cache: keys are random UUIDs.
+ * Private bucket -> browser.
+ *
+ * This route is the only door to the bucket: no credential ever reaches the
+ * client, keys are minted server-side, and the shape is pinned to
+ * `photos/<owner>/<uuid>.<ext>` so the bucket cannot be used as a general file
+ * host or walked by guessing paths.
  */
+const KEY_SHAPE = /^photos\/[A-Za-z0-9_-]+\/[A-Za-z0-9-]+\.(jpg|jpeg|png|webp|avif)$/;
+
+function notFound() {
+  return new NextResponse("Not found", { status: 404 });
+}
+
 export async function GET(
-  _request: Request,
+  request: Request,
   context: { params: Promise<{ key: string[] }> },
 ) {
   const { key: parts } = await context.params;
   const key = (parts ?? []).map(decodeURIComponent).join("/");
 
-  if (!key.startsWith("photos/") || key.includes("..")) {
-    return new NextResponse("Not found", { status: 404 });
+  if (!KEY_SHAPE.test(key)) return notFound();
+
+  // A scraper trying to walk the bucket hits this long before R2 does.
+  const ip =
+    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
+    request.headers.get("x-real-ip") ??
+    "unknown";
+  if (!checkLimit("media", ip)) {
+    return new NextResponse("Slow down", { status: 429 });
   }
 
   const object = await getObject(key);
-  if (!object || !object.body) return new NextResponse("Not found", { status: 404 });
+  if (!object || !object.body) return notFound();
 
   return new NextResponse(object.body, {
     status: 200,
     headers: {
       "Content-Type": object.headers.get("Content-Type") ?? "application/octet-stream",
+      // Keys contain a random UUID, so the URL itself is the version.
       "Cache-Control": "public, max-age=31536000, immutable",
       "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+      // Images are for this app's pages, not for other sites to hotlink.
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "Content-Disposition": "inline",
     },
   });
 }
 
-/** Kept for completeness: the app uploads through /api/photos, not here. */
+/** Uploads go through /api/photos; this method exists only to say 405. */
 export async function PUT() {
   return NextResponse.json({ ok: false, code: "NOT_FOUND" }, { status: 405 });
 }

@@ -40,6 +40,7 @@ const editSchema = z.object({
   lookingFor: z.enum(INTENTS).optional(),
   ageMin: z.number().int().min(18).max(99).optional(),
   ageMax: z.number().int().min(18).max(99).optional(),
+  prompts: z.array(promptSchema).max(3).optional(),
 });
 
 export type OnboardingInput = {
@@ -160,6 +161,7 @@ export async function updateProfile(
         ...(data.bio !== undefined ? { bio: data.bio } : {}),
         ...(data.ageMin !== undefined ? { ageMin: data.ageMin } : {}),
         ...(data.ageMax !== undefined ? { ageMax: data.ageMax } : {}),
+        ...(data.prompts !== undefined ? { prompts: data.prompts } : {}),
         updatedAt: new Date(),
       },
     });

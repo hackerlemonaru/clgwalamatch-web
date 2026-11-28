@@ -8,19 +8,14 @@ import { photoAutoApprove } from "@/lib/env";
 import { logger, newRequestId } from "@/lib/observability/logger";
 import { checkLimit } from "@/lib/ratelimit";
 import { mediaUrl, putObject, storageConfigured } from "@/lib/storage/r2";
+import { IMAGE_MIME, sniffImage } from "@/lib/storage/sniff";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+/** One photo may be 8 MB. The account may hold five, including the profile pic. */
 const MAX_BYTES = 8 * 1024 * 1024;
-const MAX_PHOTOS = 6;
-
-const ALLOWED: Record<string, string> = {
-  "image/jpeg": "jpg",
-  "image/png": "png",
-  "image/webp": "webp",
-  "image/avif": "avif",
-};
+const MAX_PHOTOS = 5;
 
 function error(code: keyof typeof WARM_COPY, status: number, message?: string) {
   return NextResponse.json(
@@ -31,7 +26,8 @@ function error(code: keyof typeof WARM_COPY, status: number, message?: string) {
 
 /**
  * Photo upload. Bytes go server -> R2 (private bucket); the browser only ever
- * receives the app-relative media URL. No bucket keys, no public ACL, no CORS.
+ * receives the app-relative media URL. No bucket keys, no public ACL, no CORS,
+ * and no way for the client to choose the storage key or the owner.
  */
 export async function POST(request: Request) {
   const requestId = newRequestId();
@@ -58,7 +54,7 @@ export async function POST(request: Request) {
     return error(
       "CONFLICT",
       409,
-      `You can keep up to ${MAX_PHOTOS} photos. Remove one first.`,
+      `Five photos is the limit — four plus your profile picture. Remove one to add another.`,
     );
   }
 
@@ -77,18 +73,32 @@ export async function POST(request: Request) {
   if (!(file instanceof File))
     return error("VALIDATION_FAILED", 400, "Pick a photo first.");
 
-  const ext = ALLOWED[file.type];
-  if (!ext) return error("VALIDATION_FAILED", 400, "JPG, PNG, WebP or AVIF only.");
-  if (file.size > MAX_BYTES)
-    return error("VALIDATION_FAILED", 400, "Keep it under 8 MB.");
+  if (file.size > MAX_BYTES) {
+    const size = (file.size / (1024 * 1024)).toFixed(1);
+    return error(
+      "VALIDATION_FAILED",
+      413,
+      `That photo is ${size} MB. The limit is 8 MB per photo — resize it or pick another.`,
+    );
+  }
 
-  const key = `photos/${userId}/${crypto.randomUUID()}.${ext}`;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const kind = sniffImage(bytes);
+  if (!kind) {
+    return error(
+      "VALIDATION_FAILED",
+      400,
+      "That file isn't a JPG, PNG, WebP or AVIF image.",
+    );
+  }
+
+  const key = `photos/${userId}/${crypto.randomUUID()}.${kind}`;
 
   try {
     await putObject({
       key,
-      body: new Uint8Array(await file.arrayBuffer()),
-      contentType: file.type,
+      body: bytes,
+      contentType: IMAGE_MIME[kind],
     });
   } catch (uploadError) {
     logger.error("photo_upload_failed", {

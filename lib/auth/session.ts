@@ -1,5 +1,6 @@
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
+import { cache } from "react";
 import { isAgeVerified } from "./verified";
 import { getAuth } from "./server";
 
@@ -16,12 +17,18 @@ export type Session = {
   session: { id: string; expiresAt: Date };
 };
 
-/** Raw session read. Returns null when signed out. */
-export async function getSession(): Promise<Session | null> {
+/**
+ * Raw session read. Returns null when signed out.
+ *
+ * Wrapped in React `cache` so the layout and the page share one read per
+ * request instead of each hitting the database: a tab tap used to pay for the
+ * session lookup twice before rendering a single row.
+ */
+export const getSession = cache(async (): Promise<Session | null> => {
   const result = await getAuth().api.getSession({ headers: await headers() });
   if (!result?.user) return null;
   return result as unknown as Session;
-}
+});
 
 /** Any signed-in user. Used for onboarding, which runs before age verification. */
 export async function requireSession(nextPath?: string): Promise<Session> {
@@ -35,11 +42,23 @@ export async function requireSession(nextPath?: string): Promise<Session> {
 /**
  * Signed in AND 18+ verified. Everything in the product (discover, matches,
  * chat, settings) goes through this, not through the middleware alone.
+ *
+ * Also request-cached: layout + page + any nested server component see one
+ * session read and one verification read.
  */
-export async function requireEligibleUser(): Promise<Session> {
+export const requireEligibleUser = cache(async (): Promise<Session> => {
   const session = await requireSession();
   if (!(await isAgeVerified(session.user.id))) {
     redirect("/onboarding/age");
   }
   return session;
+});
+
+/**
+ * For pages that need the user id but not the whole gate cascade. Same cache
+ * entry as requireEligibleUser, so it is free after the first call.
+ */
+export async function currentUserId(): Promise<string> {
+  const session = await requireEligibleUser();
+  return session.user.id;
 }

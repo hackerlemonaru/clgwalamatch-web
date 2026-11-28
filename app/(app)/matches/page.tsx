@@ -21,49 +21,56 @@ export default async function MatchesPage() {
   return (
     <div className="pt-safe flex flex-col gap-6 px-4">
       <header className="px-1">
-        <h1 className="text-xl font-bold">Matches</h1>
-        <p className="text-muted text-sm">
-          {matches.length > 0
-            ? `${matches.length} ${matches.length === 1 ? "person" : "people"} liked you back`
-            : "Mutual likes land here"}
+        <p className="text-accent text-[10px] font-bold tracking-[0.16em] uppercase">
+          {matches.length} {matches.length === 1 ? "match" : "matches"}
+        </p>
+        <h1 className="text-2xl">Matches</h1>
+        <p className="text-muted text-[13px]">
+          {matches.length > 0 ? "Everyone who said yes back." : "Mutual likes land here."}
         </p>
       </header>
 
       {likes.length > 0 ? (
         <section className="flex flex-col gap-3">
-          <h2 className="text-muted flex items-center gap-1.5 px-1 text-sm font-semibold">
-            <Sparkles size={14} aria-hidden /> They liked you · {likes.length}
+          <h2 className="text-muted flex items-center gap-1.5 px-1 text-[11px] font-bold tracking-[0.12em] uppercase">
+            <Sparkles size={12} className="text-accent" aria-hidden /> They liked you ·{" "}
+            {likes.length}
           </h2>
-          <ul className="-mx-1 flex snap-x gap-3 overflow-x-auto px-1 pb-1">
+          <ul className="no-scrollbar -mx-4 flex snap-x gap-3 overflow-x-auto px-4 pb-1">
             {likes.map((like) => (
-              <li
-                key={like.userId}
-                className="bg-surface border-line w-40 shrink-0 snap-start overflow-hidden rounded-2xl border"
-              >
-                <div className="relative aspect-[4/5]">
-                  {like.photo ? (
-                    <Image
-                      src={like.photo}
-                      alt={like.name}
-                      fill
-                      sizes="160px"
-                      className="object-cover"
-                    />
-                  ) : (
-                    <div className="from-accent/30 to-surface absolute inset-0 bg-gradient-to-b" />
-                  )}
-                  {like.note ? (
-                    <p className="absolute inset-x-0 bottom-0 line-clamp-3 bg-black/65 px-2 py-1.5 text-[11px] text-white">
-                      “{like.note}”
-                    </p>
-                  ) : null}
-                </div>
-                <div className="flex flex-col gap-2 p-2">
-                  <p className="truncate text-sm font-semibold">
-                    {firstName(like.name)}
-                    <span className="text-muted font-normal">, {like.age}</span>
-                  </p>
-                  <LikeBackButton targetId={like.userId} name={firstName(like.name)} />
+              <li key={like.userId} className="w-[46%] shrink-0 snap-start">
+                <div className="relative overflow-hidden rounded-[22px] border border-white/8">
+                  <div className="relative aspect-[3/4]">
+                    {like.photo ? (
+                      <Image
+                        src={like.photo}
+                        alt={like.name}
+                        fill
+                        sizes="200px"
+                        className="object-cover"
+                      />
+                    ) : (
+                      <div className="from-accent/40 to-surface absolute inset-0 bg-gradient-to-b" />
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/10 to-transparent" />
+                    <div className="absolute inset-x-0 bottom-0 p-3">
+                      <p className="text-[14px] leading-tight font-extrabold text-white">
+                        {firstName(like.name)}
+                        <span className="font-medium text-white/70">, {like.age}</span>
+                      </p>
+                      {like.note ? (
+                        <p className="mt-1 line-clamp-2 text-[10px] leading-snug text-white/75">
+                          “{like.note}”
+                        </p>
+                      ) : null}
+                      <div className="mt-2">
+                        <LikeBackButton
+                          targetId={like.userId}
+                          name={firstName(like.name)}
+                        />
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </li>
             ))}
@@ -71,62 +78,71 @@ export default async function MatchesPage() {
         </section>
       ) : null}
 
-      <section className="flex flex-col gap-2">
-        <h2 className="text-muted px-1 text-sm font-semibold">Your matches</h2>
+      <section className="flex flex-col gap-3">
+        <h2 className="text-muted px-1 text-[11px] font-bold tracking-[0.12em] uppercase">
+          Your matches
+        </h2>
+
         {matches.length === 0 ? (
-          <div className="border-line flex flex-col items-center gap-2 rounded-2xl border border-dashed px-6 py-12 text-center">
+          <div className="card flex flex-col items-center gap-2 px-6 py-12 text-center">
             <Heart size={26} strokeWidth={1.5} className="text-muted" aria-hidden />
-            <p className="font-semibold">No matches yet</p>
-            <p className="text-muted text-sm">
+            <p className="font-bold">No matches yet</p>
+            <p className="text-muted text-[13px]">
               Like someone in Discover. If they like you back, they show up here.
             </p>
             <Link
               href="/discover"
-              className="bg-accent text-canvas mt-2 flex h-10 items-center rounded-full px-5 text-sm font-semibold"
+              className="accent-gradient text-canvas tap mt-3 flex h-11 items-center rounded-full px-5 text-[13px] font-bold"
             >
               Go to Discover
             </Link>
           </div>
         ) : (
-          <ul className="flex flex-col">
-            {matches.map((match) => (
-              <li key={match.matchId}>
+          <ul className="grid grid-cols-2 gap-3">
+            {matches.map((match, index) => (
+              <li key={match.matchId} className={index < 4 ? "enter" : undefined}>
                 <Link
                   href={`/chat/${match.matchId}`}
-                  className="active:bg-surface flex items-center gap-3 rounded-2xl px-2 py-2.5"
+                  className="tap relative block overflow-hidden rounded-[22px] border border-white/8 active:scale-[0.98]"
                 >
-                  <span className="relative size-14 shrink-0 overflow-hidden rounded-2xl bg-[var(--color-raised)]">
+                  <div className="relative aspect-[3/4] bg-[var(--color-raised)]">
                     {match.photo ? (
                       <Image
                         src={match.photo}
                         alt={match.name}
                         fill
-                        sizes="56px"
+                        sizes="200px"
                         className="object-cover"
                       />
                     ) : null}
-                  </span>
-                  <span className="flex min-w-0 flex-1 flex-col">
-                    <span className="flex items-baseline justify-between gap-2">
-                      <span className="truncate font-semibold">
-                        {match.name}
-                        <span className="text-muted font-normal">, {match.age}</span>
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/15 to-transparent" />
+
+                    {!match.lastMessage ? (
+                      <span className="accent-gradient absolute top-2 left-2 rounded-full px-2 py-0.5 text-[9px] font-extrabold tracking-wide text-white uppercase">
+                        New
                       </span>
-                      <span className="text-disabled shrink-0 text-xs">
+                    ) : null}
+                    {match.unread > 0 ? (
+                      <span className="bg-accent text-canvas absolute top-2 right-2 grid size-5 place-items-center rounded-full text-[10px] font-extrabold">
+                        {match.unread}
+                      </span>
+                    ) : null}
+
+                    <div className="absolute inset-x-0 bottom-0 p-3">
+                      <p className="truncate text-[14px] leading-tight font-extrabold text-white">
+                        {firstName(match.name)}
+                        <span className="font-medium text-white/70">, {match.age}</span>
+                      </p>
+                      <p className="mt-0.5 truncate text-[10px] text-white/65">
+                        {match.lastMessage
+                          ? `${match.lastFromMe ? "You: " : ""}${match.lastMessage}`
+                          : "Say hi 👋"}
+                      </p>
+                      <p className="text-disabled mt-1 text-[9px] font-semibold">
                         {relativeTime(match.lastMessageAt ?? match.matchedAt)}
-                      </span>
-                    </span>
-                    <span className="text-muted truncate text-sm">
-                      {match.lastMessage
-                        ? `${match.lastFromMe ? "You: " : ""}${match.lastMessage}`
-                        : "Say hi 👋"}
-                    </span>
-                  </span>
-                  {match.unread > 0 ? (
-                    <span className="bg-accent text-canvas grid size-5 place-items-center rounded-full text-[11px] font-bold">
-                      {match.unread}
-                    </span>
-                  ) : null}
+                      </p>
+                    </div>
+                  </div>
                 </Link>
               </li>
             ))}

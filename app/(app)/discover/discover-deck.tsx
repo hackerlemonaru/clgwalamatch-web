@@ -1,23 +1,40 @@
 "use client";
 
-import { motion, useMotionValue, useTransform } from "framer-motion";
-import { Compass, Flag, Heart, Send, X } from "lucide-react";
+import { AnimatePresence, motion, useMotionValue, useTransform } from "framer-motion";
+import {
+  Compass,
+  Flag,
+  GraduationCap,
+  Heart,
+  Send,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+} from "lucide-react";
 import Image from "next/image";
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { SafetySheet } from "@/components/app/safety-sheet";
-import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Sheet } from "@/components/ui/sheet";
 import type { DiscoveryCard } from "@/lib/matching/discovery";
 import { firstName } from "@/lib/text";
 import { likeUser, loadMoreDiscover, passUser } from "@/server/actions/discovery";
+import { FilterSheet } from "./filter-sheet";
 
 const INTENT_COPY: Record<string, string> = {
   dating: "Here to date",
   friends: "Here for friends",
-  "see-where-it-goes": "Seeing where it goes",
+  "see-where-it-goes": "Open to both",
 };
+
+const spring = { type: "spring", stiffness: 420, damping: 32 } as const;
+
+function buzz(ms: number) {
+  if (typeof navigator !== "undefined" && "vibrate" in navigator) {
+    navigator.vibrate?.(ms);
+  }
+}
 
 function CardBody({
   card,
@@ -45,55 +62,78 @@ function CardBody({
         <div className="from-accent/40 to-surface absolute inset-0 bg-gradient-to-b" />
       )}
 
-      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/85 via-black/20 to-transparent" />
+      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black via-black/25 to-black/10" />
 
       {card.photos.length > 1 ? (
-        <div className="absolute inset-x-0 top-3 flex gap-1 px-3" aria-hidden>
+        <div className="absolute inset-x-0 top-3 flex gap-1 px-3">
           {card.photos.map((_, index) => (
-            <span
+            <button
               key={index}
-              className={`h-0.5 flex-1 rounded-full ${index === photoIndex ? "bg-white" : "bg-white/35"}`}
+              type="button"
+              aria-label={`Photo ${index + 1}`}
+              onClick={() => onPhoto(index - photoIndex)}
+              className={`h-1 flex-1 rounded-full transition-colors ${
+                index === photoIndex ? "bg-white" : "bg-white/30"
+              }`}
             />
           ))}
         </div>
       ) : null}
 
-      <div className="absolute inset-x-0 top-0 flex justify-between p-3">
-        <div className="flex gap-1.5">
+      <div className="absolute inset-x-0 top-0 flex justify-between p-3 pt-6">
+        <div className="flex flex-wrap gap-1.5">
           {card.likedYou ? (
-            <span className="bg-accent text-canvas rounded-full px-2.5 py-1 text-[11px] font-bold">
-              Liked you
+            <span className="accent-gradient flex items-center gap-1 rounded-full px-2.5 py-1 text-[10px] font-extrabold tracking-wide text-white uppercase shadow-lg">
+              <Heart size={10} fill="currentColor" aria-hidden /> Liked you
             </span>
           ) : null}
           {card.lookingFor ? (
-            <span className="rounded-full bg-black/45 px-2.5 py-1 text-[11px] font-medium text-white backdrop-blur">
+            <span className="rounded-full border border-white/15 bg-black/35 px-2.5 py-1 text-[10px] font-semibold text-white backdrop-blur-md">
               {INTENT_COPY[card.lookingFor] ?? card.lookingFor}
             </span>
           ) : null}
         </div>
+        {card.age >= 18 ? (
+          <span className="rounded-full border border-white/15 bg-black/35 px-2 py-1 text-[10px] font-semibold text-white backdrop-blur-md">
+            {card.age}
+          </span>
+        ) : null}
       </div>
 
-      <div className="absolute inset-x-0 bottom-0 flex flex-col gap-2 p-4 text-white">
-        <h2 className="text-xl font-bold">
+      <div className="absolute inset-x-0 bottom-0 flex flex-col gap-2 px-4 pb-5 text-white">
+        <h2 className="text-[27px] leading-[1.05] font-extrabold tracking-[-0.035em] drop-shadow-[0_2px_12px_rgba(0,0,0,0.6)]">
           {card.name}
           {card.age ? (
-            <span className="font-normal text-white/80">, {card.age}</span>
+            <span className="font-medium text-white/85">, {card.age}</span>
           ) : null}
         </h2>
-        <p className="text-sm text-white/85">
+
+        <p className="flex items-center gap-1.5 text-[12px] font-medium text-white/85">
+          <GraduationCap size={13} aria-hidden />
           {[card.year ? `Year ${card.year}` : null, card.branch, card.collegeName]
             .filter(Boolean)
             .join(" · ")}
         </p>
-        {card.bio ? <p className="text-sm text-white/85">{card.bio}</p> : null}
-        {card.prompts[0] ? (
-          <div className="rounded-xl bg-white/12 px-3 py-2 backdrop-blur">
-            <p className="text-[11px] font-medium text-white/65">
-              {card.prompts[0].question}
-            </p>
-            <p className="text-sm">{card.prompts[0].answer}</p>
-          </div>
+
+        {card.bio ? (
+          <p className="line-clamp-2 text-[13px] leading-snug text-white/90">
+            {card.bio}
+          </p>
         ) : null}
+
+        {card.prompts.slice(0, 2).map((prompt) => (
+          <div
+            key={prompt.question}
+            className="rounded-2xl border border-white/12 bg-white/10 px-3 py-2 backdrop-blur-lg"
+          >
+            <p className="text-[10px] font-bold tracking-wide text-white/60 uppercase">
+              {prompt.question}
+            </p>
+            <p className="mt-0.5 line-clamp-2 text-[13px] leading-snug font-medium">
+              {prompt.answer}
+            </p>
+          </div>
+        ))}
       </div>
 
       {card.photos.length > 1 ? (
@@ -102,13 +142,13 @@ function CardBody({
             type="button"
             aria-label="Previous photo"
             onClick={() => onPhoto(-1)}
-            className="absolute inset-y-16 left-0 w-1/3"
+            className="absolute inset-y-24 left-0 w-1/4"
           />
           <button
             type="button"
             aria-label="Next photo"
             onClick={() => onPhoto(1)}
-            className="absolute inset-y-16 right-0 w-1/3"
+            className="absolute inset-y-24 right-0 w-1/4"
           />
         </>
       ) : null}
@@ -120,10 +160,16 @@ export function DiscoverDeck({
   initialCards,
   initialCursor,
   viewerName,
+  ageMin,
+  ageMax,
+  intent,
 }: {
   initialCards: DiscoveryCard[];
   initialCursor: string | null;
   viewerName: string;
+  ageMin: number;
+  ageMax: number;
+  intent: string;
 }) {
   const [cards, setCards] = useState(initialCards);
   const [cursor, setCursor] = useState(initialCursor);
@@ -132,6 +178,7 @@ export function DiscoverDeck({
   const [noteOpen, setNoteOpen] = useState(false);
   const [note, setNote] = useState("");
   const [safetyOpen, setSafetyOpen] = useState(false);
+  const [filterOpen, setFilterOpen] = useState(false);
   const [match, setMatch] = useState<{ matchId: string; card: DiscoveryCard } | null>(
     null,
   );
@@ -139,9 +186,9 @@ export function DiscoverDeck({
   const [loadingMore, setLoadingMore] = useState(false);
 
   const x = useMotionValue(0);
-  const rotate = useTransform(x, [-220, 220], [-10, 10]);
-  const likeOpacity = useTransform(x, [30, 140], [0, 1]);
-  const passOpacity = useTransform(x, [-140, -30], [1, 0]);
+  const rotate = useTransform(x, [-240, 240], [-12, 12]);
+  const likeOpacity = useTransform(x, [30, 130], [0, 1]);
+  const passOpacity = useTransform(x, [-130, -30], [1, 0]);
 
   const current = cards[index] ?? null;
   const next = cards[index + 1] ?? null;
@@ -156,13 +203,13 @@ export function DiscoverDeck({
     async (noteText?: string) => {
       if (!current) return;
       const card = current;
-      const idempotencyKey = crypto.randomUUID();
       advance();
+      buzz(16);
 
       const result = await likeUser({
         targetId: card.userId,
         note: noteText,
-        idempotencyKey,
+        idempotencyKey: crypto.randomUUID(),
       });
 
       if (!result.ok) {
@@ -171,9 +218,7 @@ export function DiscoverDeck({
       }
       if (result.data.matched && result.data.matchId) {
         setMatch({ matchId: result.data.matchId, card });
-        if (typeof navigator !== "undefined" && "vibrate" in navigator) {
-          navigator.vibrate?.(24);
-        }
+        buzz(35);
       }
     },
     [advance, current],
@@ -183,6 +228,7 @@ export function DiscoverDeck({
     if (!current) return;
     const card = current;
     advance();
+    buzz(8);
     const result = await passUser({
       targetId: card.userId,
       idempotencyKey: crypto.randomUUID(),
@@ -190,7 +236,8 @@ export function DiscoverDeck({
     if (!result.ok) setNotice(result.message);
   }, [advance, current]);
 
-  // Prefetch the next batch before the deck runs dry.
+  // Warm the next page while the deck still has two cards left, so the stack
+  // never pauses between batches.
   useEffect(() => {
     if (!cursor || loadingMore) return;
     if (index < cards.length - 2) return;
@@ -205,59 +252,91 @@ export function DiscoverDeck({
       .finally(() => setLoadingMore(false));
   }, [cards.length, cursor, index, loadingMore]);
 
+  const header = (
+    <header className="flex items-start justify-between px-1 pt-1 pb-3">
+      <div>
+        <p className="text-muted text-[10px] font-bold tracking-[0.16em] uppercase">
+          {cards.length - index} nearby
+        </p>
+        <h1 className="text-xl">Hey {firstName(viewerName)} 👋</h1>
+      </div>
+      <div className="flex gap-2">
+        <motion.button
+          type="button"
+          whileTap={{ scale: 0.92 }}
+          onClick={() => setFilterOpen(true)}
+          aria-label="Adjust who you see"
+          className="tap grid size-10 place-items-center rounded-full border border-white/10 bg-white/5 backdrop-blur"
+        >
+          <SlidersHorizontal size={17} aria-hidden />
+        </motion.button>
+        <motion.button
+          type="button"
+          whileTap={{ scale: 0.92 }}
+          onClick={() => setSafetyOpen(true)}
+          disabled={!current}
+          aria-label="Report or block this profile"
+          className="tap text-muted grid size-10 place-items-center rounded-full border border-white/10 bg-white/5 backdrop-blur disabled:opacity-40"
+        >
+          <Flag size={16} aria-hidden />
+        </motion.button>
+      </div>
+    </header>
+  );
+
+  const filter = (
+    <FilterSheet
+      open={filterOpen}
+      onClose={() => setFilterOpen(false)}
+      ageMin={ageMin}
+      ageMax={ageMax}
+      intent={intent}
+    />
+  );
+
   if (!current) {
     return (
-      <>
+      <div className="pt-safe flex flex-1 flex-col px-4">
+        {header}
         <EmptyState
           icon={<Compass size={28} strokeWidth={1.5} aria-hidden />}
           title={loadingMore ? "Finding more people…" : "That's everyone for now"}
           body={
             loadingMore
               ? "Your campus and metro, refreshed."
-              : "No one new in your metro right now. Widen your age range in Profile, or come back tonight — people usually join after class."
+              : "No one new in your metro inside this range. Widen your age range, or come back tonight — people usually join after class."
           }
           action={
             <div className="flex flex-col gap-2">
-              <Link
-                href="/settings"
-                className="border-line text-ink flex h-11 items-center justify-center rounded-full border px-5 text-sm"
+              <button
+                type="button"
+                onClick={() => setFilterOpen(true)}
+                className="accent-gradient text-canvas tap flex h-11 items-center justify-center rounded-full px-6 text-sm font-bold"
               >
                 Adjust my filters
-              </Link>
+              </button>
               <Link
-                href="/matches"
+                href="/events"
                 className="text-muted text-sm underline underline-offset-4"
               >
-                See your matches
+                See what&apos;s happening on campus
               </Link>
             </div>
           }
         />
+        {filter}
         {match ? (
           <Sheet open onClose={() => setMatch(null)} title="It's a match!">
             <MatchBody match={match} onClose={() => setMatch(null)} />
           </Sheet>
         ) : null}
-      </>
+      </div>
     );
   }
 
   return (
     <div className="pt-safe flex flex-1 flex-col px-4">
-      <header className="flex items-center justify-between py-3">
-        <div>
-          <p className="text-muted text-xs">Swipe · or use the buttons</p>
-          <h1 className="text-lg font-bold">Hey {firstName(viewerName)} 👋</h1>
-        </div>
-        <button
-          type="button"
-          onClick={() => setSafetyOpen(true)}
-          aria-label="Report or block this profile"
-          className="text-muted hover:text-ink grid size-10 place-items-center rounded-full"
-        >
-          <Flag size={18} aria-hidden />
-        </button>
-      </header>
+      {header}
 
       {notice ? (
         <p
@@ -268,77 +347,90 @@ export function DiscoverDeck({
         </p>
       ) : null}
 
-      <div className="relative mx-auto aspect-[4/5] w-full max-w-[400px] flex-1">
+      <div className="relative mx-auto min-h-0 w-full max-w-[400px] flex-1">
         {next ? (
-          <div className="bg-surface absolute inset-0 scale-[0.97] overflow-hidden rounded-[var(--radius-sheet)] opacity-70">
+          <div className="absolute inset-0 scale-[0.955] overflow-hidden rounded-[28px] opacity-60 blur-[0.5px]">
             <CardBody card={next} photoIndex={0} onPhoto={() => undefined} />
           </div>
         ) : null}
 
-        <motion.div
-          key={current.userId}
-          drag="x"
-          dragConstraints={{ left: 0, right: 0 }}
-          dragElastic={0.7}
-          style={{ x, rotate }}
-          onDragEnd={(_, info) => {
-            if (info.offset.x > 120) void like();
-            else if (info.offset.x < -120) void pass();
-            else x.set(0);
-          }}
-          className="bg-surface absolute inset-0 touch-pan-y overflow-hidden rounded-[var(--radius-sheet)] shadow-[0_18px_40px_rgba(0,0,0,0.45)]"
-        >
-          <CardBody
-            card={current}
-            photoIndex={photoIndex}
-            onPhoto={(delta) =>
-              setPhotoIndex((value) => {
-                const total = current.photos.length;
-                if (total <= 1) return 0;
-                return (value + delta + total) % total;
-              })
-            }
-          />
-          <motion.span
-            style={{ opacity: likeOpacity }}
-            className="border-success text-success absolute top-6 left-5 -rotate-12 rounded-lg border-2 px-3 py-1 text-lg font-bold"
+        <AnimatePresence initial={false}>
+          <motion.div
+            key={current.userId}
+            drag="x"
+            dragConstraints={{ left: 0, right: 0 }}
+            dragElastic={0.75}
+            style={{ x, rotate }}
+            initial={{ scale: 0.97, opacity: 0.85 }}
+            animate={{ scale: 1, opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={spring}
+            whileTap={{ cursor: "grabbing" }}
+            onDragEnd={(_, info) => {
+              if (info.offset.x > 115) void like();
+              else if (info.offset.x < -115) void pass();
+              else x.set(0);
+            }}
+            className="absolute inset-0 touch-pan-y overflow-hidden rounded-[28px] shadow-[0_28px_60px_-20px_rgba(0,0,0,0.95)] ring-1 ring-white/10"
           >
-            LIKE
-          </motion.span>
-          <motion.span
-            style={{ opacity: passOpacity }}
-            className="border-danger text-danger absolute top-6 right-5 rotate-12 rounded-lg border-2 px-3 py-1 text-lg font-bold"
-          >
-            PASS
-          </motion.span>
-        </motion.div>
+            <CardBody
+              card={current}
+              photoIndex={photoIndex}
+              onPhoto={(delta) =>
+                setPhotoIndex((value) => {
+                  const total = current.photos.length;
+                  if (total <= 1) return 0;
+                  buzz(6);
+                  return (value + delta + total) % total;
+                })
+              }
+            />
+            <motion.span
+              style={{ opacity: likeOpacity }}
+              className="absolute top-8 left-5 -rotate-12 rounded-xl border-[3px] border-[#2ecc8f] px-3 py-1 text-xl font-extrabold text-[#2ecc8f]"
+            >
+              LIKE
+            </motion.span>
+            <motion.span
+              style={{ opacity: passOpacity }}
+              className="absolute top-8 right-5 rotate-12 rounded-xl border-[3px] border-[#ff5a5a] px-3 py-1 text-xl font-extrabold text-[#ff5a5a]"
+            >
+              NOPE
+            </motion.span>
+          </motion.div>
+        </AnimatePresence>
       </div>
 
-      <div className="flex items-center justify-center gap-5 py-5">
-        <button
+      <div className="flex shrink-0 items-center justify-center gap-4 py-4">
+        <motion.button
           type="button"
+          whileTap={{ scale: 0.88 }}
           onClick={() => void pass()}
           aria-label={`Pass on ${current.name}`}
-          className="border-line text-muted grid size-16 place-items-center rounded-full border bg-transparent active:scale-95"
+          className="grid size-[58px] place-items-center rounded-full border border-white/12 bg-white/5 text-white/80 shadow-lg backdrop-blur"
         >
-          <X size={26} aria-hidden />
-        </button>
-        <button
+          <X size={25} strokeWidth={2} aria-hidden />
+        </motion.button>
+
+        <motion.button
           type="button"
+          whileTap={{ scale: 0.88 }}
           onClick={() => setNoteOpen(true)}
           aria-label={`Send ${current.name} a First Note`}
-          className="border-line text-ink grid size-12 place-items-center rounded-full border bg-transparent active:scale-95"
+          className="border-warning/30 bg-warning/12 grid size-11 place-items-center rounded-full border text-[var(--color-warning)] backdrop-blur"
         >
-          <Send size={18} aria-hidden />
-        </button>
-        <button
+          <Send size={16} aria-hidden />
+        </motion.button>
+
+        <motion.button
           type="button"
+          whileTap={{ scale: 0.88 }}
           onClick={() => void like()}
           aria-label={`Like ${current.name}`}
-          className="bg-accent text-canvas grid size-16 place-items-center rounded-full active:scale-95"
+          className="accent-gradient grid size-[68px] place-items-center rounded-full text-white shadow-[0_16px_36px_-10px_rgba(255,77,109,0.85)] ring-1 ring-white/25"
         >
-          <Heart size={26} aria-hidden />
-        </button>
+          <Heart size={28} fill="currentColor" aria-hidden />
+        </motion.button>
       </div>
 
       <Sheet
@@ -355,12 +447,12 @@ export function DiscoverDeck({
             onChange={(event) => setNote(event.target.value.slice(0, 140))}
             rows={3}
             autoFocus
-            className="bg-raised border-line focus:border-accent rounded-xl border px-4 py-3 text-base focus:outline-none"
+            className="bg-raised rounded-2xl border border-white/8 px-4 py-3 text-base focus:border-[var(--color-accent)]/60 focus:outline-none"
             placeholder="Your Spotify wrapped says you only listen to one song…"
           />
-          <p className="text-disabled text-right text-xs">{note.length}/140</p>
-          <Button
-            fullWidth
+          <p className="text-disabled text-right text-[11px]">{note.length}/140</p>
+          <button
+            type="button"
             disabled={note.trim().length === 0}
             onClick={() => {
               setNoteOpen(false);
@@ -368,11 +460,14 @@ export function DiscoverDeck({
               setNote("");
               void like(text);
             }}
+            className="accent-gradient text-canvas flex h-12 items-center justify-center rounded-full text-[15px] font-bold disabled:opacity-40"
           >
             Send with my like
-          </Button>
+          </button>
         </div>
       </Sheet>
+
+      {filter}
 
       {match ? (
         <Sheet open onClose={() => setMatch(null)} title="It's a match!">
@@ -399,32 +494,48 @@ function MatchBody({
   onClose: () => void;
 }) {
   return (
-    <div className="flex flex-col gap-4">
-      <p className="text-muted text-sm">
+    <div className="flex flex-col items-center gap-4 text-center">
+      <div className="relative">
+        <div className="accent-gradient absolute inset-0 -z-10 rounded-full opacity-40 blur-2xl" />
+        <div className="relative aspect-[4/5] w-40 overflow-hidden rounded-[24px] ring-2 ring-white/20">
+          {match.card.photos[0] ? (
+            <Image
+              src={match.card.photos[0]}
+              alt={match.card.name}
+              fill
+              sizes="160px"
+              className="object-cover"
+            />
+          ) : null}
+        </div>
+        <motion.span
+          initial={{ scale: 0, rotate: -30 }}
+          animate={{ scale: 1, rotate: 0 }}
+          transition={{ type: "spring", stiffness: 320, damping: 16, delay: 0.1 }}
+          className="accent-gradient absolute -right-3 -bottom-3 grid size-11 place-items-center rounded-full text-white shadow-lg"
+        >
+          <Heart size={20} fill="currentColor" aria-hidden />
+        </motion.span>
+      </div>
+
+      <p className="text-muted max-w-[28ch] text-sm">
         {match.card.name} liked you too. Nobody has to make the first move… but someone
         should.
       </p>
-      {match.card.photos[0] ? (
-        <div className="relative mx-auto aspect-[4/5] w-40 overflow-hidden rounded-2xl">
-          <Image
-            src={match.card.photos[0]}
-            alt={match.card.name}
-            fill
-            sizes="160px"
-            className="object-cover"
-          />
-        </div>
-      ) : null}
       <Link
         href={`/chat/${match.matchId}`}
-        className="bg-accent text-canvas flex h-12 items-center justify-center rounded-full font-semibold"
         onClick={onClose}
+        className="accent-gradient text-canvas flex h-12 w-full items-center justify-center gap-2 rounded-full text-[15px] font-bold"
       >
-        Say hi to {firstName(match.card.name)}
+        <Sparkles size={16} aria-hidden /> Say hi to {firstName(match.card.name)}
       </Link>
-      <Button variant="ghost" fullWidth onClick={onClose}>
+      <button
+        type="button"
+        onClick={onClose}
+        className="text-muted h-10 text-sm font-semibold"
+      >
         Keep swiping
-      </Button>
+      </button>
     </div>
   );
 }

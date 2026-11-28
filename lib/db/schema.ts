@@ -320,7 +320,71 @@ export const reports = pgTable(
   ],
 );
 
+/**
+ * Campus events: hackathons looking for teammates, fests, workshops, meetups.
+ * A student posts one, everyone else can join, and the host sees who is in.
+ */
+export const events = pgTable(
+  "events",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    hostId: text("host_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    title: varchar("title", { length: 120 }).notNull(),
+    description: text("description").notNull(),
+    /** hackathon | meetup | workshop | sports | culture | party | study */
+    kind: text("kind").notNull().default("meetup"),
+    /** offline | online */
+    mode: text("mode").notNull().default("offline"),
+    venue: text("venue"),
+    city: text("city"),
+    link: text("link"),
+    collegeId: integer("college_id").references(() => colleges.id, {
+      onDelete: "set null",
+    }),
+    startsAt: timestamp("starts_at", { withTimezone: true }).notNull(),
+    endsAt: timestamp("ends_at", { withTimezone: true }),
+    capacity: smallint("capacity"),
+    /** team | members | anyone — what the host is actually looking for. */
+    lookingFor: text("looking_for").notNull().default("anyone"),
+    tags: jsonb("tags")
+      .$type<string[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    isDemo: boolean("is_demo").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("events_starts_at_idx").on(t.startsAt),
+    index("events_kind_starts_idx").on(t.kind, t.startsAt),
+    index("events_host_idx").on(t.hostId),
+  ],
+);
+
+export const eventMembers = pgTable(
+  "event_members",
+  {
+    eventId: uuid("event_id")
+      .notNull()
+      .references(() => events.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    /** host | going */
+    role: text("role").notNull().default("going"),
+    note: varchar("note", { length: 200 }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.eventId, t.userId] }),
+    index("event_members_user_idx").on(t.userId),
+  ],
+);
+
 export type User = typeof users.$inferSelect;
+export type Event = typeof events.$inferSelect;
+export type EventMember = typeof eventMembers.$inferSelect;
 export type College = typeof colleges.$inferSelect;
 export type Profile = typeof profiles.$inferSelect;
 export type Like = typeof likes.$inferSelect;

@@ -48,13 +48,13 @@ export function Sheet({
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        initial={{ y: 40, opacity: 0.7 }}
+        initial={{ y: 56, opacity: 0.6 }}
         animate={{ y: 0, opacity: 1 }}
-        transition={{ type: "spring", stiffness: 320, damping: 30 }}
-        className="bg-surface relative mx-auto w-full max-w-[430px] rounded-t-[var(--radius-sheet)] px-6 pt-3"
+        transition={{ type: "spring", stiffness: 340, damping: 32 }}
+        className="glass-strong relative mx-auto w-full max-w-[430px] rounded-t-[var(--radius-sheet)] border-t border-white/10 px-6 pt-3"
         style={{ paddingBottom: "calc(1.25rem + var(--safe-bottom))" }}
       >
-        <div className="bg-line mx-auto mb-4 h-1 w-10 rounded-full" aria-hidden />
+        <div className="mx-auto mb-4 h-1 w-10 rounded-full bg-white/20" aria-hidden />
         <h2 className="mb-4 text-lg font-bold">{title}</h2>
         {children}
       </motion.div>

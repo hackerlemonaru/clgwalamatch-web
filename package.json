@@ -20,6 +20,7 @@
     "db:push": "drizzle-kit push",
     "db:seed": "tsx scripts/seed.ts",
     "db:seed:demo": "tsx scripts/seed-demo.ts",
+    "db:seed:events": "tsx scripts/seed-events.ts",
     "db:demo:clean": "tsx scripts/clean-demo.ts",
     "db:studio": "drizzle-kit studio",
     "prepare": "husky"

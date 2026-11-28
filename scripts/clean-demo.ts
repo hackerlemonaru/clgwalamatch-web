@@ -7,10 +7,10 @@
  *   pnpm db:demo:clean
  */
 import { existsSync, readFileSync } from "node:fs";
-import { inArray, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
-import { users } from "../lib/db/schema";
+import { events, users } from "../lib/db/schema";
 
 function loadEnvLocal(): void {
   for (const file of [".env.local", ".env"]) {
@@ -34,6 +34,16 @@ async function main(): Promise<void> {
 
   const client = postgres(url, { max: 1, prepare: false });
   const db = drizzle(client, { casing: "snake_case" });
+
+  // Demo events first: some may be hosted by a real account, so the user FK
+  // cascade would not reach them.
+  const removedEvents = await db
+    .delete(events)
+    .where(eq(events.isDemo, true))
+    .returning({ id: events.id });
+  if (removedEvents.length > 0) {
+    console.log(`removed ${removedEvents.length} demo events`);
+  }
 
   const demo = await db
     .select({ id: users.id })

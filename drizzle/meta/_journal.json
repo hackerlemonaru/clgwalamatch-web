@@ -15,6 +15,13 @@
       "when": 1795870698631,
       "tag": "0001_lethal_randall",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795874374339,
+      "tag": "0002_cynical_jack_power",
+      "breakpoints": true
     }
   ]
 }

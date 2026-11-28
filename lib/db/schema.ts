@@ -265,6 +265,24 @@ export const messages = pgTable(
   (t) => [index("messages_match_created_idx").on(t.matchId, t.createdAt)],
 );
 
+/**
+ * "Delete for me": the bubble disappears from one side only. Deleting for
+ * everyone writes `messages.deletedAt` instead, which both sides see.
+ */
+export const messageHides = pgTable(
+  "message_hides",
+  {
+    messageId: uuid("message_id")
+      .notNull()
+      .references(() => messages.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.messageId, t.userId] })],
+);
+
 /** Per-user, per-conversation notification mute. */
 export const mutes = pgTable(
   "mutes",

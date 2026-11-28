@@ -1,7 +1,7 @@
 "use client";
 
+import { motion } from "framer-motion";
 import {
-  BadgeCheck,
   ChevronRight,
   GraduationCap,
   HelpCircle,
@@ -26,6 +26,7 @@ import { useMemo, useState } from "react";
 import { BannerPicker } from "@/components/app/banner-picker";
 import { PhotoUploader } from "@/components/app/photo-uploader";
 import { RangeSlider } from "@/components/ui/range-slider";
+import { SelectField } from "@/components/ui/select-field";
 import { Sheet } from "@/components/ui/sheet";
 import { authClient } from "@/lib/auth/client";
 import { PROMPT_QUESTIONS, type ProfilePromptValue } from "@/lib/profile/prompts";
@@ -185,27 +186,28 @@ export function ProfileEditor({
 
   const cover = profile.photos[0]?.url ?? null;
   const maxAge = Math.max(45, ageMax);
+  const yearOptions = [
+    { value: "", label: "Not saying" },
+    ...[1, 2, 3, 4, 5, 6].map((value) => ({
+      value: String(value),
+      label: `Year ${value}`,
+    })),
+  ];
+  const nextStep = !profile.photos.length
+    ? "One clear photo does more than any other field here."
+    : profile.prompts.length < 3
+      ? `Add ${3 - profile.prompts.length} more prompt${3 - profile.prompts.length === 1 ? "" : "s"} — they are what people reply to.`
+      : !profile.bio
+        ? "Write one line that isn't your branch and year."
+        : !profile.hometown
+          ? "Add your hometown: it gives people an easy first message."
+          : "Add a few interests and you're done.";
 
   return (
-    <div className="relative flex flex-col gap-4 px-4 pb-[calc(var(--tabbar-height)+var(--safe-bottom)+5.5rem)]">
-      <header
-        className="sticky top-0 z-20 -mx-4 flex items-center justify-between px-5 pt-3 pb-2"
-        style={{ paddingTop: "calc(0.5rem + var(--safe-top))" }}
-      >
-        <div className="glass absolute inset-0 -z-10" aria-hidden />
-        <h1 className="text-base font-extrabold">Profile</h1>
-        <button
-          type="button"
-          onClick={() => setMoreOpen(true)}
-          aria-label="More options"
-          className="tap grid size-9 place-items-center rounded-full border border-white/10 bg-white/6"
-        >
-          <MoreHorizontal size={18} aria-hidden />
-        </button>
-      </header>
-
-      {/* Hero: cover photo, avatar, identity, completeness. */}
-      <section className="relative overflow-hidden rounded-[26px] border border-white/8">
+    <div className="relative flex flex-col gap-3.5 px-3 pb-[calc(var(--tabbar-height)+var(--safe-bottom)+5.5rem)]">
+      {/* Full-bleed cover with the identity block overlapping it, the way a
+          profile header reads on Hinge or Instagram. No bar sitting on top. */}
+      <section className="relative -mx-3 overflow-hidden">
         <BannerPicker
           initialUrl={profile.banner}
           fallback={
@@ -216,40 +218,57 @@ export function ProfileEditor({
                   alt=""
                   fill
                   sizes="430px"
-                  className="scale-110 object-cover opacity-55 blur-[2px]"
+                  className="scale-110 object-cover opacity-60 blur-[2px]"
                 />
               ) : null}
-              <div className="accent-gradient absolute inset-0 opacity-55" />
+              <div className="aurora absolute inset-0" />
             </>
           }
         />
 
-        <div className="relative -mt-12 flex flex-col gap-3 px-4 pb-4">
+        <div
+          className="absolute inset-x-0 top-0 z-10 flex items-center justify-between px-4"
+          style={{ paddingTop: "calc(0.4rem + var(--safe-top))" }}
+        >
+          <span className="rounded-full border border-white/20 bg-black/35 px-3 py-1 text-[9.5px] font-extrabold tracking-[0.16em] text-white/85 uppercase backdrop-blur-md">
+            Your profile
+          </span>
+          <button
+            type="button"
+            onClick={() => setMoreOpen(true)}
+            aria-label="More options"
+            className="tap grid size-9 place-items-center rounded-full border border-white/20 bg-black/35 text-white/90 backdrop-blur-md"
+          >
+            <MoreHorizontal size={17} aria-hidden />
+          </button>
+        </div>
+
+        <div className="relative -mt-16 px-4">
           <div className="flex items-end gap-3">
-            <span className="relative size-[86px] shrink-0 overflow-hidden rounded-[26px] bg-[var(--color-raised)] ring-[3px] ring-[var(--color-surface)]">
+            <span className="relative size-[92px] shrink-0 overflow-hidden rounded-[30px] bg-[var(--color-raised)] ring-[3px] ring-[var(--color-canvas)]">
               {cover ? (
                 <Image
                   src={cover}
                   alt={profile.name}
                   fill
-                  sizes="86px"
+                  sizes="92px"
                   className="object-cover"
                 />
               ) : null}
             </span>
-            <div className="mb-1 min-w-0 flex-1">
-              <h2 className="truncate text-xl leading-tight">{profile.name}</h2>
+            <div className="mb-1.5 min-w-0 flex-1">
+              <h2 className="truncate text-[23px] leading-tight">{profile.name}</h2>
               <p className="text-muted truncate text-[12px]">
                 {profile.age ? `${profile.age} · ` : ""}
                 {profile.collegeName ?? "Add your college"}
               </p>
             </div>
-            <span className="bg-success/12 text-success mb-1 flex shrink-0 items-center gap-1 rounded-full px-2 py-1 text-[10px] font-bold">
+            <span className="bg-success/14 text-success mb-2 flex shrink-0 items-center gap-1 rounded-full px-2 py-1 text-[10px] font-bold">
               <ShieldCheck size={11} aria-hidden /> 18+
             </span>
           </div>
 
-          <div className="flex flex-wrap gap-1.5">
+          <div className="mt-3 flex flex-wrap gap-1.5">
             {profile.branch ? <Pill>{profile.branch}</Pill> : null}
             {profile.year ? <Pill>Year {profile.year}</Pill> : null}
             {profile.heightCm ? (
@@ -259,26 +278,25 @@ export function ProfileEditor({
             ) : null}
             {profile.collegeCity ? <Pill>{profile.collegeCity}</Pill> : null}
           </div>
-
-          <div className="mt-1 flex items-center gap-3 rounded-2xl border border-white/8 bg-white/4 p-3">
-            <Ring value={completeness} />
-            <div className="min-w-0 flex-1">
-              <p className="text-[12px] font-bold">
-                {completeness === 100 ? "Profile complete" : `${completeness}% complete`}
-              </p>
-              <p className="text-muted text-[11px] leading-snug">
-                {completeness === 100
-                  ? "Profiles like yours get the most replies."
-                  : "A full profile is ranked higher in Discover and gets more likes."}
-              </p>
-            </div>
-            {completeness < 100 ? (
-              <Sparkles size={16} className="text-accent shrink-0" aria-hidden />
-            ) : (
-              <BadgeCheck size={18} className="text-success shrink-0" aria-hidden />
-            )}
-          </div>
         </div>
+      </section>
+
+      <section className="card flex flex-col gap-2.5 p-4">
+        <div className="flex items-baseline justify-between">
+          <p className="text-muted text-[10.5px] font-bold tracking-[0.16em] uppercase">
+            Profile strength
+          </p>
+          <p className="text-[13px] font-extrabold tabular-nums">{completeness}%</p>
+        </div>
+        <div className="h-2 overflow-hidden rounded-full bg-white/8">
+          <motion.div
+            initial={{ width: 0 }}
+            animate={{ width: `${completeness}%` }}
+            transition={{ type: "spring", stiffness: 160, damping: 26 }}
+            className="accent-gradient h-full rounded-full shadow-[0_0_16px_-2px_rgba(255,77,109,0.8)]"
+          />
+        </div>
+        <p className="text-disabled text-[11px] leading-snug">{nextStep}</p>
       </section>
 
       <Card title="Your photos" icon={<Pencil size={12} aria-hidden />}>
@@ -332,44 +350,45 @@ export function ProfileEditor({
             <span className="text-disabled text-right text-[10px]">{bio.length}/240</span>
           </label>
 
-          <div className="grid grid-cols-2 gap-2.5">
-            <label className="flex flex-col gap-1.5">
-              <span className="text-muted text-[11px] font-semibold">Year</span>
-              <select
-                value={year}
-                onChange={(event) => setYear(event.target.value)}
-                className={inputClass}
-              >
-                <option value="">—</option>
-                {[1, 2, 3, 4, 5, 6].map((value) => (
-                  <option key={value} value={value}>
-                    Year {value}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="flex flex-col gap-1.5">
-              <span className="text-muted text-[11px] font-semibold">Branch</span>
-              <input
-                value={branch}
-                onChange={(event) => setBranch(event.target.value.slice(0, 60))}
-                placeholder="CSE"
-                className={inputClass}
-              />
-            </label>
+          {/* Full-width rows: the old two-column grid squeezed Year and Branch
+              into two small boxes with an OS-coloured dropdown. */}
+          <div className="flex flex-col gap-1.5">
+            <span className="text-muted text-[11px] font-semibold">Year</span>
+            <SelectField
+              value={year}
+              options={yearOptions}
+              onChange={setYear}
+              columns={3}
+              placeholder="Pick your year"
+            />
           </div>
 
           <label className="flex flex-col gap-1.5">
-            <span className="text-muted text-[11px] font-semibold">
-              Height in cm <span className="font-normal">(optional)</span>
-            </span>
+            <span className="text-muted text-[11px] font-semibold">Branch</span>
             <input
-              value={height}
-              onChange={(event) => setHeight(event.target.value.replace(/\D/g, ""))}
-              inputMode="numeric"
-              placeholder="170"
+              value={branch}
+              onChange={(event) => setBranch(event.target.value.slice(0, 60))}
+              placeholder="CSE"
               className={inputClass}
             />
+          </label>
+
+          <label className="flex flex-col gap-1.5">
+            <span className="text-muted text-[11px] font-semibold">
+              Height <span className="font-normal">(optional)</span>
+            </span>
+            <span className="relative">
+              <input
+                value={height}
+                onChange={(event) => setHeight(event.target.value.replace(/\D/g, ""))}
+                inputMode="numeric"
+                placeholder="170"
+                className={`${inputClass} pr-12`}
+              />
+              <span className="text-disabled pointer-events-none absolute inset-y-0 right-4 grid place-items-center text-[12px] font-bold">
+                cm
+              </span>
+            </span>
           </label>
 
           <label className="flex flex-col gap-1.5">
@@ -447,8 +466,10 @@ export function ProfileEditor({
                       }
                       aria-pressed={active}
                       className={[
-                        "tap h-8 rounded-full text-[11px] font-semibold",
-                        active ? "bg-ink text-canvas" : "text-muted",
+                        "tap h-8 rounded-full border text-[11px] font-semibold",
+                        active
+                          ? "border-accent/30 bg-accent/18 text-ink"
+                          : "text-muted border-transparent",
                       ].join(" ")}
                     >
                       {option}
@@ -483,8 +504,10 @@ export function ProfileEditor({
                 onClick={() => setIntent(option.value)}
                 aria-pressed={intent === option.value}
                 className={[
-                  "tap h-9 rounded-full text-[12px] font-semibold",
-                  intent === option.value ? "bg-ink text-canvas" : "text-muted",
+                  "tap h-9 rounded-full border text-[12px] font-semibold",
+                  intent === option.value
+                    ? "border-accent/30 bg-accent/18 text-ink"
+                    : "text-muted border-transparent",
                 ].join(" ")}
               >
                 {option.label}
@@ -837,23 +860,20 @@ function PromptEditor({
       </p>
       {rows.map((row, index) => (
         <div key={index} className="flex flex-col gap-2 rounded-2xl bg-white/4 p-3">
-          <select
+          <SelectField
             value={row.question}
-            onChange={(event) =>
+            options={PROMPT_QUESTIONS.map((question) => ({
+              value: question,
+              label: question,
+            }))}
+            onChange={(question) =>
               setRows((current) =>
                 current.map((item, itemIndex) =>
-                  itemIndex === index ? { ...item, question: event.target.value } : item,
+                  itemIndex === index ? { ...item, question } : item,
                 ),
               )
             }
-            className="bg-transparent text-[11px] font-bold tracking-[0.08em] uppercase focus:outline-none"
-          >
-            {PROMPT_QUESTIONS.map((question) => (
-              <option key={question} value={question} className="bg-[#14161b]">
-                {question}
-              </option>
-            ))}
-          </select>
+          />
           <input
             value={row.answer}
             onChange={(event) =>
@@ -965,22 +985,28 @@ function Card({
   children: React.ReactNode;
 }) {
   return (
-    <section id={id} className="card flex scroll-mt-24 flex-col gap-3 p-4">
-      <div className="flex items-center justify-between">
-        <h3 className="text-muted flex items-center gap-1.5 text-[11px] font-bold tracking-[0.12em] uppercase">
-          {icon}
+    <section id={id} className="card flex scroll-mt-24 flex-col gap-3.5 p-4">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="flex items-center gap-2 text-[11px] font-bold tracking-[0.14em] text-[var(--color-ink)]/75 uppercase">
+          {icon ? (
+            <span className="border-accent/25 bg-accent/12 text-accent grid size-6 shrink-0 place-items-center rounded-full border">
+              {icon}
+            </span>
+          ) : null}
           {title}
         </h3>
         {onEdit ? (
           <button
             type="button"
             onClick={onEdit}
-            className="text-accent tap text-[11px] font-bold"
+            className="border-accent/25 bg-accent/10 text-accent tap flex h-7 items-center rounded-full border px-2.5 text-[11px] font-bold"
           >
             Edit
           </button>
         ) : aside ? (
-          <span className="text-disabled text-[11px] font-semibold">{aside}</span>
+          <span className="text-muted shrink-0 rounded-full bg-white/6 px-2 py-0.5 text-[10.5px] font-bold">
+            {aside}
+          </span>
         ) : null}
       </div>
       {children}
@@ -996,54 +1022,8 @@ function Pill({ children }: { children: React.ReactNode }) {
   );
 }
 
-function Ring({ value }: { value: number }) {
-  const radius = 15;
-  const circumference = 2 * Math.PI * radius;
-  return (
-    <svg width="40" height="40" viewBox="0 0 40 40" className="shrink-0" aria-hidden>
-      <circle
-        cx="20"
-        cy="20"
-        r={radius}
-        fill="none"
-        stroke="rgba(255,255,255,0.1)"
-        strokeWidth="4"
-      />
-      <circle
-        cx="20"
-        cy="20"
-        r={radius}
-        fill="none"
-        stroke="url(#ringGradient)"
-        strokeWidth="4"
-        strokeLinecap="round"
-        strokeDasharray={circumference}
-        strokeDashoffset={circumference * (1 - value / 100)}
-        transform="rotate(-90 20 20)"
-        style={{ transition: "stroke-dashoffset 600ms var(--ease-spring)" }}
-      />
-      <defs>
-        <linearGradient id="ringGradient" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#ff5f7e" />
-          <stop offset="100%" stopColor="#ffb36b" />
-        </linearGradient>
-      </defs>
-      <text
-        x="20"
-        y="23.5"
-        textAnchor="middle"
-        fontSize="10"
-        fontWeight="800"
-        fill="#f6f7f9"
-      >
-        {value}
-      </text>
-    </svg>
-  );
-}
-
 const inputClass =
-  "h-11 w-full rounded-xl border border-white/8 bg-white/5 px-3 text-[14px] text-ink placeholder:text-[var(--color-disabled)] focus:border-[var(--color-accent)]/60 focus:outline-none";
+  "h-12 w-full rounded-2xl border border-white/10 bg-white/5 px-4 text-[14.5px] text-ink placeholder:text-[var(--color-disabled)] focus:border-[var(--color-accent)]/60 focus:outline-none";
 
 const textareaClass =
-  "w-full resize-none rounded-xl border border-white/8 bg-white/5 px-3 py-2.5 text-[14px] text-ink placeholder:text-[var(--color-disabled)] focus:border-[var(--color-accent)]/60 focus:outline-none";
+  "w-full resize-none rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-[14.5px] leading-relaxed text-ink placeholder:text-[var(--color-disabled)] focus:border-[var(--color-accent)]/60 focus:outline-none";

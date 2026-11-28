@@ -64,9 +64,12 @@ const nextConfig: NextConfig = {
           { key: "X-Content-Type-Options", value: "nosniff" },
           { key: "X-Frame-Options", value: "DENY" },
           { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+          // `microphone=()` denied the mic to our own page, so every voice
+          // note died with NotAllowedError even after the user allowed it in
+          // the browser prompt. Voice notes and photo capture are the app.
           {
             key: "Permissions-Policy",
-            value: "camera=(), microphone=(), geolocation=(), payment=()",
+            value: "camera=(self), microphone=(self), geolocation=(), payment=()",
           },
           {
             key: "Cross-Origin-Opener-Policy",

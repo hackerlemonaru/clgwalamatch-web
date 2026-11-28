@@ -11,6 +11,14 @@ import {
   profiles,
   users,
 } from "@/lib/db/schema";
+
+/** "Delete for me" hides a bubble from one side; the other side keeps it. */
+function visibleToViewer(userId: string) {
+  return sql`not exists (
+    select 1 from message_hides h
+    where h.message_id = ${messages.id} and h.user_id = ${userId}
+  )`;
+}
 import { ageFromDob } from "@/lib/dates";
 
 /**
@@ -100,9 +108,12 @@ export async function getMatchesForUser(userId: string): Promise<MatchSummary[]>
       })
       .from(messages)
       .where(
-        inArray(
-          messages.matchId,
-          rows.map((row) => row.matchId),
+        and(
+          inArray(
+            messages.matchId,
+            rows.map((row) => row.matchId),
+          ),
+          visibleToViewer(userId),
         ),
       )
       .orderBy(desc(messages.createdAt)),
@@ -341,9 +352,11 @@ export async function getMessages(
     })
     .from(messages)
     .where(
-      after
-        ? and(eq(messages.matchId, matchId), sql`${messages.createdAt} > ${after}`)
-        : eq(messages.matchId, matchId),
+      and(
+        eq(messages.matchId, matchId),
+        after ? sql`${messages.createdAt} > ${after}` : undefined,
+        visibleToViewer(userId),
+      ),
     )
     .orderBy(desc(messages.createdAt))
     .limit(limit);

@@ -112,8 +112,8 @@ export function PhotoUploader({
             />
             <div className="absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-black/70 to-transparent" />
             {index === 0 ? (
-              <span className="accent-gradient absolute top-1.5 left-1.5 rounded-full px-2 py-0.5 text-[9px] font-extrabold tracking-wide text-white uppercase">
-                Profile pic
+              <span className="accent-gradient absolute top-1.5 left-1.5 rounded-full px-2 py-0.5 text-[9px] font-extrabold tracking-[0.08em] text-white uppercase">
+                Main
               </span>
             ) : (
               <button

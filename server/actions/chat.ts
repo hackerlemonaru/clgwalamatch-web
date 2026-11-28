@@ -6,7 +6,7 @@ import { z } from "zod";
 import { requireVerifiedUserId } from "@/lib/auth/guard";
 import { fail, ok, type ActionResult } from "@/lib/contracts/result";
 import { getDb } from "@/lib/db";
-import { blocks, matches, messages, mutes } from "@/lib/db/schema";
+import { blocks, matches, messageHides, messages, mutes } from "@/lib/db/schema";
 import { claimIdempotencyKey } from "@/lib/idempotency";
 import { logger, newRequestId } from "@/lib/observability/logger";
 import { checkLimit } from "@/lib/ratelimit";
@@ -215,6 +215,40 @@ export async function deleteMessage(input: {
     .update(messages)
     .set({ deletedAt: new Date(), body: "", mediaKey: null })
     .where(and(eq(messages.id, row.id), eq(messages.sender, userId)));
+
+  return ok(null);
+}
+
+/**
+ * "Delete for me": hides the bubble on my side only. Works on the other
+ * person's messages too, which is the whole point — deleting for everyone
+ * stays restricted to what I sent.
+ */
+export async function deleteMessageForMe(input: {
+  messageId: string;
+}): Promise<ActionResult<null>> {
+  const userId = await requireVerifiedUserId();
+  if (!userId) return fail("AUTH_UNAUTHENTICATED");
+
+  const parsed = z.object({ messageId: z.string().uuid() }).safeParse(input);
+  if (!parsed.success) return fail("VALIDATION_FAILED");
+
+  const db = getDb();
+  const [row] = await db
+    .select({ matchId: messages.matchId })
+    .from(messages)
+    .where(eq(messages.id, parsed.data.messageId))
+    .limit(1);
+  if (!row) return fail("NOT_FOUND");
+
+  // Membership check: I can only hide messages in my own conversation.
+  const match = await matchForUser(row.matchId, userId);
+  if (!match) return fail("NOT_FOUND");
+
+  await db
+    .insert(messageHides)
+    .values({ messageId: parsed.data.messageId, userId })
+    .onConflictDoNothing();
 
   return ok(null);
 }

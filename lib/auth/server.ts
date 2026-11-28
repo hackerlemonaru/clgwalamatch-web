@@ -43,7 +43,15 @@ function buildAuth() {
     }),
     advanced: {
       cookiePrefix: "cwm",
-      useSecureCookies: process.env.NODE_ENV === "production",
+      /**
+       * Secure cookies only when the public origin is https.
+       *
+       * Keying this off NODE_ENV broke every production build served over
+       * plain http: sign-in returned 200, the browser dropped the `Secure`
+       * cookie on an http origin, and each tab bounced straight back to
+       * /signin. The flag belongs to the origin's scheme, not the build mode.
+       */
+      useSecureCookies: e.APP_ORIGIN.startsWith("https://"),
     },
     session: {
       expiresIn: 60 * 60 * 24 * 30,

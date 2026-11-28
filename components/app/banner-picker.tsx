@@ -67,7 +67,7 @@ export function BannerPicker({
   }
 
   return (
-    <div className="relative h-40 w-full overflow-hidden">
+    <div className="relative h-[216px] w-full overflow-hidden">
       {url ? (
         <Image
           src={url}
@@ -80,9 +80,11 @@ export function BannerPicker({
       ) : (
         fallback
       )}
-      <div className="absolute inset-0 bg-gradient-to-t from-[var(--color-surface)] via-[var(--color-surface)]/45 to-transparent" />
+      <div className="absolute inset-0 bg-gradient-to-t from-[var(--color-canvas)] via-[var(--color-canvas)]/40 to-transparent" />
+      <div className="absolute inset-x-0 top-0 h-20 bg-gradient-to-b from-black/45 to-transparent" />
 
-      <div className="absolute top-2.5 right-2.5 flex gap-1.5">
+      {/* Bottom-right: the top-left/top-right belongs to the profile header. */}
+      <div className="absolute right-2.5 bottom-24 flex gap-1.5">
         {url ? (
           <button
             type="button"

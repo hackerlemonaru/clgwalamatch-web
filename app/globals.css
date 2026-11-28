@@ -9,16 +9,23 @@
   glass cards, and a single accent used sparingly. Everything else is neutral.
 */
 @theme {
-  --color-canvas: #0b0c0f;
-  --color-surface: #14161b;
-  --color-raised: #1d2027;
-  --color-line: #282c35;
-  --color-ink: #f6f7f9;
-  --color-muted: #98a1b0;
-  --color-disabled: #5b6472;
+  /* Rose-tinted neutrals instead of blue-grey: on a dark screen the surfaces
+     read warmer next to the coral accent, which is what made the old stack look
+     washed out and a little grey. */
+  --color-canvas: #0b0a0d;
+  --color-surface: #17141b;
+  --color-raised: #221c29;
+  --color-line: #332a3a;
+  --color-ink: #f7f5f8;
+  --color-muted: #a79fae;
+  --color-disabled: #6b6373;
   --color-accent: #ff4d6d;
   --color-accent-soft: #ff8fa3;
   --color-accent-deep: #d62f52;
+  /* Warm secondary used only in gradients: the highlight that stops the dark
+     surfaces from reading flat. */
+  --color-ember: #ffb36b;
+  --color-plum: #2a1622;
   --color-success: #2ecc8f;
   --color-warning: #f5a524;
   --color-danger: #ff5a5a;
@@ -107,9 +114,10 @@
     z-index: -1;
     pointer-events: none;
     background:
-      radial-gradient(60% 40% at 12% 0%, rgba(255, 77, 109, 0.16), transparent 70%),
-      radial-gradient(55% 45% at 92% 8%, rgba(120, 90, 255, 0.14), transparent 72%),
-      radial-gradient(70% 50% at 50% 108%, rgba(255, 77, 109, 0.08), transparent 70%);
+      radial-gradient(60% 40% at 12% 0%, rgba(255, 77, 109, 0.2), transparent 70%),
+      radial-gradient(55% 45% at 92% 8%, rgba(160, 96, 255, 0.16), transparent 72%),
+      radial-gradient(45% 35% at 80% 92%, rgba(255, 179, 107, 0.1), transparent 70%),
+      radial-gradient(70% 50% at 50% 108%, rgba(255, 77, 109, 0.1), transparent 70%);
   }
 }
 
@@ -157,14 +165,16 @@
   }
 
   .card {
-    background-color: color-mix(in oklab, #14161b 92%, transparent);
-    border: 1px solid color-mix(in oklab, #ffffff 7%, transparent);
+    background-color: color-mix(in oklab, #1b1720 88%, transparent);
+    border: 1px solid color-mix(in oklab, #ffffff 8%, transparent);
     border-radius: var(--radius-card);
-    box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.04);
+    box-shadow:
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.05),
+      0 18px 34px -26px rgba(0, 0, 0, 1);
   }
 
   .accent-gradient {
-    background-image: linear-gradient(135deg, #ff5f7e 0%, #ff4d6d 45%, #e02a58 100%);
+    background-image: linear-gradient(135deg, #ff7088 0%, #ff4d6d 45%, #e02a58 100%);
   }
 
   .text-gradient {
@@ -195,6 +205,14 @@
 
   .enter-3 {
     animation: enter 420ms var(--ease-spring) 120ms both;
+  }
+
+  /* Rose/ember aurora used behind a cover photo or an empty avatar. */
+  .aurora {
+    background:
+      radial-gradient(120% 90% at 15% -10%, rgba(255, 77, 109, 0.55), transparent 60%),
+      radial-gradient(90% 80% at 92% 0%, rgba(255, 179, 107, 0.32), transparent 65%),
+      linear-gradient(160deg, #2a1622 0%, #191119 55%, #17141b 100%);
   }
 }
 

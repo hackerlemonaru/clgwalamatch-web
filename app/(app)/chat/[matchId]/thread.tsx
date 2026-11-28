@@ -1,5 +1,6 @@
 "use client";
 
+import { motion } from "framer-motion";
 import {
   ArrowLeft,
   Bell,
@@ -9,6 +10,7 @@ import {
   Copy,
   Flag,
   ImagePlus,
+  Info,
   Loader2,
   Mic,
   MoreVertical,
@@ -26,11 +28,13 @@ import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { MessageInfo, MessageMenu, type MenuItem } from "@/components/app/message-menu";
 import { SafetySheet } from "@/components/app/safety-sheet";
 import { Sheet } from "@/components/ui/sheet";
 import { firstName } from "@/lib/text";
 import {
   deleteMessage,
+  deleteMessageForMe,
   editMessage,
   markConversationRead,
   sendMessage,
@@ -100,6 +104,8 @@ function mmss(ms: number) {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
 }
 
+const RECORDING_WAVE = [9, 15, 21, 12, 18, 24, 13, 10, 17, 11];
+
 export function Thread({
   matchId,
   meId,
@@ -121,7 +127,12 @@ export function Thread({
   const [muted, setMuted] = useState(initialMuted);
   const [text, setText] = useState("");
   const [editing, setEditing] = useState<Message | null>(null);
-  const [actionTarget, setActionTarget] = useState<Message | null>(null);
+  const [menu, setMenu] = useState<{
+    message: Message;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [infoTarget, setInfoTarget] = useState<Message | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [safetyOpen, setSafetyOpen] = useState(false);
   const [callOpen, setCallOpen] = useState(false);
@@ -139,10 +150,19 @@ export function Thread({
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const longPressTimer = useRef<number | null>(null);
+  const longPressFired = useRef(false);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ block: "end" });
   }, [messages.length, recording]);
+
+  // Never leave the microphone hot if the tab closes mid-recording.
+  useEffect(
+    () => () => {
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+    },
+    [],
+  );
 
   /* Screenshot guard: a web page cannot stop the OS screenshot, but it can hide
      the conversation in the app switcher, block the PrintScreen shortcut copy,
@@ -284,9 +304,11 @@ export function Thread({
         current.map((message) => (message.id === temp.id ? sent : message)),
       );
       lastStamp.current = sent.createdAt;
-      router.refresh();
+      // No router.refresh() here: it re-rendered the whole thread from the
+      // server on every send. The optimistic bubble is already correct and
+      // the 2s poll keeps the other side in sync.
     },
-    [matchId, meId, router],
+    [matchId, meId],
   );
 
   const submit = useCallback(
@@ -360,20 +382,43 @@ export function Thread({
       setNotice("This browser can't record audio. Try Chrome or Safari.");
       return;
     }
+
+    // Secure origin first: getUserMedia is refused outright on plain http,
+    // which reads exactly like "permission denied" to a user.
+    const secure =
+      window.isSecureContext ||
+      window.location.hostname === "localhost" ||
+      window.location.hostname === "127.0.0.1";
+    if (!secure) {
+      setNotice("Voice notes need https. Open the site over https and try again.");
+      return;
+    }
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true },
+      });
+      const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((type) =>
+        MediaRecorder.isTypeSupported(type),
+      );
+      const recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
       chunksRef.current = [];
       recorder.ondataavailable = (event) => {
         if (event.data.size > 0) chunksRef.current.push(event.data);
       };
-      recorder.start();
+      // A timeslice guarantees chunks even if the tab is backgrounded.
+      recorder.start(200);
       recorderRef.current = recorder;
       streamRef.current = stream;
       setRecording({ startedAt: Date.now() });
       navigator.vibrate?.(12);
-    } catch {
-      setNotice("Microphone permission is needed for a voice note.");
+    } catch (error) {
+      const name = (error as DOMException)?.name;
+      setNotice(
+        name === "NotAllowedError" || name === "SecurityError"
+          ? "Microphone is blocked. Allow it for this site in your browser, then tap the mic again."
+          : "Couldn't start recording on this device.",
+      );
     }
   }
 
@@ -434,7 +479,7 @@ export function Thread({
   }
 
   async function removeMessage(message: Message) {
-    setActionTarget(null);
+    setMenu(null);
     const snapshot = messages;
     setMessages((current) =>
       current.map((item) =>
@@ -444,6 +489,18 @@ export function Thread({
       ),
     );
     const result = await deleteMessage({ messageId: message.id });
+    if (!result.ok) {
+      setMessages(snapshot);
+      setNotice(result.message);
+    }
+  }
+
+  /** Hides the bubble on my side only; the other person keeps it. */
+  async function removeForMe(message: Message) {
+    setMenu(null);
+    const snapshot = messages;
+    setMessages((current) => current.filter((item) => item.id !== message.id));
+    const result = await deleteMessageForMe({ messageId: message.id });
     if (!result.ok) {
       setMessages(snapshot);
       setNotice(result.message);
@@ -461,16 +518,136 @@ export function Thread({
     return rows;
   }, [messages]);
 
-  const startLongPress = (message: Message) => {
+  const readTimeFor = (message: Message) => {
+    if (message.sender !== meId || !partnerReadAt) return null;
+    return Date.parse(partnerReadAt) >= Date.parse(message.createdAt)
+      ? new Date(partnerReadAt)
+      : null;
+  };
+
+  /** Long-press opens the menu where the finger is; a plain tap opens it too. */
+  const startLongPress = (message: Message, at: { x: number; y: number }) => {
+    longPressFired.current = false;
     longPressTimer.current = window.setTimeout(() => {
+      longPressFired.current = true;
       navigator.vibrate?.(10);
-      setActionTarget(message);
-    }, 420);
+      setMenu({ message, ...at });
+    }, 400);
   };
   const cancelLongPress = () => {
     if (longPressTimer.current) window.clearTimeout(longPressTimer.current);
     longPressTimer.current = null;
   };
+
+  const menuItems: MenuItem[] = [];
+  if (menu) {
+    const target = menu.message;
+    const mine = target.sender === meId;
+
+    menuItems.push({
+      key: "info",
+      label: "Message info",
+      icon: <Info size={15} aria-hidden />,
+      onSelect: () => setInfoTarget(target),
+    });
+
+    if (target.body) {
+      menuItems.push({
+        key: "copy",
+        label: "Copy text",
+        icon: <Copy size={15} aria-hidden />,
+        onSelect: () => {
+          void navigator.clipboard?.writeText(target.body);
+          setNotice("Copied.");
+        },
+      });
+    }
+
+    if (mine && !target.deletedAt && target.kind !== "audio") {
+      menuItems.push({
+        key: "edit",
+        label: "Edit message",
+        icon: <Pencil size={15} aria-hidden />,
+        onSelect: () => {
+          setEditing(target);
+          setText(target.body);
+        },
+      });
+    }
+
+    if (mine && !target.deletedAt) {
+      menuItems.push({
+        key: "delete-everyone",
+        label: "Delete for everyone",
+        icon: <Trash2 size={15} aria-hidden />,
+        tone: "danger",
+        onSelect: () => void removeMessage(target),
+      });
+    }
+
+    if (!target.deletedAt) {
+      menuItems.push({
+        key: "delete-me",
+        label: "Delete for me",
+        icon: <Trash2 size={15} aria-hidden />,
+        tone: "danger",
+        onSelect: () => void removeForMe(target),
+      });
+    }
+
+    if (!mine) {
+      menuItems.push({
+        key: "report",
+        label: "Report message",
+        icon: <Flag size={15} aria-hidden />,
+        tone: "danger",
+        onSelect: () => setSafetyOpen(true),
+      });
+    }
+  }
+
+  const infoRows = infoTarget
+    ? [
+        {
+          label: "Type",
+          value:
+            infoTarget.kind === "audio"
+              ? `Voice note · ${mmss(infoTarget.durationMs ?? 0)}`
+              : infoTarget.kind === "image"
+                ? "Photo"
+                : "Text",
+        },
+        {
+          label: "Sent",
+          value: `${DAY.format(new Date(infoTarget.createdAt))} · ${CLOCK.format(
+            new Date(infoTarget.createdAt),
+          )}`,
+        },
+        ...(infoTarget.sender === meId
+          ? [
+              {
+                label: "Read",
+                value: readTimeFor(infoTarget)
+                  ? CLOCK.format(readTimeFor(infoTarget) as Date)
+                  : "Not yet",
+              },
+            ]
+          : []),
+        ...(infoTarget.editedAt
+          ? [{ label: "Edited", value: CLOCK.format(new Date(infoTarget.editedAt)) }]
+          : []),
+        {
+          label: "Status",
+          value: infoTarget.deletedAt
+            ? "Deleted"
+            : infoTarget.pending
+              ? "Sending"
+              : infoTarget.failed
+                ? "Failed"
+                : "Delivered",
+        },
+      ]
+    : [];
 
   return (
     <div
@@ -596,11 +773,21 @@ export function Thread({
                 <div
                   key={message.id}
                   className={mine ? "flex justify-end" : "flex justify-start"}
-                  onPointerDown={() => startLongPress(message)}
+                  onPointerDown={(event) =>
+                    startLongPress(message, { x: event.clientX, y: event.clientY })
+                  }
                   onPointerUp={cancelLongPress}
                   onPointerLeave={cancelLongPress}
                   onPointerCancel={cancelLongPress}
-                  onDoubleClick={() => setActionTarget(message)}
+                  onClick={(event) => {
+                    if (longPressFired.current) {
+                      longPressFired.current = false;
+                      return;
+                    }
+                    // A photo bubble is a link: tapping it still opens the photo.
+                    if ((event.target as HTMLElement).closest("a")) return;
+                    setMenu({ message, x: event.clientX, y: event.clientY });
+                  }}
                 >
                   <div
                     className={[
@@ -714,7 +901,21 @@ export function Thread({
           className="flex items-center gap-3 border-t border-white/8 px-4 py-3"
           style={{ paddingBottom: "calc(0.75rem + env(safe-area-inset-bottom, 0px))" }}
         >
-          <span className="size-2.5 animate-pulse rounded-full bg-[var(--color-danger)]" />
+          <span className="flex h-6 shrink-0 items-center gap-[2px]" aria-hidden>
+            {RECORDING_WAVE.map((height, index) => (
+              <motion.span
+                key={index}
+                animate={{ height: [4, height, 4] }}
+                transition={{
+                  repeat: Infinity,
+                  duration: 0.9,
+                  delay: index * 0.045,
+                  ease: "easeInOut",
+                }}
+                className="w-[3px] rounded-full bg-[var(--color-danger)]"
+              />
+            ))}
+          </span>
           <p className="flex-1 text-[13px] font-semibold tabular-nums">
             Recording {mmss(elapsed)}
           </p>
@@ -806,61 +1007,20 @@ export function Thread({
         </form>
       )}
 
-      {/* Message actions */}
-      <Sheet
-        open={Boolean(actionTarget)}
-        onClose={() => setActionTarget(null)}
-        title="Message"
-      >
-        <div className="flex flex-col gap-1.5 pb-2">
-          {actionTarget?.body ? (
-            <SheetRow
-              icon={<Copy size={16} aria-hidden />}
-              label="Copy text"
-              onClick={() => {
-                void navigator.clipboard?.writeText(actionTarget.body);
-                setActionTarget(null);
-                setNotice("Copied.");
-              }}
-            />
-          ) : null}
-          {actionTarget && actionTarget.sender === meId && !actionTarget.deletedAt ? (
-            <>
-              {actionTarget.kind !== "audio" ? (
-                <SheetRow
-                  icon={<Pencil size={16} aria-hidden />}
-                  label="Edit message"
-                  onClick={() => {
-                    setEditing(actionTarget);
-                    setText(actionTarget.body);
-                    setActionTarget(null);
-                  }}
-                />
-              ) : null}
-              <SheetRow
-                icon={<Trash2 size={16} aria-hidden />}
-                label="Delete for everyone"
-                tone="danger"
-                onClick={() => void removeMessage(actionTarget)}
-              />
-            </>
-          ) : null}
-          {actionTarget && actionTarget.sender !== meId ? (
-            <SheetRow
-              icon={<Flag size={16} aria-hidden />}
-              label="Report this message"
-              tone="danger"
-              onClick={() => {
-                setActionTarget(null);
-                setSafetyOpen(true);
-              }}
-            />
-          ) : null}
-          <p className="text-disabled px-1 pt-1 text-[10.5px]">
-            Long-press any message for these options.
-          </p>
-        </div>
-      </Sheet>
+      {/* Message actions: tap or long-press a bubble, exactly like WhatsApp */}
+      {menu ? (
+        <MessageMenu
+          at={{ x: menu.x, y: menu.y }}
+          items={menuItems}
+          onClose={() => setMenu(null)}
+        />
+      ) : null}
+
+      <MessageInfo
+        open={Boolean(infoTarget)}
+        rows={infoRows}
+        onClose={() => setInfoTarget(null)}
+      />
 
       {/* Chat options */}
       <Sheet open={menuOpen} onClose={() => setMenuOpen(false)} title="Chat options">

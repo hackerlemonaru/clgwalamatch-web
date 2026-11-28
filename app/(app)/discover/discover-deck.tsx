@@ -36,6 +36,14 @@ function buzz(ms: number) {
   }
 }
 
+/**
+ * One card, edge to edge.
+ *
+ * Hinge, Tinder and Bumble all give the photo the whole screen and float the
+ * text over it. This does the same: the identity block is anchored to the
+ * bottom of the photo behind a strong scrim, and the prompts read as a rule and
+ * two lines instead of stacked grey boxes that chopped the photo in half.
+ */
 function CardBody({
   card,
   photoIndex,
@@ -62,17 +70,21 @@ function CardBody({
         <div className="from-accent/40 to-surface absolute inset-0 bg-gradient-to-b" />
       )}
 
-      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black via-black/25 to-black/10" />
+      <div className="pointer-events-none absolute inset-x-0 top-0 h-36 bg-gradient-to-b from-black/70 to-transparent" />
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[72%] bg-gradient-to-t from-black via-black/70 to-transparent" />
 
       {card.photos.length > 1 ? (
-        <div className="absolute inset-x-0 top-3 flex gap-1 px-3">
+        <div
+          className="absolute inset-x-0 z-10 flex gap-1 px-4"
+          style={{ paddingTop: "calc(var(--safe-top) + 4.6rem)" }}
+        >
           {card.photos.map((_, index) => (
             <button
               key={index}
               type="button"
               aria-label={`Photo ${index + 1}`}
               onClick={() => onPhoto(index - photoIndex)}
-              className={`h-1 flex-1 rounded-full transition-colors ${
+              className={`h-[3px] flex-1 rounded-full transition-colors ${
                 index === photoIndex ? "bg-white" : "bg-white/30"
               }`}
             />
@@ -80,35 +92,33 @@ function CardBody({
         </div>
       ) : null}
 
-      <div className="absolute inset-x-0 top-0 flex justify-between p-3 pt-6">
-        <div className="flex flex-wrap gap-1.5">
+      <div
+        className="absolute inset-x-0 bottom-0 z-10 flex flex-col gap-2.5 px-5 text-white"
+        style={{
+          paddingBottom: "calc(var(--tabbar-height) + var(--safe-bottom) + 6rem)",
+        }}
+      >
+        <div className="flex flex-wrap items-center gap-1.5">
           {card.likedYou ? (
-            <span className="accent-gradient flex items-center gap-1 rounded-full px-2.5 py-1 text-[10px] font-extrabold tracking-wide text-white uppercase shadow-lg">
-              <Heart size={10} fill="currentColor" aria-hidden /> Liked you
+            <span className="bg-accent flex items-center gap-1 rounded-full px-2.5 py-1 text-[9.5px] font-extrabold tracking-[0.1em] text-white uppercase shadow-lg">
+              <Heart size={9} fill="currentColor" aria-hidden /> Liked you
             </span>
           ) : null}
           {card.lookingFor ? (
-            <span className="rounded-full border border-white/15 bg-black/35 px-2.5 py-1 text-[10px] font-semibold text-white backdrop-blur-md">
+            <span className="rounded-full border border-white/20 bg-black/30 px-2.5 py-1 text-[9.5px] font-bold tracking-[0.08em] text-white/85 uppercase backdrop-blur-md">
               {INTENT_COPY[card.lookingFor] ?? card.lookingFor}
             </span>
           ) : null}
         </div>
-        {card.age >= 18 ? (
-          <span className="rounded-full border border-white/15 bg-black/35 px-2 py-1 text-[10px] font-semibold text-white backdrop-blur-md">
-            {card.age}
-          </span>
-        ) : null}
-      </div>
 
-      <div className="absolute inset-x-0 bottom-0 flex flex-col gap-2 px-4 pb-5 text-white">
-        <h2 className="text-[27px] leading-[1.05] font-extrabold tracking-[-0.035em] drop-shadow-[0_2px_12px_rgba(0,0,0,0.6)]">
+        <h2 className="text-[31px] leading-[1.02] font-extrabold tracking-[-0.04em] drop-shadow-[0_2px_14px_rgba(0,0,0,0.65)]">
           {card.name}
           {card.age ? (
             <span className="font-medium text-white/85">, {card.age}</span>
           ) : null}
         </h2>
 
-        <p className="flex items-center gap-1.5 text-[12px] font-medium text-white/85">
+        <p className="flex items-center gap-1.5 text-[12.5px] font-medium text-white/85">
           <GraduationCap size={13} aria-hidden />
           {[card.year ? `Year ${card.year}` : null, card.branch, card.collegeName]
             .filter(Boolean)
@@ -116,17 +126,17 @@ function CardBody({
         </p>
 
         {card.bio ? (
-          <p className="line-clamp-2 text-[13px] leading-snug text-white/90">
+          <p className="line-clamp-2 text-[13.5px] leading-snug text-white/90">
             {card.bio}
           </p>
         ) : null}
 
-        {card.prompts.slice(0, 2).map((prompt) => (
+        {card.prompts.slice(0, 1).map((prompt) => (
           <div
             key={prompt.question}
-            className="rounded-2xl border border-white/12 bg-white/10 px-3 py-2 backdrop-blur-lg"
+            className="mt-0.5 border-l-2 border-[var(--color-accent-soft)] pl-3"
           >
-            <p className="text-[10px] font-bold tracking-wide text-white/60 uppercase">
+            <p className="text-[9.5px] font-bold tracking-[0.14em] text-white/55 uppercase">
               {prompt.question}
             </p>
             <p className="mt-0.5 line-clamp-2 text-[13px] leading-snug font-medium">
@@ -142,13 +152,13 @@ function CardBody({
             type="button"
             aria-label="Previous photo"
             onClick={() => onPhoto(-1)}
-            className="absolute inset-y-24 left-0 w-1/4"
+            className="absolute top-24 bottom-56 left-0 w-1/3"
           />
           <button
             type="button"
             aria-label="Next photo"
             onClick={() => onPhoto(1)}
-            className="absolute inset-y-24 right-0 w-1/4"
+            className="absolute top-24 right-0 bottom-56 w-1/3"
           />
         </>
       ) : null}
@@ -252,21 +262,23 @@ export function DiscoverDeck({
       .finally(() => setLoadingMore(false));
   }, [cards.length, cursor, index, loadingMore]);
 
-  const header = (
-    <header className="flex items-start justify-between px-1 pt-1 pb-3">
+  const headerContent = (
+    <div className="flex items-start justify-between gap-3">
       <div>
-        <p className="text-muted text-[10px] font-bold tracking-[0.16em] uppercase">
+        <p className="text-[10px] font-bold tracking-[0.16em] text-[var(--color-accent-soft)] uppercase">
           {cards.length - index} nearby
         </p>
-        <h1 className="text-xl">Hey {firstName(viewerName)} 👋</h1>
+        <h1 className="text-[22px] text-white drop-shadow-[0_2px_12px_rgba(0,0,0,0.6)]">
+          Hey {firstName(viewerName)} 👋
+        </h1>
       </div>
-      <div className="flex gap-2">
+      <div className="flex shrink-0 gap-2">
         <motion.button
           type="button"
           whileTap={{ scale: 0.92 }}
           onClick={() => setFilterOpen(true)}
           aria-label="Adjust who you see"
-          className="tap grid size-10 place-items-center rounded-full border border-white/10 bg-white/5 backdrop-blur"
+          className="grid size-10 place-items-center rounded-full border border-white/15 bg-black/30 text-white/90 backdrop-blur-md"
         >
           <SlidersHorizontal size={17} aria-hidden />
         </motion.button>
@@ -276,12 +288,12 @@ export function DiscoverDeck({
           onClick={() => setSafetyOpen(true)}
           disabled={!current}
           aria-label="Report or block this profile"
-          className="tap text-muted grid size-10 place-items-center rounded-full border border-white/10 bg-white/5 backdrop-blur disabled:opacity-40"
+          className="grid size-10 place-items-center rounded-full border border-white/15 bg-black/30 text-white/80 backdrop-blur-md disabled:opacity-40"
         >
           <Flag size={16} aria-hidden />
         </motion.button>
       </div>
-    </header>
+    </div>
   );
 
   const filter = (
@@ -297,7 +309,7 @@ export function DiscoverDeck({
   if (!current) {
     return (
       <div className="pt-safe flex flex-1 flex-col px-4">
-        {header}
+        <header className="px-1 pb-3">{headerContent}</header>
         <EmptyState
           icon={<Compass size={28} strokeWidth={1.5} aria-hidden />}
           title={loadingMore ? "Finding more people…" : "That's everyone for now"}
@@ -335,21 +347,33 @@ export function DiscoverDeck({
   }
 
   return (
-    <div className="pt-safe flex flex-1 flex-col px-4">
-      {header}
+    // -1.5rem cancels the shell's pb-tabbar so the card never creates a page
+    // scrollbar behind its own overflow-hidden.
+    <div className="relative flex h-[calc(100dvh-var(--tabbar-height)-var(--safe-bottom)-1.5rem)] flex-col overflow-hidden">
+      <header
+        className="absolute inset-x-0 top-0 z-20 px-4 pb-8"
+        style={{ paddingTop: "calc(1.6rem + var(--safe-top))" }}
+      >
+        <div
+          aria-hidden
+          className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-40 bg-gradient-to-b from-black/70 to-transparent"
+        />
+        {headerContent}
+      </header>
 
       {notice ? (
         <p
           role="alert"
-          className="bg-danger/10 text-danger mb-3 rounded-xl px-3 py-2 text-xs"
+          className="bg-danger/85 absolute inset-x-4 z-30 rounded-xl px-3 py-2 text-center text-xs font-semibold text-white backdrop-blur"
+          style={{ bottom: "calc(var(--tabbar-height) + var(--safe-bottom) + 6.5rem)" }}
         >
           {notice}
         </p>
       ) : null}
 
-      <div className="relative mx-auto min-h-0 w-full max-w-[400px] flex-1">
+      <div className="relative flex-1">
         {next ? (
-          <div className="absolute inset-0 scale-[0.955] overflow-hidden rounded-[28px] opacity-60 blur-[0.5px]">
+          <div className="absolute inset-0 scale-[0.96] opacity-55">
             <CardBody card={next} photoIndex={0} onPhoto={() => undefined} />
           </div>
         ) : null}
@@ -371,7 +395,7 @@ export function DiscoverDeck({
               else if (info.offset.x < -115) void pass();
               else x.set(0);
             }}
-            className="absolute inset-0 touch-pan-y overflow-hidden rounded-[28px] shadow-[0_28px_60px_-20px_rgba(0,0,0,0.95)] ring-1 ring-white/10"
+            className="absolute inset-0 touch-pan-y overflow-hidden"
           >
             <CardBody
               card={current}
@@ -387,13 +411,13 @@ export function DiscoverDeck({
             />
             <motion.span
               style={{ opacity: likeOpacity }}
-              className="absolute top-8 left-5 -rotate-12 rounded-xl border-[3px] border-[#2ecc8f] px-3 py-1 text-xl font-extrabold text-[#2ecc8f]"
+              className="absolute top-32 left-6 -rotate-12 rounded-xl border-[3px] border-[#2ecc8f] px-3 py-1 text-xl font-extrabold text-[#2ecc8f]"
             >
               LIKE
             </motion.span>
             <motion.span
               style={{ opacity: passOpacity }}
-              className="absolute top-8 right-5 rotate-12 rounded-xl border-[3px] border-[#ff5a5a] px-3 py-1 text-xl font-extrabold text-[#ff5a5a]"
+              className="absolute top-32 right-6 rotate-12 rounded-xl border-[3px] border-[#ff5a5a] px-3 py-1 text-xl font-extrabold text-[#ff5a5a]"
             >
               NOPE
             </motion.span>
@@ -401,13 +425,17 @@ export function DiscoverDeck({
         </AnimatePresence>
       </div>
 
-      <div className="flex shrink-0 items-center justify-center gap-4 py-4">
+      {/* Tinder-style dock floating over the photo, above the tab bar */}
+      <div
+        className="absolute inset-x-0 z-20 flex items-center justify-center gap-4"
+        style={{ bottom: "calc(var(--tabbar-height) + var(--safe-bottom) + 0.7rem)" }}
+      >
         <motion.button
           type="button"
           whileTap={{ scale: 0.88 }}
           onClick={() => void pass()}
           aria-label={`Pass on ${current.name}`}
-          className="grid size-[58px] place-items-center rounded-full border border-white/12 bg-white/5 text-white/80 shadow-lg backdrop-blur"
+          className="grid size-[58px] place-items-center rounded-full border border-white/20 bg-black/40 text-white/85 shadow-[0_10px_30px_-10px_rgba(0,0,0,0.9)] backdrop-blur-md"
         >
           <X size={25} strokeWidth={2} aria-hidden />
         </motion.button>
@@ -417,7 +445,7 @@ export function DiscoverDeck({
           whileTap={{ scale: 0.88 }}
           onClick={() => setNoteOpen(true)}
           aria-label={`Send ${current.name} a First Note`}
-          className="border-warning/30 bg-warning/12 grid size-11 place-items-center rounded-full border text-[var(--color-warning)] backdrop-blur"
+          className="grid size-11 place-items-center rounded-full border border-[var(--color-warning)]/45 bg-black/40 text-[var(--color-warning)] backdrop-blur-md"
         >
           <Send size={16} aria-hidden />
         </motion.button>

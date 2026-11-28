@@ -8,6 +8,13 @@
       "when": 1795862709088,
       "tag": "0000_uneven_lilandra",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1795870698631,
+      "tag": "0001_lethal_randall",
+      "breakpoints": true
     }
   ]
 }

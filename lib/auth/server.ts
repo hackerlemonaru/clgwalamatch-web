@@ -22,6 +22,15 @@ function buildAuth() {
     appName: "clgwalamatch",
     baseURL: e.APP_ORIGIN,
     secret: e.BETTER_AUTH_SECRET,
+    /**
+     * Production trusts exactly APP_ORIGIN. Development also accepts the two
+     * loopback spellings, because the preview panel and `localhost` differ and
+     * Better Auth rejects a mismatched Origin outright.
+     */
+    trustedOrigins:
+      process.env.NODE_ENV === "production"
+        ? [e.APP_ORIGIN]
+        : [e.APP_ORIGIN, "http://localhost:3100", "http://127.0.0.1:3100"],
     database: drizzleAdapter(getDb(), {
       provider: "pg",
       // Keys are Better Auth model names; values are our tables.
@@ -39,7 +48,11 @@ function buildAuth() {
     session: {
       expiresIn: 60 * 60 * 24 * 30,
       updateAge: 60 * 60 * 24,
-      cookieCache: { enabled: true, maxAge: 5 * 60 },
+      /**
+       * No cookie cache: the 18+ gate and every safety change must be true on
+       * the very next request, not up to five minutes later. One indexed read.
+       */
+      cookieCache: { enabled: false },
     },
     emailAndPassword: {
       enabled: true,
@@ -70,11 +83,15 @@ function buildAuth() {
           required: false,
           input: true,
         },
+        /**
+         * Must be `returned` — every gate (layout, action, middleware handoff)
+         * reads it off the session. It is a timestamp, not personal data.
+         */
         ageVerifiedAt: {
           type: "date",
           required: false,
           input: false,
-          returned: false,
+          returned: true,
         },
       },
     },

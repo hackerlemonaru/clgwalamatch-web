@@ -19,10 +19,13 @@
     "db:migrate": "drizzle-kit migrate",
     "db:push": "drizzle-kit push",
     "db:seed": "tsx scripts/seed.ts",
+    "db:seed:demo": "tsx scripts/seed-demo.ts",
+    "db:demo:clean": "tsx scripts/clean-demo.ts",
     "db:studio": "drizzle-kit studio",
     "prepare": "husky"
   },
   "dependencies": {
+    "aws4fetch": "^1.0.20",
     "better-auth": "^1.4.7",
     "drizzle-orm": "^0.45.2",
     "framer-motion": "^12.23.12",

@@ -68,6 +68,11 @@ export const users = pgTable(
       .$onUpdate(() => new Date()),
     /** DPDP soft-delete. Purged by cron; discovery excludes non-null. */
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
+    /**
+     * Seeded demo profile. Lets the owner wipe all test data with one query
+     * (`pnpm db:demo:clean`) before real launch, without touching real users.
+     */
+    isDemo: boolean("is_demo").notNull().default(false),
   },
   (t) => [
     // Portable stand-in for citext: no extension required on any host.
@@ -150,6 +155,9 @@ export const profiles = pgTable("profiles", {
     .notNull()
     .default(sql`'[]'::jsonb`),
   lookingFor: text("looking_for").notNull(),
+  /** Preferred age window. Defaults are wide so a new profile isn't empty. */
+  ageMin: smallint("age_min").notNull().default(18),
+  ageMax: smallint("age_max").notNull().default(45),
   bio: text("bio"),
   updatedAt: timestamp("updated_at", { withTimezone: true })
     .notNull()
@@ -165,6 +173,8 @@ export const photos = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     r2Key: text("r2_key").notNull(),
+    /** Absolute or app-relative URL for seeded demo photos; null for uploads. */
+    url: text("url"),
     ord: smallint("ord").notNull().default(0),
     /** Moderation gate: only reviewed photos make a profile discoverable. */
     reviewed: boolean("reviewed").notNull().default(false),
@@ -252,6 +262,43 @@ export const blocks = pgTable(
   ],
 );
 
+/** A pass keeps a card from resurfacing. Same pair rules as likes. */
+export const passes = pgTable(
+  "passes",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    fromUser: text("from_user")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    toUser: text("to_user")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("passes_from_to_unique").on(t.fromUser, t.toUser),
+    check("passes_no_self_check", sql`${t.fromUser} <> ${t.toUser}`),
+    index("passes_from_user_idx").on(t.fromUser),
+  ],
+);
+
+/**
+ * 24h idempotency for like / pass / message / report. A double-tap on a flaky
+ * campus connection must never create two rows or two messages.
+ */
+export const idempotencyKeys = pgTable(
+  "idempotency_keys",
+  {
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    key: text("key").notNull(),
+    scope: text("scope").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.key] })],
+);
+
 export const reports = pgTable(
   "reports",
   {
@@ -277,5 +324,7 @@ export type User = typeof users.$inferSelect;
 export type College = typeof colleges.$inferSelect;
 export type Profile = typeof profiles.$inferSelect;
 export type Like = typeof likes.$inferSelect;
+export type Pass = typeof passes.$inferSelect;
 export type Match = typeof matches.$inferSelect;
 export type Message = typeof messages.$inferSelect;
+export type Photo = typeof photos.$inferSelect;

@@ -11,9 +11,12 @@ Single-human runbook. Everything below assumes you are the only operator.
 ```bash
 cp .env.example .env.local        # BETTER_AUTH_SECRET=$(openssl rand -base64 32)
 docker compose up -d db
-pnpm install && pnpm db:migrate && pnpm db:seed && pnpm dev
-curl -s localhost:3000/api/healthz   # {"ok":true,"checks":{"db":"up"}}
+pnpm install && pnpm db:migrate && pnpm db:seed && pnpm db:seed:demo && pnpm dev
+curl -s localhost:3100/api/healthz   # {"ok":true,"checks":{"db":"up"}}
 ```
+
+`pnpm db:seed:demo` is test-only: 4 demo profiles per metro plus matches, chats
+and inbound likes. Remove all of it with `pnpm db:demo:clean` before real launch.
 
 ## 1. First deploy: Vercel + Neon
 
@@ -21,7 +24,9 @@ curl -s localhost:3000/api/healthz   # {"ok":true,"checks":{"db":"up"}}
    Copy the pooled connection string into `DATABASE_URL`.
 2. Vercel: import the repo, framework Next.js, root = repo root.
 3. Env vars: `APP_ORIGIN=https://clgwalamatch.in`, `DATABASE_URL`,
-   `BETTER_AUTH_SECRET`, optionally `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`.
+   `BETTER_AUTH_SECRET`, `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`,
+   `R2_SECRET_ACCESS_KEY`, `R2_BUCKET`, `PHOTO_AUTO_APPROVE=false`, optionally
+   `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`.
 4. Migrate + seed against Neon once, from your machine:
    ```bash
    DATABASE_URL='postgres://...neon.tech/cwm?sslmode=require' pnpm db:migrate
@@ -29,6 +34,27 @@ curl -s localhost:3000/api/healthz   # {"ok":true,"checks":{"db":"up"}}
    ```
 5. Verify: `https://clgwalamatch.in/api/healthz` → 200 with `db: "up"`;
    sign up → age gate rejects a DOB under 18 → sign in → `/discover` loads.
+
+## 1a. Media: Cloudflare R2
+
+1. Bucket: `cwm-profile-media` (private; no public access, no bucket ACL).
+2. Custom domain: `media.clgwalamatch.in` bound to the bucket in the R2
+   dashboard (Cloudflare creates the CNAME in the zone).
+3. Credentials: R2 → Manage API tokens → create an Object Read & Write token
+   scoped to the bucket. The **Access Key ID is the token's ID** and the
+   **Secret Access Key is the SHA-256 of the token value** — that pair goes in
+   `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`. Never put the token itself in
+   the app.
+4. Endpoint: `https://<R2_ACCOUNT_ID>.r2.cloudflarestorage.com` (or set
+   `R2_ENDPOINT` to another S3 host; nothing else changes).
+5. The bucket stays private. Images are served by `/api/media/<key>`, so no
+   public ACL and no browser CORS rules are needed.
+6. Moderation: keep `PHOTO_AUTO_APPROVE=true` until the review queue exists;
+   set `false` before opening signups publicly, and only approved photos are
+   eligible for discovery.
+
+**Before real launch:** `pnpm db:demo:clean`, then delete the generated
+portraits in `public/demo/` and their rows go with the demo profiles.
 
 ## 2. Vercel + Neon → DigitalOcean BLR droplet (≤15 min)
 

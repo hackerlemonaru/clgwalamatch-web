@@ -1,5 +1,6 @@
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
+import { isAgeVerified } from "./verified";
 import { getAuth } from "./server";
 
 export type SessionUser = {
@@ -37,7 +38,7 @@ export async function requireSession(nextPath?: string): Promise<Session> {
  */
 export async function requireEligibleUser(): Promise<Session> {
   const session = await requireSession();
-  if (!session.user.ageVerifiedAt) {
+  if (!(await isAgeVerified(session.user.id))) {
     redirect("/onboarding/age");
   }
   return session;

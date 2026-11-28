@@ -12,6 +12,23 @@ const serverSchema = z.object({
   GOOGLE_CLIENT_ID: z.string().min(1).optional(),
   GOOGLE_CLIENT_SECRET: z.string().min(1).optional(),
   LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
+
+  // Storage. All four are required before uploads are offered in the UI.
+  R2_ACCOUNT_ID: z.string().min(1).optional(),
+  R2_ACCESS_KEY_ID: z.string().min(1).optional(),
+  R2_SECRET_ACCESS_KEY: z.string().min(1).optional(),
+  R2_BUCKET: z.string().min(1).optional(),
+  R2_ENDPOINT: z.string().url().optional(),
+
+  /**
+   * Photo moderation. The `reviewed` flag is what keeps a profile out of
+   * discovery. Until the owner has a review queue, uploads self-approve; set
+   * this to "false" before public launch to require manual review.
+   */
+  PHOTO_AUTO_APPROVE: z.enum(["true", "false"]).default("true"),
+
+  /** Owner email: unlocks the demo-data console in settings. */
+  OWNER_EMAIL: z.string().email().optional(),
 });
 
 export type ServerEnv = z.infer<typeof serverSchema>;
@@ -33,6 +50,15 @@ export function env(): ServerEnv {
 /** Public origin, safe to read in any layer. */
 export function appOrigin(): string {
   return env().APP_ORIGIN.replace(/\/$/, "");
+}
+
+export function photoAutoApprove(): boolean {
+  return env().PHOTO_AUTO_APPROVE === "true";
+}
+
+export function isOwnerEmail(email: string | null | undefined): boolean {
+  const owner = env().OWNER_EMAIL?.toLowerCase();
+  return Boolean(owner && email && email.toLowerCase() === owner);
 }
 
 export function googleAuthEnabled(): boolean {

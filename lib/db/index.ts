@@ -23,9 +23,13 @@ function createDb() {
   }
 
   const sql = postgres(url, {
-    max: Number(process.env.DATABASE_POOL_MAX ?? 10),
-    idle_timeout: 20,
-    connect_timeout: 10,
+    // Small pool: managed Postgres (Neon pooled/session) and a ₹0 plan do not
+    // want ten sockets per serverless instance, and a burst of connections is
+    // exactly how a campus-WiFi user ends up with a 500.
+    max: Number(process.env.DATABASE_POOL_MAX ?? 5),
+    idle_timeout: 30,
+    connect_timeout: 30,
+    max_lifetime: 60 * 10,
     // Neon/Supabase/pg all work over this single client.
     prepare: false,
   });

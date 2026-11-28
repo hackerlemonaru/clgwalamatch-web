@@ -3,11 +3,15 @@
 import { motion } from "framer-motion";
 import {
   ChevronRight,
+  Cigarette,
+  Dumbbell,
   GraduationCap,
   HelpCircle,
   LogOut,
   MapPin,
+  Martini,
   MoreHorizontal,
+  PawPrint,
   Pencil,
   Plus,
   Ruler,
@@ -17,6 +21,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  Wine,
   X,
 } from "lucide-react";
 import Image from "next/image";
@@ -30,7 +35,7 @@ import { SelectField } from "@/components/ui/select-field";
 import { Sheet } from "@/components/ui/sheet";
 import { authClient } from "@/lib/auth/client";
 import { PROMPT_QUESTIONS, type ProfilePromptValue } from "@/lib/profile/prompts";
-import type { BlockedPerson, OwnProfile } from "@/lib/social/queries";
+import type { BlockedPerson, OwnProfile, ProfilePulse } from "@/lib/social/queries";
 import { deleteAccount } from "@/server/actions/account";
 import { unblockUser } from "@/server/actions/discovery";
 import { updateProfile } from "@/server/actions/profile";
@@ -63,19 +68,52 @@ const INTEREST_IDEAS = [
   "Volunteering",
 ] as const;
 
-const LIFESTYLE: { key: string; label: string; options: string[] }[] = [
-  { key: "drinking", label: "Drinking", options: ["Never", "Socially", "Often"] },
-  { key: "smoking", label: "Smoking", options: ["Never", "Socially", "Often"] },
-  { key: "workout", label: "Workout", options: ["Never", "Sometimes", "Daily"] },
-  { key: "pets", label: "Pets", options: ["Have one", "Love them", "No thanks"] },
+const LIFESTYLE: {
+  key: string;
+  label: string;
+  options: string[];
+  icon: typeof Wine;
+  /** "r, g, b" so each row can tint its own selection without new tokens. */
+  hue: string;
+}[] = [
+  {
+    key: "drinking",
+    label: "Drinking",
+    options: ["Never", "Socially", "Often"],
+    icon: Wine,
+    hue: "255, 122, 150",
+  },
+  {
+    key: "smoking",
+    label: "Smoking",
+    options: ["Never", "Socially", "Often"],
+    icon: Cigarette,
+    hue: "255, 179, 107",
+  },
+  {
+    key: "workout",
+    label: "Workout",
+    options: ["Never", "Sometimes", "Daily"],
+    icon: Dumbbell,
+    hue: "74, 208, 164",
+  },
+  {
+    key: "pets",
+    label: "Pets",
+    options: ["Have one", "Love them", "No thanks"],
+    icon: PawPrint,
+    hue: "178, 140, 255",
+  },
 ];
 
 export function ProfileEditor({
   profile,
   blocked,
+  pulse,
 }: {
   profile: OwnProfile;
   blocked: BlockedPerson[];
+  pulse: ProfilePulse;
 }) {
   const router = useRouter();
 
@@ -299,6 +337,10 @@ export function ProfileEditor({
         <p className="text-disabled text-[11px] leading-snug">{nextStep}</p>
       </section>
 
+      {/* Matches already have a home in Chat, so the profile shows the shape of
+          the week instead of a second grid of faces. */}
+      <PulseCard pulse={pulse} />
+
       <Card title="Your photos" icon={<Pencil size={12} aria-hidden />}>
         <PhotoUploader
           initial={profile.photos.map((photo) => ({ id: photo.id, url: photo.url }))}
@@ -446,39 +488,94 @@ export function ProfileEditor({
         )}
       </Card>
 
-      <Card title="Lifestyle" icon={<Ruler size={12} aria-hidden />}>
-        <div className="flex flex-col gap-3">
-          {LIFESTYLE.map((row) => (
-            <div key={row.key} className="flex flex-col gap-1.5">
-              <p className="text-muted text-[10.5px] font-semibold">{row.label}</p>
-              <div className="grid grid-cols-3 gap-1 rounded-full border border-white/8 bg-white/4 p-1">
-                {row.options.map((option) => {
-                  const active = lifestyle[row.key] === option;
-                  return (
-                    <button
-                      key={option}
-                      type="button"
-                      onClick={() =>
-                        setLifestyle((current) => ({
-                          ...current,
-                          [row.key]: active ? "" : option,
-                        }))
-                      }
-                      aria-pressed={active}
-                      className={[
-                        "tap h-8 rounded-full border text-[11px] font-semibold",
-                        active
-                          ? "border-accent/30 bg-accent/18 text-ink"
-                          : "text-muted border-transparent",
-                      ].join(" ")}
+      <Card title="Lifestyle" icon={<Martini size={12} aria-hidden />}>
+        <div className="flex flex-col gap-2.5">
+          {LIFESTYLE.map((row) => {
+            const Icon = row.icon;
+            const selected = lifestyle[row.key] ?? "";
+            return (
+              <div
+                key={row.key}
+                className="rounded-[18px] border border-white/[0.06] bg-gradient-to-b from-white/[0.04] to-white/[0.012] p-2.5"
+              >
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span
+                      aria-hidden
+                      className="grid size-[26px] shrink-0 place-items-center rounded-full border"
+                      style={{
+                        backgroundColor: `rgba(${row.hue}, 0.12)`,
+                        borderColor: `rgba(${row.hue}, 0.22)`,
+                        color: `rgb(${row.hue})`,
+                      }}
                     >
-                      {option}
-                    </button>
-                  );
-                })}
+                      <Icon size={12} />
+                    </span>
+                    <span className="truncate text-[12px] font-semibold">
+                      {row.label}
+                    </span>
+                  </span>
+                  <span
+                    className={[
+                      "shrink-0 text-[10.5px] font-semibold",
+                      selected ? "text-white/65" : "text-[var(--color-disabled)]",
+                    ].join(" ")}
+                  >
+                    {selected || "Not set"}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-1 rounded-xl border border-white/[0.06] bg-black/25 p-1">
+                  {row.options.map((option) => {
+                    const active = selected === option;
+                    return (
+                      <button
+                        key={option}
+                        type="button"
+                        onClick={() =>
+                          setLifestyle((current) => ({
+                            ...current,
+                            [row.key]: active ? "" : option,
+                          }))
+                        }
+                        aria-pressed={active}
+                        className={[
+                          "tap relative h-10 touch-manipulation overflow-hidden rounded-[9px] text-[11.5px] font-semibold select-none",
+                          active ? "text-ink" : "text-muted",
+                        ].join(" ")}
+                      >
+                        {active ? (
+                          <motion.span
+                            layoutId={`lifestyle-${row.key}`}
+                            transition={{ type: "spring", stiffness: 520, damping: 38 }}
+                            className="absolute inset-0 rounded-[9px] border"
+                            style={{
+                              backgroundImage: `linear-gradient(140deg, rgba(${row.hue}, 0.30), rgba(${row.hue}, 0.08))`,
+                              borderColor: `rgba(${row.hue}, 0.34)`,
+                              boxShadow: `inset 0 1px 0 rgba(255,255,255,0.12), 0 6px 16px -12px rgba(${row.hue}, 0.9)`,
+                            }}
+                          />
+                        ) : null}
+                        <span className="relative z-10 flex items-center justify-center gap-1.5">
+                          {active ? (
+                            <span
+                              aria-hidden
+                              className="size-1 rounded-full"
+                              style={{ backgroundColor: `rgb(${row.hue})` }}
+                            />
+                          ) : null}
+                          {option}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
+          <p className="px-0.5 text-[10.5px] leading-snug text-[var(--color-disabled)]">
+            Small signals only — they tune who you see, never a score.
+          </p>
         </div>
       </Card>
 
@@ -966,6 +1063,106 @@ function AccountRow({
     <button type="button" onClick={onClick} className={className}>
       {inner}
     </button>
+  );
+}
+
+function PulseCard({ pulse }: { pulse: ProfilePulse }) {
+  const activeDays = pulse.week.filter((day) => day.active).length;
+  const reply =
+    pulse.medianReplyMinutes === null
+      ? "—"
+      : pulse.medianReplyMinutes < 1
+        ? "<1m"
+        : pulse.medianReplyMinutes < 60
+          ? `${pulse.medianReplyMinutes}m`
+          : `${Math.round(pulse.medianReplyMinutes / 60)}h`;
+  const caption =
+    pulse.totalMatches === 0
+      ? "Match with someone and this starts filling in."
+      : pulse.sent === 0
+        ? "You have matches waiting on a first message."
+        : activeDays >= 5
+          ? "You've been around most days this week."
+          : `${activeDays} of the last 7 days you were in a chat.`;
+
+  return (
+    <section className="relative overflow-hidden rounded-[22px] border border-white/[0.08] bg-[var(--color-surface)] p-4">
+      <span
+        aria-hidden
+        className="pointer-events-none absolute -top-20 -right-14 size-44 rounded-full bg-[radial-gradient(circle,rgba(255,77,109,0.26),transparent_70%)]"
+      />
+
+      <div className="relative flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-[10px] font-bold tracking-[0.16em] text-[var(--color-muted)] uppercase">
+            Your pulse
+          </p>
+          <p className="mt-1 text-[13px] font-semibold">Your last seven days in chats</p>
+        </div>
+        <Link
+          href="/chat"
+          className="tap flex shrink-0 items-center gap-0.5 rounded-full border border-white/10 bg-white/[0.05] py-1 pr-1.5 pl-2.5 text-[10.5px] font-bold text-[var(--color-muted)]"
+        >
+          Chats
+          <ChevronRight size={12} aria-hidden />
+        </Link>
+      </div>
+
+      <div className="relative mt-3.5 flex items-center justify-between px-1">
+        {pulse.week.map((day, index) => (
+          <div key={index} className="flex w-6 flex-col items-center gap-1.5">
+            <motion.span
+              initial={{ scale: 0.5, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              transition={{
+                delay: 0.04 + index * 0.035,
+                type: "spring",
+                stiffness: 400,
+                damping: 24,
+              }}
+              className={[
+                "size-2.5 rounded-full",
+                day.active
+                  ? "accent-gradient shadow-[0_0_10px_rgba(255,77,109,0.55)]"
+                  : "bg-white/10",
+              ].join(" ")}
+            />
+            <span
+              className={[
+                "text-[9px] font-semibold",
+                day.active ? "text-white/70" : "text-[var(--color-disabled)]",
+              ].join(" ")}
+            >
+              {day.day}
+            </span>
+          </div>
+        ))}
+      </div>
+
+      <dl className="relative mt-4 grid grid-cols-3 divide-x divide-white/[0.07] rounded-2xl border border-white/[0.07] bg-black/25 py-2.5">
+        {[
+          { label: "New matches", value: String(pulse.newMatches) },
+          { label: "Messages sent", value: String(pulse.sent) },
+          { label: "Typical reply", value: reply },
+        ].map((stat) => (
+          <div
+            key={stat.label}
+            className="flex flex-col-reverse items-center gap-0.5 px-1"
+          >
+            <dt className="text-[9px] font-semibold tracking-[0.04em] text-[var(--color-disabled)] uppercase">
+              {stat.label}
+            </dt>
+            <dd className="text-[16px] leading-tight font-extrabold tabular-nums">
+              {stat.value}
+            </dd>
+          </div>
+        ))}
+      </dl>
+
+      <p className="relative mt-2.5 px-0.5 text-[11px] leading-snug text-[var(--color-muted)]">
+        {caption}
+      </p>
+    </section>
   );
 }
 

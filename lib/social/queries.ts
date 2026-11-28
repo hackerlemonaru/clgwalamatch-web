@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { getDb } from "@/lib/db";
 import {
   blocks,
@@ -486,6 +486,112 @@ export async function getBlockedUsers(userId: string): Promise<BlockedPerson[]> 
     .from(blocks)
     .innerJoin(users, eq(users.id, blocks.blocked))
     .where(eq(blocks.blocker, userId));
+}
+
+/**
+ * A small read model for the profile's "Your pulse" widget.
+ *
+ * Reddit's most repeated dating-app ask is engagement transparency — reply
+ * time, whether someone actually chats, how active they are (Coffee Meets
+ * Bagel exposes exactly this; Hinge users ask for it weekly). Matches already
+ * have a home in Chat, so the profile shows the shape of your week instead of
+ * a second list of faces: new matches, messages sent, median reply time and
+ * the days you were actually around.
+ */
+export type ProfilePulse = {
+  newMatches: number;
+  totalMatches: number;
+  sent: number;
+  medianReplyMinutes: number | null;
+  week: { day: string; active: boolean }[];
+};
+
+const WEEKDAY = ["S", "M", "T", "W", "T", "F", "S"];
+const DAY_MS = 86_400_000;
+
+export async function getProfilePulse(userId: string): Promise<ProfilePulse> {
+  const db = getDb();
+  const now = Date.now();
+  const weekStart = now - 7 * DAY_MS;
+
+  const matchRows = await db
+    .select({ id: matches.id, createdAt: matches.createdAt })
+    .from(matches)
+    .where(or(eq(matches.userA, userId), eq(matches.userB, userId)));
+
+  const emptyWeek = Array.from({ length: 7 }, (_, index) => ({
+    day: WEEKDAY[new Date(now - (6 - index) * DAY_MS).getUTCDay()] ?? "M",
+    active: false,
+  }));
+
+  if (matchRows.length === 0) {
+    return {
+      newMatches: 0,
+      totalMatches: 0,
+      sent: 0,
+      medianReplyMinutes: null,
+      week: emptyWeek,
+    };
+  }
+
+  // 45 days is enough history to get a stable median without dragging every
+  // message a student has ever sent into memory.
+  const rows = await db
+    .select({
+      matchId: messages.matchId,
+      sender: messages.sender,
+      createdAt: messages.createdAt,
+    })
+    .from(messages)
+    .where(
+      and(
+        inArray(
+          messages.matchId,
+          matchRows.map((row) => row.id),
+        ),
+        isNull(messages.deletedAt),
+        gte(messages.createdAt, new Date(now - 45 * DAY_MS)),
+      ),
+    )
+    .orderBy(messages.createdAt);
+
+  let sent = 0;
+  const activeDays = new Set<string>();
+  const replyGaps: number[] = [];
+  // Per thread: when the other person's latest message landed, waiting for me.
+  const waitingSince = new Map<string, number>();
+
+  for (const message of rows) {
+    const at = message.createdAt.getTime();
+    if (message.sender === userId) {
+      if (at >= weekStart) {
+        sent += 1;
+        activeDays.add(message.createdAt.toISOString().slice(0, 10));
+      }
+      const since = waitingSince.get(message.matchId);
+      if (since !== undefined) {
+        replyGaps.push(at - since);
+        waitingSince.delete(message.matchId);
+      }
+    } else {
+      waitingSince.set(message.matchId, at);
+    }
+  }
+
+  replyGaps.sort((a, b) => a - b);
+  const median =
+    replyGaps.length === 0 ? null : (replyGaps[Math.floor(replyGaps.length / 2)] ?? null);
+
+  return {
+    newMatches: matchRows.filter((row) => row.createdAt.getTime() >= weekStart).length,
+    totalMatches: matchRows.length,
+    sent,
+    medianReplyMinutes: median === null ? null : Math.round(median / 60_000),
+    week: emptyWeek.map((cell, index) => {
+      const key = new Date(now - (6 - index) * DAY_MS).toISOString().slice(0, 10);
+      return { ...cell, active: activeDays.has(key) };
+    }),
+  };
 }
 
 /** Candidates who already liked the viewer: surfaced as "They liked you". */

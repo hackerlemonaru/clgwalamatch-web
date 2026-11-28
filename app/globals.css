@@ -72,6 +72,42 @@
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
     overscroll-behavior-y: none;
+    /* Native momentum on iOS, so a flick feels like the rest of the OS. */
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /*
+    A scrollbar is chrome, not content. On a phone it should not exist; on a
+    desktop it is a hairline that only shows itself under the pointer. Mouse
+    wheel, trackpad and touch all keep scrolling normally — nothing here
+    changes scroll behaviour, only the paint. Chromium ignores the
+    ::-webkit-scrollbar rules the moment scrollbar-width is set, so the thin
+    standard scrollbar is scoped to Gecko only.
+  */
+  ::-webkit-scrollbar {
+    width: 5px;
+    height: 5px;
+  }
+
+  ::-webkit-scrollbar-track,
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.045);
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(255, 255, 255, 0.14);
+  }
+
+  @supports (-moz-appearance: none) {
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: rgba(255, 255, 255, 0.07) transparent;
+    }
   }
 
   h1,

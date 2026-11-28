@@ -107,8 +107,9 @@ export function RangeSlider({
         onPointerCancel={() => setDragging(null)}
         className="relative flex h-11 touch-none items-center"
       >
-        {/* Track */}
-        <div className="relative h-2 w-full overflow-visible rounded-full bg-white/8">
+        {/* Track: a hairline, not a control panel. The 44px row around it is
+            still the real hit target. */}
+        <div className="relative h-1.5 w-full overflow-visible rounded-full bg-white/[0.07]">
           {/* Ticks sit behind the fill, barely there — texture, not noise. */}
           {ticks?.map((tick) => (
             <span
@@ -123,8 +124,8 @@ export function RangeSlider({
             className="absolute inset-y-0 rounded-full"
             style={{
               backgroundImage:
-                "linear-gradient(90deg, #ff8fa3 0%, #ff4d6d 45%, #e02a58 100%)",
-              boxShadow: "0 0 18px -4px rgba(255,77,109,0.55)",
+                "linear-gradient(90deg, #ffa5b4 0%, #ff5d7b 55%, #e84066 100%)",
+              boxShadow: "0 0 12px -6px rgba(255,77,109,0.7)",
             }}
             animate={{ left: `${loPct}%`, width: `${Math.max(0, hiPct - loPct)}%` }}
             transition={
@@ -167,16 +168,20 @@ export function RangeSlider({
                 onPointerCancel={() => setDragging(null)}
                 animate={{
                   left: `${pct}%`,
-                  scale: active ? 1.18 : 1,
+                  scale: active ? 1.15 : 1,
                 }}
                 transition={
                   dragging
                     ? { left: { type: "tween", duration: 0 }, scale: { duration: 0.12 } }
                     : { type: "spring", stiffness: 380, damping: 30 }
                 }
-                className="absolute top-1/2 size-6 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-[var(--color-accent)] shadow-[0_4px_14px_-2px_rgba(255,77,109,0.7)]"
+                className="absolute top-1/2 size-[18px] -translate-x-1/2 -translate-y-1/2 rounded-full border border-white/50 bg-white/90 shadow-[0_2px_10px_rgba(0,0,0,0.55)]"
                 style={{ touchAction: "none" }}
               >
+                <span
+                  aria-hidden
+                  className="pointer-events-none absolute top-1/2 left-1/2 size-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--color-accent)]"
+                />
                 <motion.span
                   aria-hidden
                   animate={{ opacity: active ? 1 : 0, scale: active ? 1 : 0.6 }}

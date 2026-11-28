@@ -18,3 +18,6 @@ next-env.d.ts
 .idea/
 .vscode/*
 !.vscode/extensions.json
+
+# local design review captures
+screenshots/

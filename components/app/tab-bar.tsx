@@ -51,7 +51,9 @@ export function TabBar() {
       className="fixed inset-x-0 bottom-0 z-40 mx-auto w-full max-w-[430px] px-3"
       style={{ paddingBottom: "calc(0.5rem + var(--safe-bottom))" }}
     >
-      <ul className="glass relative flex h-[var(--tabbar-height)] items-stretch rounded-[26px] border border-white/8 p-1.5">
+      {/* Stronger than the sheet glass: a bright event card scrolling underneath
+          must not wash the labels out. */}
+      <ul className="glass-strong relative flex h-[var(--tabbar-height)] items-stretch rounded-[26px] border border-white/10 p-1.5">
         {TABS.map(({ href, label, icon: Icon }) => {
           const isActive = active === href;
           return (

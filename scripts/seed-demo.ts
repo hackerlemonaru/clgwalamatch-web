@@ -4,7 +4,7 @@
  *   pnpm db:seed:demo     (re-runnable; wipes and rebuilds demo rows only)
  *   pnpm db:demo:clean    (removes every is_demo row and everything they made)
  *
- * Four profiles per metro, so whichever college a new student picks, Discover
+ * Ten profiles per metro, so whichever college a new student picks, Discover
  * has people in it. A handful also like every real account, so "They liked you"
  * and match-on-swipe work immediately.
  *
@@ -93,7 +93,9 @@ async function main(): Promise<void> {
 
   let counter = 0;
   for (const [metro, collegeIds] of byMetro) {
-    for (let index = 0; index < 4; index += 1) {
+    // Enough to keep swiping for a while without swiping through the metro:
+    // four per metro left a demo deck empty after two sessions.
+    for (let index = 0; index < 10; index += 1) {
       counter += 1;
       const id = crypto.randomUUID();
       const collegeId = pick(random, collegeIds);

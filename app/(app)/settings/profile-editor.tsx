@@ -232,11 +232,7 @@ export function ProfileEditor({
         </div>
       </section>
 
-      <Card
-        title="Your photos"
-        aside={`${profile.photos.length}/5`}
-        icon={<Pencil size={12} aria-hidden />}
-      >
+      <Card title="Your photos" icon={<Pencil size={12} aria-hidden />}>
         <PhotoUploader
           initial={profile.photos.map((photo) => ({ id: photo.id, url: photo.url }))}
           max={5}

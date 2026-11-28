@@ -13,7 +13,8 @@ export const dynamic = "force-dynamic";
  * `photos/<owner>/<uuid>.<ext>` so the bucket cannot be used as a general file
  * host or walked by guessing paths.
  */
-const KEY_SHAPE = /^photos\/[A-Za-z0-9_-]+\/[A-Za-z0-9-]+\.(jpg|jpeg|png|webp|avif)$/;
+const KEY_SHAPE =
+  /^(photos|banners|chat)\/[A-Za-z0-9_-]+\/[A-Za-z0-9-]+\.(jpg|jpeg|png|webp|avif|webm|ogg|mp4)$/;
 
 function notFound() {
   return new NextResponse("Not found", { status: 404 });

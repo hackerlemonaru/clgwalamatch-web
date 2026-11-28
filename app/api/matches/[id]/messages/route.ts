@@ -45,7 +45,15 @@ export async function GET(
         messages: messages.map((message) => ({
           ...message,
           createdAt: message.createdAt.toISOString(),
+          editedAt: message.editedAt ? message.editedAt.toISOString() : null,
+          deletedAt: message.deletedAt ? message.deletedAt.toISOString() : null,
+          readAt: message.readAt ? message.readAt.toISOString() : null,
         })),
+        // Lets the sender light up the second tick without another request.
+        partnerReadAt: conversation.partnerReadAt
+          ? conversation.partnerReadAt.toISOString()
+          : null,
+        muted: conversation.muted,
       },
     },
     { headers: { "Cache-Control": "no-store" } },

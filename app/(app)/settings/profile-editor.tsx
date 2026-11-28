@@ -4,11 +4,16 @@ import {
   BadgeCheck,
   ChevronRight,
   GraduationCap,
+  HelpCircle,
   LogOut,
+  MapPin,
   MoreHorizontal,
   Pencil,
+  Plus,
   Ruler,
+  Shield,
   ShieldCheck,
+  ShieldOff,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -18,7 +23,9 @@ import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
+import { BannerPicker } from "@/components/app/banner-picker";
 import { PhotoUploader } from "@/components/app/photo-uploader";
+import { RangeSlider } from "@/components/ui/range-slider";
 import { Sheet } from "@/components/ui/sheet";
 import { authClient } from "@/lib/auth/client";
 import { PROMPT_QUESTIONS, type ProfilePromptValue } from "@/lib/profile/prompts";
@@ -34,6 +41,33 @@ const INTENTS = [
 ] as const;
 
 type Intent = (typeof INTENTS)[number]["value"];
+
+/** The shortlist campus profiles actually use; free text is allowed too. */
+const INTEREST_IDEAS = [
+  "Football",
+  "Cricket",
+  "Gym",
+  "Coffee",
+  "Anime",
+  "Music",
+  "Photography",
+  "Startups",
+  "Coding",
+  "Debate",
+  "Books",
+  "Travel",
+  "Gaming",
+  "Dance",
+  "Art",
+  "Volunteering",
+] as const;
+
+const LIFESTYLE: { key: string; label: string; options: string[] }[] = [
+  { key: "drinking", label: "Drinking", options: ["Never", "Socially", "Often"] },
+  { key: "smoking", label: "Smoking", options: ["Never", "Socially", "Often"] },
+  { key: "workout", label: "Workout", options: ["Never", "Sometimes", "Daily"] },
+  { key: "pets", label: "Pets", options: ["Have one", "Love them", "No thanks"] },
+];
 
 export function ProfileEditor({
   profile,
@@ -53,6 +87,11 @@ export function ProfileEditor({
   const [ageMax, setAgeMax] = useState(profile.ageMax);
 
   const [prompts, setPrompts] = useState<ProfilePromptValue[]>(profile.prompts);
+  const [hometown, setHometown] = useState(profile.hometown ?? "");
+  const [interests, setInterests] = useState<string[]>(profile.interests);
+  const [lifestyle, setLifestyle] = useState<Record<string, string>>(profile.lifestyle);
+  const [interestsOpen, setInterestsOpen] = useState(false);
+  const [newInterest, setNewInterest] = useState("");
 
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<{ kind: "ok" | "error"; text: string } | null>(
@@ -71,7 +110,10 @@ export function ProfileEditor({
     height !== (profile.heightCm ? String(profile.heightCm) : "") ||
     intent !== (profile.lookingFor as Intent) ||
     ageMin !== profile.ageMin ||
-    ageMax !== profile.ageMax;
+    ageMax !== profile.ageMax ||
+    hometown !== (profile.hometown ?? "") ||
+    interests.join("|") !== profile.interests.join("|") ||
+    JSON.stringify(lifestyle) !== JSON.stringify(profile.lifestyle);
 
   const completeness = useMemo(() => {
     const checks = [
@@ -97,6 +139,9 @@ export function ProfileEditor({
       lookingFor: intent,
       ageMin,
       ageMax: Math.max(ageMax, ageMin),
+      hometown: hometown || null,
+      interests,
+      lifestyle,
     });
 
     setSaving(false);
@@ -139,6 +184,7 @@ export function ProfileEditor({
   }
 
   const cover = profile.photos[0]?.url ?? null;
+  const maxAge = Math.max(45, ageMax);
 
   return (
     <div className="relative flex flex-col gap-4 px-4 pb-[calc(var(--tabbar-height)+var(--safe-bottom)+5.5rem)]">
@@ -160,20 +206,23 @@ export function ProfileEditor({
 
       {/* Hero: cover photo, avatar, identity, completeness. */}
       <section className="relative overflow-hidden rounded-[26px] border border-white/8">
-        <div className="relative h-36">
-          {cover ? (
-            <Image
-              src={cover}
-              alt=""
-              fill
-              sizes="430px"
-              className="scale-105 object-cover opacity-70 blur-[1px]"
-            />
-          ) : (
-            <div className="accent-gradient absolute inset-0 opacity-70" />
-          )}
-          <div className="absolute inset-0 bg-gradient-to-t from-[var(--color-surface)] via-[var(--color-surface)]/40 to-transparent" />
-        </div>
+        <BannerPicker
+          initialUrl={profile.banner}
+          fallback={
+            <>
+              {cover ? (
+                <Image
+                  src={cover}
+                  alt=""
+                  fill
+                  sizes="430px"
+                  className="scale-110 object-cover opacity-55 blur-[2px]"
+                />
+              ) : null}
+              <div className="accent-gradient absolute inset-0 opacity-55" />
+            </>
+          }
+        />
 
         <div className="relative -mt-12 flex flex-col gap-3 px-4 pb-4">
           <div className="flex items-end gap-3">
@@ -322,42 +371,108 @@ export function ProfileEditor({
               className={inputClass}
             />
           </label>
+
+          <label className="flex flex-col gap-1.5">
+            <span className="text-muted flex items-center gap-1 text-[11px] font-semibold">
+              <MapPin size={10} aria-hidden /> Hometown{" "}
+              <span className="font-normal">(optional)</span>
+            </span>
+            <input
+              value={hometown}
+              onChange={(event) => setHometown(event.target.value.slice(0, 40))}
+              placeholder="Where you're from"
+              className={inputClass}
+            />
+          </label>
+        </div>
+      </Card>
+
+      <Card
+        title="Interests"
+        aside={`${interests.length}/8`}
+        icon={<Sparkles size={12} aria-hidden />}
+        onEdit={() => setInterestsOpen(true)}
+      >
+        {interests.length === 0 ? (
+          <button
+            type="button"
+            onClick={() => setInterestsOpen(true)}
+            className="tap flex items-center justify-between rounded-2xl border border-dashed border-white/12 px-4 py-3 text-left text-[12px] font-semibold text-[var(--color-muted)]"
+          >
+            Add a few things you actually do on campus.
+            <Plus size={14} aria-hidden />
+          </button>
+        ) : (
+          <ul className="flex flex-wrap gap-1.5">
+            {interests.map((interest) => (
+              <li key={interest}>
+                <span className="border-accent/25 bg-accent/10 flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11.5px] font-semibold text-[var(--color-ink)]">
+                  {interest}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setInterests((current) =>
+                        current.filter((item) => item !== interest),
+                      )
+                    }
+                    aria-label={`Remove ${interest}`}
+                    className="text-muted"
+                  >
+                    <X size={10} aria-hidden />
+                  </button>
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+
+      <Card title="Lifestyle" icon={<Ruler size={12} aria-hidden />}>
+        <div className="flex flex-col gap-3">
+          {LIFESTYLE.map((row) => (
+            <div key={row.key} className="flex flex-col gap-1.5">
+              <p className="text-muted text-[10.5px] font-semibold">{row.label}</p>
+              <div className="grid grid-cols-3 gap-1 rounded-full border border-white/8 bg-white/4 p-1">
+                {row.options.map((option) => {
+                  const active = lifestyle[row.key] === option;
+                  return (
+                    <button
+                      key={option}
+                      type="button"
+                      onClick={() =>
+                        setLifestyle((current) => ({
+                          ...current,
+                          [row.key]: active ? "" : option,
+                        }))
+                      }
+                      aria-pressed={active}
+                      className={[
+                        "tap h-8 rounded-full text-[11px] font-semibold",
+                        active ? "bg-ink text-canvas" : "text-muted",
+                      ].join(" ")}
+                    >
+                      {option}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
         </div>
       </Card>
 
       <Card title="Who you see" icon={<SlidersHorizontal size={12} aria-hidden />}>
         <div className="flex flex-col gap-3">
-          <div className="flex items-center justify-between">
-            <span className="text-muted text-[11px] font-semibold">Age range</span>
-            <span className="text-[13px] font-bold">
-              {ageMin}–{ageMax}
-            </span>
-          </div>
-          <input
-            type="range"
+          <RangeSlider
             min={18}
-            max={45}
-            value={ageMin}
-            onChange={(event) => {
-              const next = Number(event.target.value);
-              setAgeMin(next);
-              if (next > ageMax) setAgeMax(next);
+            max={maxAge}
+            value={[ageMin, ageMax]}
+            onChange={([nextMin, nextMax]) => {
+              setAgeMin(nextMin);
+              setAgeMax(nextMax);
             }}
-            aria-label="Youngest age"
-            className="h-1.5 w-full accent-[var(--color-accent)]"
-          />
-          <input
-            type="range"
-            min={18}
-            max={45}
-            value={ageMax}
-            onChange={(event) => {
-              const next = Number(event.target.value);
-              setAgeMax(next);
-              if (next < ageMin) setAgeMin(next);
-            }}
-            aria-label="Oldest age"
-            className="h-1.5 w-full accent-[var(--color-accent)]"
+            label="Age range"
+            ticks={[21, 25, 30, 35, 40]}
           />
 
           <div className="grid grid-cols-3 gap-1 rounded-full border border-white/8 bg-white/4 p-1">
@@ -379,7 +494,7 @@ export function ProfileEditor({
         </div>
       </Card>
 
-      <Card title="Blocked" aside={`${blockedList.length}`}>
+      <Card id="blocked" title="Blocked" aside={`${blockedList.length}`}>
         {blockedList.length === 0 ? (
           <p className="text-disabled text-[12px]">Nobody blocked. Good.</p>
         ) : (
@@ -457,6 +572,9 @@ export function ProfileEditor({
                 setIntent(profile.lookingFor as Intent);
                 setAgeMin(profile.ageMin);
                 setAgeMax(profile.ageMax);
+                setHometown(profile.hometown ?? "");
+                setInterests(profile.interests);
+                setLifestyle(profile.lifestyle);
                 setStatus(null);
               }}
               aria-label="Discard changes"
@@ -477,6 +595,81 @@ export function ProfileEditor({
       ) : null}
 
       <Sheet
+        open={interestsOpen}
+        onClose={() => setInterestsOpen(false)}
+        title="Your interests"
+      >
+        <div className="flex flex-col gap-4 pb-2">
+          <p className="text-muted text-[12px]">
+            Up to eight. They show up on your card and give people an opener.
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {Array.from(new Set([...INTEREST_IDEAS, ...interests])).map((idea) => {
+              const active = interests.includes(idea);
+              return (
+                <button
+                  key={idea}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() =>
+                    setInterests((current) =>
+                      active
+                        ? current.filter((item) => item !== idea)
+                        : current.length >= 8
+                          ? current
+                          : [...current, idea],
+                    )
+                  }
+                  className={[
+                    "tap h-9 rounded-full border px-3 text-[12px] font-semibold",
+                    active
+                      ? "border-accent/35 bg-accent/15 text-ink"
+                      : "text-muted border-white/10 bg-white/4",
+                  ].join(" ")}
+                >
+                  {idea}
+                </button>
+              );
+            })}
+          </div>
+
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              const value = newInterest.trim().slice(0, 24);
+              if (!value) return;
+              if (interests.length >= 8 || interests.includes(value)) return;
+              setInterests((current) => [...current, value]);
+              setNewInterest("");
+            }}
+            className="flex gap-2"
+          >
+            <input
+              value={newInterest}
+              onChange={(event) => setNewInterest(event.target.value.slice(0, 24))}
+              placeholder="Something else…"
+              className={inputClass}
+            />
+            <button
+              type="submit"
+              aria-label="Add interest"
+              className="accent-gradient text-canvas grid size-11 shrink-0 place-items-center rounded-xl"
+            >
+              <Plus size={16} aria-hidden />
+            </button>
+          </form>
+
+          <button
+            type="button"
+            onClick={() => setInterestsOpen(false)}
+            className="accent-gradient text-canvas h-11 rounded-full text-[13px] font-bold"
+          >
+            Done · {interests.length}/8
+          </button>
+        </div>
+      </Sheet>
+
+      <Sheet
         open={promptsOpen}
         onClose={() => setPromptsOpen(false)}
         title="Your prompts"
@@ -489,35 +682,98 @@ export function ProfileEditor({
       </Sheet>
 
       <Sheet open={moreOpen} onClose={() => setMoreOpen(false)} title="Account">
-        <div className="flex flex-col gap-2 pb-2">
-          <Link
-            href="/events?scope=mine"
-            onClick={() => setMoreOpen(false)}
-            className="flex h-12 items-center justify-between rounded-2xl border border-white/8 px-4 text-[13px] font-semibold"
-          >
-            My events <ChevronRight size={16} className="text-muted" aria-hidden />
-          </Link>
-          <button
-            type="button"
-            onClick={async () => {
-              await authClient.signOut();
-              router.replace("/");
-              router.refresh();
-            }}
-            className="flex h-12 items-center gap-2 rounded-2xl border border-white/8 px-4 text-[13px] font-semibold"
-          >
-            <LogOut size={16} aria-hidden /> Log out
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMoreOpen(false);
-              setDeleteOpen(true);
-            }}
-            className="text-danger border-danger/25 flex h-12 items-center gap-2 rounded-2xl border px-4 text-[13px] font-semibold"
-          >
-            <Trash2 size={16} aria-hidden /> Delete my account
-          </button>
+        <div className="flex max-h-[74vh] flex-col gap-3.5 overflow-y-auto pb-2">
+          <div className="flex items-center gap-3 rounded-2xl border border-white/8 bg-white/3 p-3">
+            <span className="relative size-11 shrink-0 overflow-hidden rounded-full bg-[var(--color-raised)]">
+              {cover ? (
+                <Image src={cover} alt="" fill sizes="44px" className="object-cover" />
+              ) : null}
+            </span>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-[13.5px] font-bold">{profile.name}</p>
+              <p className="text-muted truncate text-[11px]">{profile.email}</p>
+            </div>
+            <span className="bg-success/12 text-success flex shrink-0 items-center gap-1 rounded-full px-2 py-1 text-[9.5px] font-bold">
+              <ShieldCheck size={10} aria-hidden /> 18+
+            </span>
+          </div>
+
+          <AccountGroup label="Your activity">
+            <AccountRow
+              icon={<Sparkles size={15} aria-hidden />}
+              label="My events"
+              detail="Hosting and joining"
+              href="/events?scope=mine"
+              onNavigate={() => setMoreOpen(false)}
+            />
+            <AccountRow
+              icon={<GraduationCap size={15} aria-hidden />}
+              label="My college"
+              detail={profile.collegeName ?? "Add your college"}
+              href="/onboarding"
+              onNavigate={() => setMoreOpen(false)}
+            />
+          </AccountGroup>
+
+          <AccountGroup label="Privacy & safety">
+            <AccountRow
+              icon={<ShieldOff size={15} aria-hidden />}
+              label="Blocked accounts"
+              detail={`${blockedList.length} blocked`}
+              href="/settings#blocked"
+              onNavigate={() => setMoreOpen(false)}
+            />
+            <AccountRow
+              icon={<Shield size={15} aria-hidden />}
+              label="Community guidelines"
+              href="/legal/guidelines"
+              onNavigate={() => setMoreOpen(false)}
+            />
+            <AccountRow
+              icon={<ShieldCheck size={15} aria-hidden />}
+              label="Privacy & your data"
+              href="/legal/privacy"
+              onNavigate={() => setMoreOpen(false)}
+            />
+          </AccountGroup>
+
+          <AccountGroup label="Support">
+            <AccountRow
+              icon={<HelpCircle size={15} aria-hidden />}
+              label="Help & support"
+              detail="support@clgwalamatch.app"
+              href="mailto:support@clgwalamatch.app"
+            />
+          </AccountGroup>
+
+          <AccountGroup label="Session">
+            <button
+              type="button"
+              onClick={async () => {
+                await authClient.signOut();
+                router.replace("/");
+                router.refresh();
+              }}
+              className="flex h-11 items-center gap-3 rounded-2xl border border-white/8 bg-white/3 px-4 text-[13px] font-semibold"
+            >
+              <LogOut size={16} aria-hidden /> Log out
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMoreOpen(false);
+                setDeleteOpen(true);
+              }}
+              className="text-danger border-danger/25 flex h-11 items-center gap-3 rounded-2xl border px-4 text-[13px] font-semibold"
+            >
+              <Trash2 size={16} aria-hidden /> Delete my account
+            </button>
+          </AccountGroup>
+
+          <p className="text-disabled px-1 text-[10px] leading-relaxed">
+            clgwalamatch · 18+ campus dating. Your college email is never shown to anyone.
+            Deleting your account removes your photos, likes and matches.
+          </p>
         </div>
       </Sheet>
 
@@ -635,13 +891,73 @@ function PromptEditor({
   );
 }
 
+function AccountGroup({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <p className="text-muted px-1 text-[10px] font-bold tracking-[0.14em] uppercase">
+        {label}
+      </p>
+      {children}
+    </div>
+  );
+}
+
+function AccountRow({
+  icon,
+  label,
+  detail,
+  href,
+  onClick,
+  onNavigate,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  detail?: string;
+  href?: string;
+  onClick?: () => void;
+  onNavigate?: () => void;
+}) {
+  const inner = (
+    <>
+      <span className="text-accent grid size-8 shrink-0 place-items-center rounded-full bg-white/6">
+        {icon}
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[13px] font-semibold">{label}</span>
+        {detail ? (
+          <span className="text-disabled block truncate text-[10.5px]">{detail}</span>
+        ) : null}
+      </span>
+      <ChevronRight size={15} className="text-disabled shrink-0" aria-hidden />
+    </>
+  );
+
+  const className =
+    "tap flex h-11 w-full items-center gap-3 rounded-2xl border border-white/8 bg-white/3 px-3 text-left";
+
+  if (href) {
+    return (
+      <Link href={href} onClick={onNavigate} className={className}>
+        {inner}
+      </Link>
+    );
+  }
+  return (
+    <button type="button" onClick={onClick} className={className}>
+      {inner}
+    </button>
+  );
+}
+
 function Card({
+  id,
   title,
   aside,
   icon,
   onEdit,
   children,
 }: {
+  id?: string;
   title: string;
   aside?: string;
   icon?: React.ReactNode;
@@ -649,7 +965,7 @@ function Card({
   children: React.ReactNode;
 }) {
   return (
-    <section className="card flex flex-col gap-3 p-4">
+    <section id={id} className="card flex scroll-mt-24 flex-col gap-3 p-4">
       <div className="flex items-center justify-between">
         <h3 className="text-muted flex items-center gap-1.5 text-[11px] font-bold tracking-[0.12em] uppercase">
           {icon}

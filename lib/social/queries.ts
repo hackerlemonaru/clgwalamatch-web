@@ -6,6 +6,7 @@ import {
   likes,
   matches,
   messages,
+  mutes,
   photos,
   profiles,
   users,
@@ -32,6 +33,8 @@ export type MatchSummary = PersonSummary & {
   lastMessage: string | null;
   lastMessageAt: Date | null;
   lastFromMe: boolean;
+  lastKind: string | null;
+  muted: boolean;
   unread: number;
 };
 
@@ -76,30 +79,39 @@ export async function getMatchesForUser(userId: string): Promise<MatchSummary[]>
 
   const otherIds = rows.map((row) => (row.userA === userId ? row.userB : row.userA));
 
-  const people = await db
-    .select(personColumns())
-    .from(users)
-    .leftJoin(colleges, eq(users.collegeId, colleges.id))
-    .where(inArray(users.id, otherIds));
+  // The three reads below are independent: one census of the other people, one
+  // pass over the messages in these threads, one mute lookup. Running them in
+  // parallel turns three round trips into one — on a cold Neon connection that
+  // is most of the "Chat takes a second" complaint.
+  const [people, recent, mutedRows] = await Promise.all([
+    db
+      .select(personColumns())
+      .from(users)
+      .leftJoin(colleges, eq(users.collegeId, colleges.id))
+      .where(inArray(users.id, otherIds)),
+    db
+      .select({
+        matchId: messages.matchId,
+        body: messages.body,
+        sender: messages.sender,
+        createdAt: messages.createdAt,
+        readAt: messages.readAt,
+        kind: messages.kind,
+      })
+      .from(messages)
+      .where(
+        inArray(
+          messages.matchId,
+          rows.map((row) => row.matchId),
+        ),
+      )
+      .orderBy(desc(messages.createdAt)),
+    db.select({ matchId: mutes.matchId }).from(mutes).where(eq(mutes.userId, userId)),
+  ]);
 
   const peopleById = new Map(people.map((person) => [person.userId, person]));
 
-  const recent = await db
-    .select({
-      matchId: messages.matchId,
-      body: messages.body,
-      sender: messages.sender,
-      createdAt: messages.createdAt,
-      readAt: messages.readAt,
-    })
-    .from(messages)
-    .where(
-      inArray(
-        messages.matchId,
-        rows.map((row) => row.matchId),
-      ),
-    )
-    .orderBy(desc(messages.createdAt));
+  const mutedSet = new Set(mutedRows.map((row) => row.matchId));
 
   const lastByMatch = new Map<string, (typeof recent)[number]>();
   const unreadByMatch = new Map<string, number>();
@@ -129,6 +141,8 @@ export async function getMatchesForUser(userId: string): Promise<MatchSummary[]>
         lastMessage: last?.body ?? null,
         lastMessageAt: last?.createdAt ?? null,
         lastFromMe: last ? last.sender === userId : false,
+        lastKind: last?.kind ?? null,
+        muted: mutedSet.has(row.matchId),
         unread: unreadByMatch.get(row.matchId) ?? 0,
       },
     ];
@@ -201,6 +215,9 @@ export type ChatPartner = PersonSummary & {
   branch: string | null;
   year: number | null;
   blockedByMe: boolean;
+  muted: boolean;
+  /** Last time they opened this thread (i.e. read my messages), if ever. */
+  partnerReadAt: Date | null;
 };
 
 export async function getConversation(
@@ -220,29 +237,46 @@ export async function getConversation(
 
   const otherId = match.userA === userId ? match.userB : match.userA;
 
-  const [person] = await db
-    .select({
-      ...personColumns(),
-      prompts: sql<
-        { question: string; answer: string }[]
-      >`coalesce(${profiles.prompts}, '[]'::jsonb)`,
-      bio: profiles.bio,
-      branch: profiles.branch,
-      year: profiles.year,
-    })
-    .from(users)
-    .leftJoin(colleges, eq(users.collegeId, colleges.id))
-    .leftJoin(profiles, eq(profiles.userId, users.id))
-    .where(eq(users.id, otherId))
-    .limit(1);
+  // Opening a chat used to be five sequential round trips (match, person,
+  // block, mute, read receipt). Only the match lookup has to come first.
+  const [personRows, blockedRows, mutedRows, receiptRows] = await Promise.all([
+    db
+      .select({
+        ...personColumns(),
+        prompts: sql<
+          { question: string; answer: string }[]
+        >`coalesce(${profiles.prompts}, '[]'::jsonb)`,
+        bio: profiles.bio,
+        branch: profiles.branch,
+        year: profiles.year,
+      })
+      .from(users)
+      .leftJoin(colleges, eq(users.collegeId, colleges.id))
+      .leftJoin(profiles, eq(profiles.userId, users.id))
+      .where(eq(users.id, otherId))
+      .limit(1),
+    db
+      .select({ blocker: blocks.blocker })
+      .from(blocks)
+      .where(and(eq(blocks.blocker, userId), eq(blocks.blocked, otherId)))
+      .limit(1),
+    db
+      .select({ userId: mutes.userId })
+      .from(mutes)
+      .where(and(eq(mutes.matchId, match.id), eq(mutes.userId, userId)))
+      .limit(1),
+    db
+      .select({ readAt: sql<Date | null>`max(${messages.readAt})` })
+      .from(messages)
+      .where(and(eq(messages.matchId, match.id), eq(messages.sender, userId))),
+  ]);
+
+  const person = personRows[0];
+  const blocked = blockedRows[0];
+  const muted = mutedRows[0];
+  const receipt = receiptRows[0];
 
   if (!person) return null;
-
-  const [blocked] = await db
-    .select({ blocker: blocks.blocker })
-    .from(blocks)
-    .where(and(eq(blocks.blocker, userId), eq(blocks.blocked, otherId)))
-    .limit(1);
 
   return {
     ...person,
@@ -253,6 +287,8 @@ export async function getConversation(
     branch: person.branch ?? null,
     year: person.year ?? null,
     blockedByMe: Boolean(blocked),
+    muted: Boolean(muted),
+    partnerReadAt: receipt?.readAt ? new Date(receipt.readAt) : null,
   };
 }
 
@@ -262,6 +298,12 @@ export type ChatMessage = {
   sender: string;
   createdAt: Date;
   readAt: Date | null;
+  kind: string;
+  mediaKey: string | null;
+  mediaMime: string | null;
+  durationMs: number | null;
+  editedAt: Date | null;
+  deletedAt: Date | null;
 };
 
 export async function getMessages(
@@ -290,6 +332,12 @@ export async function getMessages(
       sender: messages.sender,
       createdAt: messages.createdAt,
       readAt: messages.readAt,
+      kind: messages.kind,
+      mediaKey: messages.mediaKey,
+      mediaMime: messages.mediaMime,
+      durationMs: messages.durationMs,
+      editedAt: messages.editedAt,
+      deletedAt: messages.deletedAt,
     })
     .from(messages)
     .where(
@@ -338,46 +386,57 @@ export type OwnProfile = {
   ageMax: number;
   prompts: { question: string; answer: string }[];
   age: number;
+  banner: string | null;
+  interests: string[];
+  hometown: string | null;
+  lifestyle: Record<string, string>;
 };
 
 export async function getOwnProfile(userId: string): Promise<OwnProfile | null> {
   const db = getDb();
 
-  const [row] = await db
-    .select({
-      userId: users.id,
-      name: users.name,
-      email: users.email,
-      dob: users.dob,
-      collegeId: users.collegeId,
-      collegeName: colleges.name,
-      collegeCity: colleges.city,
-      year: profiles.year,
-      branch: profiles.branch,
-      heightCm: profiles.heightCm,
-      bio: profiles.bio,
-      lookingFor: profiles.lookingFor,
-      ageMin: profiles.ageMin,
-      ageMax: profiles.ageMax,
-      prompts: profiles.prompts,
-    })
-    .from(users)
-    .leftJoin(colleges, eq(users.collegeId, colleges.id))
-    .leftJoin(profiles, eq(profiles.userId, users.id))
-    .where(eq(users.id, userId))
-    .limit(1);
+  // Profile row and photo gallery are independent reads; fire them together.
+  const [rows, gallery] = await Promise.all([
+    db
+      .select({
+        userId: users.id,
+        name: users.name,
+        email: users.email,
+        dob: users.dob,
+        collegeId: users.collegeId,
+        collegeName: colleges.name,
+        collegeCity: colleges.city,
+        year: profiles.year,
+        branch: profiles.branch,
+        heightCm: profiles.heightCm,
+        bio: profiles.bio,
+        lookingFor: profiles.lookingFor,
+        ageMin: profiles.ageMin,
+        ageMax: profiles.ageMax,
+        prompts: profiles.prompts,
+        bannerKey: profiles.bannerKey,
+        interests: profiles.interests,
+        hometown: profiles.hometown,
+        lifestyle: profiles.lifestyle,
+      })
+      .from(users)
+      .leftJoin(colleges, eq(users.collegeId, colleges.id))
+      .leftJoin(profiles, eq(profiles.userId, users.id))
+      .where(eq(users.id, userId))
+      .limit(1),
+    db
+      .select({
+        id: photos.id,
+        url: sql<string>`case when ${photos.url} is not null then ${photos.url} else '/api/media/' || ${photos.r2Key} end`,
+        ord: photos.ord,
+      })
+      .from(photos)
+      .where(eq(photos.userId, userId))
+      .orderBy(photos.ord, photos.createdAt),
+  ]);
 
+  const row = rows[0];
   if (!row) return null;
-
-  const gallery = await db
-    .select({
-      id: photos.id,
-      url: sql<string>`case when ${photos.url} is not null then ${photos.url} else '/api/media/' || ${photos.r2Key} end`,
-      ord: photos.ord,
-    })
-    .from(photos)
-    .where(eq(photos.userId, userId))
-    .orderBy(photos.ord, photos.createdAt);
 
   return {
     userId: row.userId,
@@ -397,6 +456,12 @@ export async function getOwnProfile(userId: string): Promise<OwnProfile | null> 
     ageMax: row.ageMax ?? 45,
     prompts: row.prompts ?? [],
     age: ageFromDob(row.dob),
+    banner: row.bannerKey
+      ? `/api/media/${row.bannerKey.split("/").map(encodeURIComponent).join("/")}`
+      : null,
+    interests: row.interests ?? [],
+    hometown: row.hometown ?? null,
+    lifestyle: row.lifestyle ?? {},
   };
 }
 

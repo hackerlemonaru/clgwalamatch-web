@@ -23,9 +23,11 @@ const TABS = [
  *  - the tapped tab highlights on pointer-down, before navigation, so the app
  *    never feels like it is waiting on the network.
  *
- * All five destinations are warmed with router.prefetch() after mount: the
- * data is usually already in the client router cache by the time a thumb
- * reaches the bar.
+ * All five destinations are warmed with router.prefetch() after mount and
+ * again on pointer-down, so the RSC payload is already in the client router
+ * cache by the time a thumb lands. `<Link prefetch={true}>` matters here: the
+ * bare `prefetch` prop is "auto", which only warms the loading boundary for a
+ * dynamic route — the page data itself is what costs the second.
  */
 export function TabBar() {
   const pathname = usePathname();
@@ -33,8 +35,17 @@ export function TabBar() {
   const [pending, setPending] = useState<string | null>(null);
 
   useEffect(() => {
-    for (const tab of TABS) router.prefetch(tab.href);
+    // Warm every tab once the first page is interactive, in idle time so it
+    // never competes with the page the student is actually looking at.
+    const warm = () => {
+      for (const tab of TABS) router.prefetch(tab.href);
+    };
+    const idle = window.requestIdleCallback?.(warm) ?? window.setTimeout(warm, 400);
     setPending(null);
+    return () => {
+      window.cancelIdleCallback?.(idle as number);
+      window.clearTimeout(idle as number);
+    };
   }, [pathname, router]);
 
   const current =
@@ -60,9 +71,12 @@ export function TabBar() {
             <li key={href} className="relative flex-1">
               <Link
                 href={href}
-                prefetch
+                prefetch={true}
                 aria-current={current === href ? "page" : undefined}
                 onPointerDown={() => {
+                  // A thumb that is already on the glass is a certain tap:
+                  // start warming the route now, not on the click event.
+                  router.prefetch(href);
                   setPending(href);
                   if (typeof navigator !== "undefined" && "vibrate" in navigator) {
                     navigator.vibrate?.(8);

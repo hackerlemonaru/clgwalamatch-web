@@ -38,3 +38,23 @@ export const IMAGE_MIME: Record<ImageKind, string> = {
   webp: "image/webp",
   avif: "image/avif",
 };
+
+export type AudioKind = "webm" | "ogg" | "mp4";
+
+/**
+ * Same idea for voice notes: accept only what a browser recorder actually
+ * produces. Chrome/Firefox emit WebM (EBML header), Safari emits MP4/M4A,
+ * Firefox on some platforms emits Ogg.
+ */
+export function sniffAudio(bytes: Uint8Array): AudioKind | null {
+  if (startsWith(bytes, [0x1a, 0x45, 0xdf, 0xa3])) return "webm";
+  if (ascii(bytes, 0, 4) === "OggS") return "ogg";
+  if (ascii(bytes, 4, 4) === "ftyp") return "mp4";
+  return null;
+}
+
+export const AUDIO_MIME: Record<AudioKind, string> = {
+  webm: "audio/webm",
+  ogg: "audio/ogg",
+  mp4: "audio/mp4",
+};

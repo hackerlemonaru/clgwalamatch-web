@@ -15,10 +15,15 @@ export default async function ThreadPage({
   const { matchId } = await params;
   const session = await requireEligibleUser();
 
-  const partner = await getConversation(matchId, session.user.id);
+  // Both reads are independent; running them together removes one full
+  // round trip from every thread open (the "sent message takes ages" case).
+  const [partner, messages] = await Promise.all([
+    getConversation(matchId, session.user.id),
+    getMessages(matchId, session.user.id),
+  ]);
+
   if (!partner) notFound();
 
-  const messages = await getMessages(matchId, session.user.id);
   await markRead(matchId, session.user.id);
 
   return (
@@ -38,7 +43,11 @@ export default async function ThreadPage({
         ...message,
         createdAt: message.createdAt.toISOString(),
         readAt: message.readAt ? message.readAt.toISOString() : null,
+        editedAt: message.editedAt ? message.editedAt.toISOString() : null,
+        deletedAt: message.deletedAt ? message.deletedAt.toISOString() : null,
       }))}
+      initialReadAt={partner.partnerReadAt ? partner.partnerReadAt.toISOString() : null}
+      initialMuted={partner.muted}
     />
   );
 }

@@ -35,11 +35,14 @@ const nextConfig: NextConfig = {
     /**
      * Tab navigation is the whole app. Next 15 changed the client router cache
      * for dynamic pages to 0 seconds, so every tap re-ran the session read and
-     * every query before painting — the 3-4 second taps. 30 seconds makes a
-     * revisit instant (and still fresh enough for a dating feed), while
-     * server actions call revalidatePath() for the paths they change.
+     * every query before painting — the 3-4 second taps.
+     *
+     * Two minutes keeps a tab instant when a thumb bounces between Discover,
+     * Matches and Chat, which is the actual usage pattern; every server action
+     * that changes a list calls revalidatePath() for the paths it touches, so
+     * a like, a message or a new event still lands immediately.
      */
-    staleTimes: { dynamic: 30, static: 300 },
+    staleTimes: { dynamic: 120, static: 300 },
     // Tree-shake the two icon/animation barrels instead of shipping all of them.
     optimizePackageImports: ["lucide-react", "framer-motion"],
     serverActions: {

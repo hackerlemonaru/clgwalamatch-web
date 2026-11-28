@@ -6,22 +6,45 @@ import { z } from "zod";
 import { requireVerifiedUserId } from "@/lib/auth/guard";
 import { fail, ok, type ActionResult } from "@/lib/contracts/result";
 import { getDb } from "@/lib/db";
-import { blocks, matches, messages } from "@/lib/db/schema";
+import { blocks, matches, messages, mutes } from "@/lib/db/schema";
 import { claimIdempotencyKey } from "@/lib/idempotency";
 import { logger, newRequestId } from "@/lib/observability/logger";
 import { checkLimit } from "@/lib/ratelimit";
 
-const sendSchema = z.object({
-  matchId: z.string().uuid(),
-  body: z.string().trim().min(1).max(2000),
-  idempotencyKey: z.string().min(8).max(128).optional(),
-});
+const sendSchema = z
+  .object({
+    matchId: z.string().uuid(),
+    body: z.string().trim().max(2000).default(""),
+    kind: z.enum(["text", "image", "audio"]).default("text"),
+    /** Server-minted key returned by /api/chat/upload. Never a URL. */
+    mediaKey: z
+      .string()
+      .regex(
+        /^chat\/[A-Za-z0-9_-]+\/[A-Za-z0-9-]+\.(jpg|jpeg|png|webp|avif|webm|ogg|mp4|m4a)$/,
+      )
+      .optional(),
+    mediaMime: z.string().max(80).optional(),
+    durationMs: z.number().int().min(0).max(600_000).optional(),
+    idempotencyKey: z.string().min(8).max(128).optional(),
+  })
+  .refine((value) => value.kind === "text" || Boolean(value.mediaKey), {
+    message: "Media messages need an uploaded file.",
+    path: ["mediaKey"],
+  })
+  .refine((value) => value.kind !== "text" || value.body.length > 0, {
+    message: "Type something first.",
+    path: ["body"],
+  });
 
 export type SentMessage = {
   id: string;
   body: string;
   sender: string;
   createdAt: string;
+  kind: string;
+  mediaKey: string | null;
+  mediaMime: string | null;
+  durationMs: number | null;
 };
 
 async function matchForUser(matchId: string, userId: string) {
@@ -37,7 +60,11 @@ async function matchForUser(matchId: string, userId: string) {
 
 export async function sendMessage(input: {
   matchId: string;
-  body: string;
+  body?: string;
+  kind?: "text" | "image" | "audio";
+  mediaKey?: string;
+  mediaMime?: string;
+  durationMs?: number;
   idempotencyKey?: string;
 }): Promise<ActionResult<SentMessage>> {
   const requestId = newRequestId();
@@ -76,6 +103,10 @@ export async function sendMessage(input: {
         body: messages.body,
         sender: messages.sender,
         createdAt: messages.createdAt,
+        kind: messages.kind,
+        mediaKey: messages.mediaKey,
+        mediaMime: messages.mediaMime,
+        durationMs: messages.durationMs,
       })
       .from(messages)
       .where(eq(messages.matchId, match.id))
@@ -86,21 +117,37 @@ export async function sendMessage(input: {
       return ok({ ...existing, createdAt: existing.createdAt.toISOString() });
     }
     return ok({
-      id: "duplicate",
+      id: `duplicate-${crypto.randomUUID()}`,
       body: parsed.data.body,
       sender: userId,
       createdAt: new Date().toISOString(),
+      kind: parsed.data.kind,
+      mediaKey: parsed.data.mediaKey ?? null,
+      mediaMime: parsed.data.mediaMime ?? null,
+      durationMs: parsed.data.durationMs ?? null,
     });
   }
 
   const [created] = await db
     .insert(messages)
-    .values({ matchId: match.id, sender: userId, body: parsed.data.body })
+    .values({
+      matchId: match.id,
+      sender: userId,
+      body: parsed.data.body,
+      kind: parsed.data.kind,
+      mediaKey: parsed.data.mediaKey ?? null,
+      mediaMime: parsed.data.mediaMime ?? null,
+      durationMs: parsed.data.durationMs ?? null,
+    })
     .returning({
       id: messages.id,
       body: messages.body,
       sender: messages.sender,
       createdAt: messages.createdAt,
+      kind: messages.kind,
+      mediaKey: messages.mediaKey,
+      mediaMime: messages.mediaMime,
+      durationMs: messages.durationMs,
     });
 
   if (!created) return fail("INTERNAL");
@@ -110,6 +157,94 @@ export async function sendMessage(input: {
   revalidatePath(`/chat/${match.id}`);
 
   return ok({ ...created, createdAt: created.createdAt.toISOString() });
+}
+
+/** Rewrites one of my own text messages. Media captions are editable too. */
+export async function editMessage(input: {
+  messageId: string;
+  body: string;
+}): Promise<ActionResult<{ editedAt: string }>> {
+  const userId = await requireVerifiedUserId();
+  if (!userId) return fail("AUTH_UNAUTHENTICATED");
+
+  const parsed = z
+    .object({ messageId: z.string().uuid(), body: z.string().trim().min(1).max(2000) })
+    .safeParse(input);
+  if (!parsed.success) return fail("VALIDATION_FAILED");
+
+  const db = getDb();
+  const [row] = await db
+    .select({ id: messages.id, sender: messages.sender, deletedAt: messages.deletedAt })
+    .from(messages)
+    .where(eq(messages.id, parsed.data.messageId))
+    .limit(1);
+
+  if (!row || row.deletedAt) return fail("NOT_FOUND");
+  if (row.sender !== userId) return fail("NOT_FOUND");
+
+  const editedAt = new Date();
+  await db
+    .update(messages)
+    .set({ body: parsed.data.body, editedAt })
+    .where(and(eq(messages.id, row.id), eq(messages.sender, userId)));
+
+  return ok({ editedAt: editedAt.toISOString() });
+}
+
+/** Soft delete: the bubble stays as "This message was deleted". */
+export async function deleteMessage(input: {
+  messageId: string;
+}): Promise<ActionResult<null>> {
+  const userId = await requireVerifiedUserId();
+  if (!userId) return fail("AUTH_UNAUTHENTICATED");
+
+  const parsed = z.object({ messageId: z.string().uuid() }).safeParse(input);
+  if (!parsed.success) return fail("VALIDATION_FAILED");
+
+  const db = getDb();
+  const [row] = await db
+    .select({ id: messages.id, sender: messages.sender })
+    .from(messages)
+    .where(eq(messages.id, parsed.data.messageId))
+    .limit(1);
+
+  if (!row) return fail("NOT_FOUND");
+  if (row.sender !== userId) return fail("NOT_FOUND");
+
+  await db
+    .update(messages)
+    .set({ deletedAt: new Date(), body: "", mediaKey: null })
+    .where(and(eq(messages.id, row.id), eq(messages.sender, userId)));
+
+  return ok(null);
+}
+
+/** Mute is per person per conversation; the other side is unaffected. */
+export async function setConversationMuted(input: {
+  matchId: string;
+  muted: boolean;
+}): Promise<ActionResult<{ muted: boolean }>> {
+  const userId = await requireVerifiedUserId();
+  if (!userId) return fail("AUTH_UNAUTHENTICATED");
+
+  const parsed = z
+    .object({ matchId: z.string().uuid(), muted: z.boolean() })
+    .safeParse(input);
+  if (!parsed.success) return fail("VALIDATION_FAILED");
+
+  const match = await matchForUser(parsed.data.matchId, userId);
+  if (!match) return fail("NOT_FOUND");
+
+  const db = getDb();
+  if (parsed.data.muted) {
+    await db.insert(mutes).values({ matchId: match.id, userId }).onConflictDoNothing();
+  } else {
+    await db
+      .delete(mutes)
+      .where(and(eq(mutes.matchId, match.id), eq(mutes.userId, userId)));
+  }
+
+  return ok({ muted: parsed.data.muted });
 }
 
 /** Marks the other person's messages as read. Called by the open thread. */

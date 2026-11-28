@@ -159,6 +159,19 @@ export const profiles = pgTable("profiles", {
   ageMin: smallint("age_min").notNull().default(18),
   ageMax: smallint("age_max").notNull().default(45),
   bio: text("bio"),
+  /** Wide cover image at the top of the Profile tab. Bucket key, not a URL. */
+  bannerKey: text("banner_key"),
+  /** Free-form chips shown on the card: "Football", "Filter coffee", … */
+  interests: jsonb("interests")
+    .$type<string[]>()
+    .notNull()
+    .default(sql`'[]'::jsonb`),
+  hometown: text("hometown"),
+  /** drinking / smoking / workout / pets — keys, not sentences. */
+  lifestyle: jsonb("lifestyle")
+    .$type<Record<string, string>>()
+    .notNull()
+    .default(sql`'{}'::jsonb`),
   updatedAt: timestamp("updated_at", { withTimezone: true })
     .notNull()
     .defaultNow()
@@ -238,10 +251,33 @@ export const messages = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     body: varchar("body", { length: 2000 }).notNull(),
+    /** "text" | "image" | "audio" — media messages keep the caption in body. */
+    kind: text("kind").notNull().default("text"),
+    mediaKey: text("media_key"),
+    mediaMime: text("media_mime"),
+    /** Voice note length, read from the browser recorder. */
+    durationMs: integer("duration_ms"),
+    editedAt: timestamp("edited_at", { withTimezone: true }),
+    deletedAt: timestamp("deleted_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     readAt: timestamp("read_at", { withTimezone: true }),
   },
   (t) => [index("messages_match_created_idx").on(t.matchId, t.createdAt)],
+);
+
+/** Per-user, per-conversation notification mute. */
+export const mutes = pgTable(
+  "mutes",
+  {
+    matchId: uuid("match_id")
+      .notNull()
+      .references(() => matches.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.matchId, t.userId] })],
 );
 
 export const blocks = pgTable(

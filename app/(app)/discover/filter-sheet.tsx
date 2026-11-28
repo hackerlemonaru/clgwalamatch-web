@@ -1,8 +1,9 @@
 "use client";
 
-import { Loader2, SlidersHorizontal } from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { RangeSlider } from "@/components/ui/range-slider";
 import { Sheet } from "@/components/ui/sheet";
 import { updateProfile } from "@/server/actions/profile";
 
@@ -66,49 +67,17 @@ export function FilterSheet({
     <Sheet open={open} onClose={onClose} title="Who you see">
       <div className="flex flex-col gap-6 pb-2">
         <div className="flex flex-col gap-3">
-          <div className="flex items-baseline justify-between">
-            <p className="text-muted flex items-center gap-1.5 text-[11px] font-bold tracking-[0.12em] uppercase">
-              <SlidersHorizontal size={12} aria-hidden /> Age range
-            </p>
-            <p className="text-lg font-extrabold">
-              {min}–{max}
-            </p>
-          </div>
-
-          <div className="flex flex-col gap-3">
-            <label className="flex flex-col gap-1">
-              <span className="text-muted text-[11px]">Youngest</span>
-              <input
-                type="range"
-                min={18}
-                max={45}
-                value={min}
-                onChange={(event) => {
-                  const next = Number(event.target.value);
-                  setMin(next);
-                  if (next > max) setMax(next);
-                }}
-                className="h-1.5 w-full accent-[var(--color-accent)]"
-                aria-label="Youngest age"
-              />
-            </label>
-            <label className="flex flex-col gap-1">
-              <span className="text-muted text-[11px]">Oldest</span>
-              <input
-                type="range"
-                min={18}
-                max={45}
-                value={max}
-                onChange={(event) => {
-                  const next = Number(event.target.value);
-                  setMax(next);
-                  if (next < min) setMin(next);
-                }}
-                className="h-1.5 w-full accent-[var(--color-accent)]"
-                aria-label="Oldest age"
-              />
-            </label>
-          </div>
+          <RangeSlider
+            min={18}
+            max={45}
+            value={[min, max]}
+            onChange={([nextMin, nextMax]) => {
+              setMin(nextMin);
+              setMax(nextMax);
+            }}
+            label="Age range"
+            ticks={[21, 25, 30, 35, 40]}
+          />
 
           <div className="flex flex-wrap gap-2">
             {PRESETS.map((preset) => (

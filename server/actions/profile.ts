@@ -41,6 +41,9 @@ const editSchema = z.object({
   ageMin: z.number().int().min(18).max(99).optional(),
   ageMax: z.number().int().min(18).max(99).optional(),
   prompts: z.array(promptSchema).max(3).optional(),
+  hometown: z.string().trim().max(40).nullable().optional(),
+  interests: z.array(z.string().trim().min(1).max(24)).max(8).optional(),
+  lifestyle: z.record(z.string().max(24), z.string().max(30)).optional(),
 });
 
 export type OnboardingInput = {
@@ -150,6 +153,9 @@ export async function updateProfile(
       bio: data.bio ?? null,
       ageMin: data.ageMin ?? 18,
       ageMax: data.ageMax ?? 45,
+      hometown: data.hometown ?? null,
+      ...(data.interests ? { interests: data.interests } : {}),
+      ...(data.lifestyle ? { lifestyle: data.lifestyle } : {}),
     })
     .onConflictDoUpdate({
       target: profiles.userId,
@@ -162,6 +168,9 @@ export async function updateProfile(
         ...(data.ageMin !== undefined ? { ageMin: data.ageMin } : {}),
         ...(data.ageMax !== undefined ? { ageMax: data.ageMax } : {}),
         ...(data.prompts !== undefined ? { prompts: data.prompts } : {}),
+        ...(data.hometown !== undefined ? { hometown: data.hometown } : {}),
+        ...(data.interests !== undefined ? { interests: data.interests } : {}),
+        ...(data.lifestyle !== undefined ? { lifestyle: data.lifestyle } : {}),
         updatedAt: new Date(),
       },
     });

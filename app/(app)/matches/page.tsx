@@ -38,37 +38,39 @@ export default async function MatchesPage() {
           </h2>
           <ul className="no-scrollbar -mx-4 flex snap-x gap-3 overflow-x-auto px-4 pb-1">
             {likes.map((like) => (
-              <li key={like.userId} className="w-[46%] shrink-0 snap-start">
-                <div className="relative overflow-hidden rounded-[22px] border border-white/8">
-                  <div className="relative aspect-[3/4]">
+              <li key={like.userId} className="w-[43%] shrink-0 snap-start">
+                <div className="relative overflow-hidden rounded-[20px] border border-white/8 bg-[var(--color-surface)]">
+                  <div className="relative aspect-[4/5]">
                     {like.photo ? (
                       <Image
                         src={like.photo}
                         alt={like.name}
                         fill
-                        sizes="200px"
+                        sizes="180px"
                         className="object-cover"
                       />
                     ) : (
-                      <div className="from-accent/40 to-surface absolute inset-0 bg-gradient-to-b" />
+                      <div className="from-accent/25 to-surface absolute inset-0 bg-gradient-to-b" />
                     )}
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/10 to-transparent" />
-                    <div className="absolute inset-x-0 bottom-0 p-3">
-                      <p className="text-[14px] leading-tight font-extrabold text-white">
-                        {firstName(like.name)}
-                        <span className="font-medium text-white/70">, {like.age}</span>
-                      </p>
-                      {like.note ? (
-                        <p className="mt-1 line-clamp-2 text-[10px] leading-snug text-white/75">
-                          “{like.note}”
+                    {/* A shorter, softer scrim: the face stays lit, the text below stays legible. */}
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/88 via-black/20 to-transparent" />
+
+                    <div className="absolute inset-x-0 bottom-0 flex flex-col gap-1.5 p-2.5">
+                      <div className="min-w-0">
+                        <p className="truncate text-[13px] leading-tight font-bold text-white">
+                          {firstName(like.name)}
+                          <span className="font-medium text-white/60">, {like.age}</span>
                         </p>
-                      ) : null}
-                      <div className="mt-2">
-                        <LikeBackButton
-                          targetId={like.userId}
-                          name={firstName(like.name)}
-                        />
+                        {like.note ? (
+                          <p className="mt-0.5 line-clamp-2 text-[10px] leading-snug text-white/60 italic">
+                            “{like.note}”
+                          </p>
+                        ) : null}
                       </div>
+                      <LikeBackButton
+                        targetId={like.userId}
+                        name={firstName(like.name)}
+                      />
                     </div>
                   </div>
                 </div>

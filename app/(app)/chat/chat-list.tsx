@@ -1,7 +1,7 @@
 "use client";
 
 import { motion } from "framer-motion";
-import { MessageCircle, Search, X } from "lucide-react";
+import { BellOff, Camera, MessageCircle, Mic, Search, X } from "lucide-react";
 import Image from "next/image";
 import Link from "next/link";
 import { useMemo, useState } from "react";
@@ -15,6 +15,8 @@ type Conversation = {
   lastMessage: string | null;
   lastMessageAt: string | null;
   lastFromMe: boolean;
+  lastKind: string | null;
+  muted: boolean;
   unread: number;
   matchedAt: string;
 };
@@ -157,14 +159,32 @@ export function ChatList({ conversations }: { conversations: Conversation[] }) {
                     <span
                       className={
                         conversation.unread > 0 || !conversation.lastMessage
-                          ? "truncate text-[12.5px] font-semibold text-[var(--color-ink)]"
-                          : "text-muted truncate text-[12.5px]"
+                          ? "flex min-w-0 items-center gap-1 truncate text-[12.5px] font-semibold text-[var(--color-ink)]"
+                          : "text-muted flex min-w-0 items-center gap-1 truncate text-[12.5px]"
                       }
                     >
-                      {conversation.lastMessage
-                        ? `${conversation.lastFromMe ? "You: " : ""}${conversation.lastMessage}`
-                        : "You matched — say hi 👋"}
+                      {conversation.lastKind === "image" ? (
+                        <Camera size={11} className="shrink-0" aria-hidden />
+                      ) : conversation.lastKind === "audio" ? (
+                        <Mic size={11} className="shrink-0" aria-hidden />
+                      ) : null}
+                      <span className="truncate">
+                        {conversation.lastKind === "image"
+                          ? `${conversation.lastFromMe ? "You: " : ""}Photo`
+                          : conversation.lastKind === "audio"
+                            ? `${conversation.lastFromMe ? "You: " : ""}Voice note`
+                            : conversation.lastMessage
+                              ? `${conversation.lastFromMe ? "You: " : ""}${conversation.lastMessage}`
+                              : "You matched — say hi 👋"}
+                      </span>
                     </span>
+                    {conversation.muted ? (
+                      <BellOff
+                        size={11}
+                        className="text-disabled shrink-0"
+                        aria-label="Muted"
+                      />
+                    ) : null}
                     {conversation.unread > 0 ? (
                       <span className="bg-accent text-canvas ml-auto grid size-[18px] shrink-0 place-items-center rounded-full text-[9px] font-extrabold">
                         {conversation.unread}

@@ -9,10 +9,10 @@ import {
   ChevronRight,
   Cigarette,
   Dumbbell,
+  Eye,
   Gamepad2,
   GraduationCap,
   HelpCircle,
-  Home,
   Lock,
   LogOut,
   MapPin,
@@ -32,13 +32,14 @@ import {
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { BannerPicker } from "@/components/app/banner-picker";
 import { PhotoUploader } from "@/components/app/photo-uploader";
 import { RangeSlider } from "@/components/ui/range-slider";
 import { SelectField } from "@/components/ui/select-field";
 import { Sheet } from "@/components/ui/sheet";
 import { authClient } from "@/lib/auth/client";
+import { haptic } from "@/lib/haptics";
 import { PROMPT_QUESTIONS, type ProfilePromptValue } from "@/lib/profile/prompts";
 import { promptAnswerError } from "@/lib/profile/prompt-validation";
 import type { BlockedPerson, OwnProfile, ProfilePulse } from "@/lib/social/queries";
@@ -149,6 +150,13 @@ function capitalise(name: string) {
     .split(" ")
     .map((part) => (part ? part[0]!.toUpperCase() + part.slice(1) : part))
     .join(" ");
+}
+
+/** 1 → 1st, 2 → 2nd, 4 → 4th. Enough for a semester. */
+function ordinal(value: number) {
+  const tens = value % 100;
+  if (tens >= 11 && tens <= 13) return `${value}th`;
+  return `${value}${["th", "st", "nd", "rd"][value % 10] ?? "th"}`;
 }
 
 export function ProfileEditor({
@@ -328,26 +336,48 @@ export function ProfileEditor({
     ? (YEARS.find((item) => item.value === year)?.label ?? `Year ${year}`)
     : null;
 
+  // "Christ University · BE — 4th sem", built only from what he has filled in.
+  const courseLine = [
+    branch.trim(),
+    year && Number(year) <= 5 ? `${ordinal(Number(year))} sem` : null,
+  ]
+    .filter(Boolean)
+    .join(" — ");
+  const subline = [profile.collegeName, courseLine].filter(Boolean).join(" · ");
+
   return (
     <div className="relative flex flex-col gap-3.5 px-3">
-      <section className="relative -mx-3 overflow-hidden">
-        <BannerPicker
-          initialUrl={profile.banner}
-          fallback={
-            <>
-              {cover ? (
-                <Image
-                  src={cover}
-                  alt=""
-                  fill
-                  sizes="430px"
-                  className="scale-110 object-cover opacity-60 blur-[2px]"
-                />
-              ) : null}
-              <div className="aurora absolute inset-0" />
-            </>
-          }
-        />
+      <section className="relative -mx-3">
+        <div className="relative">
+          <BannerPicker
+            initialUrl={profile.banner}
+            fallback={
+              <>
+                {cover ? (
+                  <Image
+                    src={cover}
+                    alt=""
+                    fill
+                    sizes="430px"
+                    className="scale-110 object-cover opacity-60 blur-[2px]"
+                  />
+                ) : null}
+                <div className="aurora absolute inset-0" />
+              </>
+            }
+          />
+          {/* A little ember light from above, then the canvas itself at the
+              bottom edge, so the avatar and name melt into the page instead of
+              sitting on a hard cut. */}
+          <div
+            aria-hidden
+            className="pointer-events-none absolute inset-0 bg-[radial-gradient(90%_60%_at_50%_-10%,rgba(255,179,107,0.15),transparent_70%)]"
+          />
+          <div
+            aria-hidden
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-[var(--color-canvas)] via-[var(--color-canvas)]/85 to-transparent"
+          />
+        </div>
 
         <div
           className="absolute inset-x-0 top-0 z-10 flex items-center justify-between px-4"
@@ -356,145 +386,180 @@ export function ProfileEditor({
           <span className="rounded-full border border-white/20 bg-black/35 px-3 py-1 text-[9.5px] font-extrabold tracking-[0.16em] text-white/85 uppercase backdrop-blur-md">
             Your profile
           </span>
-          <button
-            type="button"
-            onClick={() => setMoreOpen(true)}
-            aria-label="More options"
-            className="tap grid size-9 place-items-center rounded-full border border-white/20 bg-black/35 text-white/90 backdrop-blur-md"
-          >
-            <MoreHorizontal size={17} aria-hidden />
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                haptic("tap");
+                setPreviewOpen(true);
+              }}
+              aria-label="Preview your card"
+              className="tap grid size-9 place-items-center rounded-full border border-white/20 bg-black/35 text-white/90 backdrop-blur-md"
+            >
+              <Eye size={16} aria-hidden />
+            </button>
+            <button
+              type="button"
+              onClick={() => setMoreOpen(true)}
+              aria-label="More options"
+              className="tap grid size-9 place-items-center rounded-full border border-white/20 bg-black/35 text-white/90 backdrop-blur-md"
+            >
+              <MoreHorizontal size={17} aria-hidden />
+            </button>
+          </div>
         </div>
 
-        <div className="relative -mt-14 px-4">
+        <div className="relative z-[1] -mt-[46px] px-4">
           <div className="flex items-end gap-3">
             <button
               type="button"
-              onClick={() => setPreviewOpen(true)}
-              className="tap relative size-[62px] shrink-0 overflow-hidden rounded-2xl bg-[var(--color-raised)] ring-[3px] ring-[var(--color-canvas)]"
+              onClick={() => {
+                haptic("tap");
+                setPreviewOpen(true);
+              }}
+              className="tap raise-press relative size-[78px] shrink-0 rounded-full"
               aria-label="Preview your card"
             >
-              {cover ? (
-                <Image
-                  src={cover}
-                  alt={profile.name}
-                  fill
-                  sizes="62px"
-                  className="object-cover"
-                />
-              ) : (
-                <span className="grid size-full place-items-center text-[18px] font-bold text-white/60">
-                  {profile.name.slice(0, 1)}
-                </span>
-              )}
+              {/* 1.5px of warm gradient standing in for a ring. */}
+              <span
+                aria-hidden
+                className="absolute inset-0 rounded-full"
+                style={{
+                  backgroundImage:
+                    "linear-gradient(150deg, color-mix(in oklab, var(--color-accent) 65%, transparent), color-mix(in oklab, var(--color-ember) 55%, transparent))",
+                }}
+              />
+              <span className="absolute inset-[1.5px] overflow-hidden rounded-full bg-[var(--color-surface)] shadow-[0_10px_24px_rgba(0,0,0,0.5)]">
+                {cover ? (
+                  <Image
+                    src={cover}
+                    alt={profile.name}
+                    fill
+                    sizes="78px"
+                    className="object-cover"
+                  />
+                ) : (
+                  <span className="text-muted grid size-full place-items-center text-[20px] font-bold">
+                    {profile.name.slice(0, 1)}
+                  </span>
+                )}
+              </span>
             </button>
 
-            <div className="mb-1 min-w-0 flex-1">
-              <h2 className="flex items-center gap-1.5 truncate text-[20px] leading-tight">
-                <span className="truncate">{capitalise(profile.name)}</span>
-                <ShieldCheck
-                  size={15}
-                  className="shrink-0 text-[var(--color-success)]"
-                  aria-label="Verified"
-                />
-              </h2>
-              <p className="text-muted flex items-center gap-1.5 truncate text-[11.5px]">
-                {profile.age ? `${profile.age} · ` : ""}
-                {profile.collegeName ?? "Add your college"}
-                <span className="bg-success/14 text-success shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-bold">
+            <div className="mb-1.5 min-w-0 flex-1">
+              <div className="flex items-start justify-between gap-2">
+                <h1 className="font-display flex min-w-0 flex-1 items-center gap-1.5 text-[24px] leading-none font-extrabold tracking-[-0.035em]">
+                  <span className="truncate">{capitalise(profile.name)}</span>
+                  <ShieldCheck
+                    size={16}
+                    className="shrink-0 text-[var(--color-success)]"
+                    aria-label="Verified"
+                  />
+                </h1>
+                <span className="text-accent-soft bg-accent-deep/18 border-accent-deep/35 shrink-0 rounded-full border px-2 py-0.5 text-[9.5px] font-extrabold">
                   18+
                 </span>
+              </div>
+              <p className="text-muted mt-1.5 truncate text-[12.5px]">
+                {subline || "Add your course and college"}
               </p>
             </div>
-
-            <button
-              type="button"
-              onClick={() => setPreviewOpen(true)}
-              className="tap mb-1 flex shrink-0 items-center gap-0.5 rounded-full border border-white/12 bg-white/8 py-1.5 pr-1 pl-2.5 text-[10.5px] font-bold"
-            >
-              Preview <ChevronRight size={12} aria-hidden />
-            </button>
           </div>
         </div>
       </section>
 
-      {/* Icon + value chips. One bottom sheet per field, autosaved. */}
-      <div className="no-scrollbar -mx-3 flex gap-2 overflow-x-auto px-3 pb-1">
-        <Chip
-          icon={<Home size={11} aria-hidden />}
-          label="Living in"
-          value={living}
-          onClick={() => setSheet("living")}
-          saved={savedKey === "living"}
-        />
+      {/* Icon + value chips. Three taps people actually use; everything else
+          lives in Basics below. */}
+      <div className="no-scrollbar -mx-3 flex gap-2.5 overflow-x-auto px-3 pb-1">
         <Chip
           icon={<Ruler size={11} aria-hidden />}
           label="Height"
           value={height ? `${height} cm` : ""}
-          onClick={() => setSheet("height")}
+          onClick={() => {
+            haptic("tap");
+            setSheet("height");
+          }}
           saved={savedKey === "height"}
-        />
-        <Chip
-          icon={<GraduationCap size={11} aria-hidden />}
-          label="Course"
-          value={branch}
-          onClick={() => setSheet("course")}
-          saved={savedKey === "branch"}
         />
         <Chip
           icon={<CalendarDays size={11} aria-hidden />}
           label="Year"
           value={yearLabel ?? ""}
-          onClick={() => setSheet("year")}
+          onClick={() => {
+            haptic("tap");
+            setSheet("year");
+          }}
           saved={savedKey === "year"}
         />
         <Chip
           icon={<Target size={11} aria-hidden />}
-          label="Connections"
+          label="Looking for"
           value={INTENTS.find((item) => item.value === intent)?.label ?? ""}
-          onClick={() => setSheet("connections")}
+          onClick={() => {
+            haptic("tap");
+            setSheet("connections");
+          }}
           saved={savedKey === "connections"}
         />
       </div>
 
-      <section className="card flex flex-col gap-2.5 p-4">
-        <div className="flex items-baseline justify-between">
-          <p className="text-muted text-[10.5px] font-bold tracking-[0.16em] uppercase">
+      <section
+        className="raise rise p-4"
+        style={{ "--rise-delay": "0ms" } as React.CSSProperties}
+      >
+        <div className="flex items-baseline justify-between gap-3">
+          <p className="text-[10.5px] font-extrabold tracking-[0.18em] uppercase">
             Profile strength
           </p>
-          <p className="text-[13px] font-extrabold tabular-nums">{completeness}%</p>
+          <p className="text-accent text-[15px] font-extrabold tabular-nums">
+            {completeness}%
+          </p>
         </div>
-        <div className="h-1.5 overflow-hidden rounded-full bg-white/8">
-          <motion.div
-            initial={{ width: 0 }}
-            animate={{ width: `${completeness}%` }}
-            transition={{ type: "spring", stiffness: 160, damping: 26 }}
-            className="accent-gradient h-full rounded-full"
-          />
+        <div
+          role="progressbar"
+          aria-label="Profile strength"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={completeness}
+          className="strength-track mt-2.5"
+        >
+          <span
+            className="strength-fill"
+            style={{ "--value": `${completeness}%` } as React.CSSProperties}
+          >
+            <span aria-hidden className="strength-shine" />
+          </span>
         </div>
-        <p className="text-disabled text-[11px] leading-snug">{nextStep}</p>
+        <p className="text-muted mt-2.5 text-[11.5px] leading-snug">{nextStep}</p>
       </section>
 
       <PulseCard pulse={pulse} />
 
-      <section className="card flex flex-col gap-3 p-4">
-        <h3 className="text-[11px] font-bold tracking-[0.14em] text-[var(--color-ink)]/75 uppercase">
+      <section
+        className="rise flex flex-col gap-2 px-1"
+        style={{ "--rise-delay": "180ms" } as React.CSSProperties}
+      >
+        <h3 className="text-muted text-[10.5px] font-extrabold tracking-[0.18em] uppercase">
           About you
         </h3>
         <button
           type="button"
-          onClick={() => setSheet("bio")}
-          className="tap rounded-2xl bg-white/4 px-4 py-3 text-left"
+          onClick={() => {
+            haptic("tap");
+            setSheet("bio");
+          }}
+          className="tap block text-left"
         >
-          <span className="text-muted text-[10px] font-bold tracking-[0.1em] uppercase">
-            Bio
-          </span>
-          <span className="mt-0.5 line-clamp-2 block text-[13px]">
+          <p className="text-[16px] leading-[1.55] text-[var(--color-ink)]">
             {bio || (
               <span className="text-disabled">
                 Write one line that isn&apos;t your branch.
               </span>
             )}
+          </p>
+          <span className="text-accent-soft mt-1.5 inline-flex items-center gap-0.5 text-[11px] font-bold">
+            {bio ? "Edit your line" : "Add your line"}
+            <ChevronRight size={12} aria-hidden />
           </span>
         </button>
       </section>
@@ -517,7 +582,7 @@ export function ProfileEditor({
           <h3 className="flex items-center gap-2 text-[11px] font-bold tracking-[0.14em] text-[var(--color-ink)]/75 uppercase">
             <Sparkles size={12} className="text-accent" aria-hidden /> My prompts
           </h3>
-          <span className="text-muted rounded-full bg-white/6 px-2 py-0.5 text-[10.5px] font-bold">
+          <span className="text-muted rounded-full bg-[color-mix(in_oklab,var(--color-raised)_55%,transparent)] px-2 py-0.5 text-[10.5px] font-bold">
             {prompts.length}/3
           </span>
         </div>
@@ -531,7 +596,7 @@ export function ProfileEditor({
                 setPromptIndex(index);
                 setSheet("prompt");
               }}
-              className="tap flex min-h-[104px] flex-col gap-1.5 rounded-2xl border border-white/8 bg-white/[0.04] p-3 text-left"
+              className="tap flex min-h-[104px] flex-col gap-1.5 rounded-2xl border border-[color-mix(in_oklab,var(--color-line)_70%,transparent)] bg-[color-mix(in_oklab,var(--color-raised)_45%,transparent)] p-3 text-left"
             >
               <span className="text-muted text-[8.5px] font-bold tracking-[0.1em] uppercase">
                 {prompt.question}
@@ -554,7 +619,7 @@ export function ProfileEditor({
                 setPromptIndex(null);
                 setSheet("prompt");
               }}
-              className="tap flex min-h-[104px] flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed border-white/14 text-[11px] font-bold text-[var(--color-muted)]"
+              className="tap flex min-h-[104px] flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed border-[var(--color-line)] text-[11px] font-bold text-[var(--color-muted)]"
             >
               <Plus size={16} aria-hidden />
               Add prompt
@@ -571,7 +636,7 @@ export function ProfileEditor({
           onToggle={() => setBasicsOpen((value) => !value)}
         />
         {basicsOpen ? (
-          <div className="flex flex-col divide-y divide-white/5 border-t border-white/6">
+          <div className="flex flex-col divide-y divide-[color-mix(in_oklab,var(--color-line)_50%,transparent)] border-t border-[color-mix(in_oklab,var(--color-line)_60%,transparent)]">
             <BasicRow label="Year" value={yearLabel} onClick={() => setSheet("year")} />
             <BasicRow label="Branch" value={branch} onClick={() => setSheet("course")} />
             <BasicRow
@@ -601,7 +666,7 @@ export function ProfileEditor({
           onToggle={() => setLifestyleOpen((value) => !value)}
         />
         {lifestyleOpen ? (
-          <div className="flex flex-col gap-2.5 border-t border-white/6 p-3">
+          <div className="flex flex-col gap-2.5 border-t border-[color-mix(in_oklab,var(--color-line)_60%,transparent)] p-3">
             {LIFESTYLE.map((row) => {
               const Icon = row.icon;
               const selected = lifestyle[row.key] ?? "";
@@ -626,7 +691,7 @@ export function ProfileEditor({
                       {selected || "Not set"}
                     </span>
                   </div>
-                  <div className="grid grid-cols-3 gap-1 rounded-xl border border-white/[0.06] bg-black/25 p-1">
+                  <div className="grid grid-cols-3 gap-1 rounded-xl border border-[color-mix(in_oklab,var(--color-line)_50%,transparent)] bg-[color-mix(in_oklab,var(--color-canvas)_70%,transparent)] p-1">
                     {row.options.map((option) => {
                       const active = selected === option;
                       return (
@@ -675,7 +740,7 @@ export function ProfileEditor({
           <h3 className="text-[11px] font-bold tracking-[0.14em] text-[var(--color-ink)]/75 uppercase">
             Interests
           </h3>
-          <span className="text-muted rounded-full bg-white/6 px-2 py-0.5 text-[10.5px] font-bold">
+          <span className="text-muted rounded-full bg-[color-mix(in_oklab,var(--color-raised)_55%,transparent)] px-2 py-0.5 text-[10.5px] font-bold">
             {interests.length}/8
           </span>
         </div>
@@ -713,14 +778,14 @@ export function ProfileEditor({
                 value={newInterest}
                 onChange={(event) => setNewInterest(event.target.value.slice(0, 24))}
                 placeholder="one word"
-                className="h-[58px] w-[86px] rounded-xl border border-white/12 bg-white/5 px-2 text-[11px] focus:outline-none"
+                className="h-[58px] w-[86px] rounded-xl border border-[var(--color-line)] bg-[color-mix(in_oklab,var(--color-raised)_45%,transparent)] px-2 text-[11px] focus:outline-none"
               />
             </form>
           ) : interests.length < 8 ? (
             <button
               type="button"
               onClick={() => setAddingInterest(true)}
-              className="tap flex h-[58px] w-[64px] flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-white/14 text-[9px] font-semibold text-[var(--color-muted)]"
+              className="tap flex h-[58px] w-[64px] flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-[var(--color-line)] text-[9px] font-semibold text-[var(--color-muted)]"
             >
               <Plus size={14} aria-hidden />
               Your own
@@ -737,7 +802,7 @@ export function ProfileEditor({
           <h3 className="flex items-center gap-1.5 text-[11px] font-bold tracking-[0.14em] text-[var(--color-ink)]/75 uppercase">
             <Gamepad2 size={12} aria-hidden /> Games you play
           </h3>
-          <span className="text-muted rounded-full bg-white/6 px-2 py-0.5 text-[10.5px] font-bold">
+          <span className="text-muted rounded-full bg-[color-mix(in_oklab,var(--color-raised)_55%,transparent)] px-2 py-0.5 text-[10.5px] font-bold">
             {games.length}/4
           </span>
         </div>
@@ -754,7 +819,7 @@ export function ProfileEditor({
                   "tap h-9 rounded-full border px-3 text-[11.5px] font-semibold",
                   active
                     ? "border-accent/40 bg-accent/16 text-ink"
-                    : "text-muted border-white/10 bg-white/4",
+                    : "text-muted border-[var(--color-line)] bg-[color-mix(in_oklab,var(--color-raised)_40%,transparent)]",
                 ].join(" ")}
               >
                 {game}
@@ -782,7 +847,7 @@ export function ProfileEditor({
           label="Age range"
           ticks={[21, 25, 30, 35, 40]}
         />
-        <div className="grid grid-cols-3 gap-1 rounded-full border border-white/8 bg-white/4 p-1">
+        <div className="grid grid-cols-3 gap-1 rounded-full border border-[color-mix(in_oklab,var(--color-line)_70%,transparent)] bg-[color-mix(in_oklab,var(--color-raised)_40%,transparent)] p-1">
           {INTENTS.map((option) => (
             <button
               key={option.value}
@@ -810,7 +875,7 @@ export function ProfileEditor({
           onClick={() =>
             void saveField("age", { ageMin, ageMax: Math.max(ageMax, ageMin) })
           }
-          className="text-muted tap h-9 rounded-full border border-white/10 text-[11.5px] font-bold"
+          className="text-muted tap h-9 rounded-full border border-[var(--color-line)] text-[11.5px] font-bold"
         >
           {savedKey === "age" ? "Saved ✓" : savingIntent ? "Saving…" : "Save age range"}
         </button>
@@ -821,7 +886,7 @@ export function ProfileEditor({
           <h3 className="text-[11px] font-bold tracking-[0.14em] text-[var(--color-ink)]/75 uppercase">
             Blocked
           </h3>
-          <span className="text-muted rounded-full bg-white/6 px-2 py-0.5 text-[10.5px] font-bold">
+          <span className="text-muted rounded-full bg-[color-mix(in_oklab,var(--color-raised)_55%,transparent)] px-2 py-0.5 text-[10.5px] font-bold">
             {blockedList.length}
           </span>
         </div>
@@ -832,7 +897,7 @@ export function ProfileEditor({
             {blockedList.map((person) => (
               <li
                 key={person.userId}
-                className="flex items-center justify-between rounded-xl border border-white/8 px-3 py-2 text-[13px]"
+                className="flex items-center justify-between rounded-xl border border-[color-mix(in_oklab,var(--color-line)_70%,transparent)] px-3 py-2 text-[13px]"
               >
                 <span className="truncate">{person.name}</span>
                 <button
@@ -961,7 +1026,7 @@ export function ProfileEditor({
                 key={course}
                 type="button"
                 onClick={() => setBranch(course)}
-                className="tap h-8 rounded-full border border-white/10 bg-white/4 px-3 text-[11.5px] font-semibold"
+                className="tap h-8 rounded-full border border-[var(--color-line)] bg-[color-mix(in_oklab,var(--color-raised)_40%,transparent)] px-3 text-[11.5px] font-semibold"
               >
                 {course}
               </button>
@@ -1099,7 +1164,7 @@ export function ProfileEditor({
         title="How you appear"
       >
         <div className="flex flex-col gap-3 pb-2">
-          <div className="relative mx-auto w-full max-w-[300px] overflow-hidden rounded-[26px] border border-white/10 bg-[var(--color-surface)]">
+          <div className="relative mx-auto w-full max-w-[300px] overflow-hidden rounded-[26px] border border-[var(--color-line)] bg-[var(--color-surface)]">
             <div className="relative aspect-[3/4]">
               {cover ? (
                 <Image
@@ -1151,7 +1216,7 @@ export function ProfileEditor({
 
       <Sheet open={moreOpen} onClose={() => setMoreOpen(false)} title="Account">
         <div className="flex max-h-[74vh] flex-col gap-3.5 overflow-y-auto pb-2">
-          <div className="flex items-center gap-3 rounded-2xl border border-white/8 bg-white/3 p-3">
+          <div className="flex items-center gap-3 rounded-2xl border border-[color-mix(in_oklab,var(--color-line)_70%,transparent)] bg-[color-mix(in_oklab,var(--color-surface)_85%,transparent)] p-3">
             <span className="relative size-11 shrink-0 overflow-hidden rounded-full bg-[var(--color-raised)]">
               {cover ? (
                 <Image src={cover} alt="" fill sizes="44px" className="object-cover" />
@@ -1235,7 +1300,7 @@ export function ProfileEditor({
                 router.replace("/");
                 router.refresh();
               }}
-              className="flex h-11 items-center gap-3 rounded-2xl border border-white/8 bg-white/3 px-4 text-[13px] font-semibold"
+              className="flex h-11 items-center gap-3 rounded-2xl border border-[color-mix(in_oklab,var(--color-line)_70%,transparent)] bg-[color-mix(in_oklab,var(--color-surface)_85%,transparent)] px-4 text-[13px] font-semibold"
             >
               <LogOut size={16} aria-hidden /> Log out
             </button>
@@ -1306,14 +1371,20 @@ function Chip({
     <button
       type="button"
       onClick={onClick}
-      className="tap flex h-10 shrink-0 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.05] pr-2 pl-3 text-[11.5px] font-semibold"
+      className="raise raise-press flex h-[58px] shrink-0 flex-col items-start justify-center gap-1 rounded-full px-4 text-left"
     >
-      <span className="text-accent">{icon}</span>
-      <span className={value ? "" : "text-muted"}>
-        {saved ? "Saved ✓" : value || label}
+      <span className="text-muted flex items-center gap-1.5 text-[9.5px] font-extrabold tracking-[0.12em] uppercase">
+        <span className="text-accent-soft">{icon}</span>
+        {label}
       </span>
-      <span className="grid size-5 place-items-center rounded-full bg-white/8 text-[var(--color-muted)]">
-        <Plus size={10} aria-hidden />
+      <span
+        className={
+          value
+            ? "text-[14.5px] leading-none font-semibold text-[var(--color-ink)]"
+            : "text-muted text-[13px] leading-none font-semibold"
+        }
+      >
+        {saved ? "Saved ✓" : value || "Add"}
       </span>
     </button>
   );
@@ -1410,7 +1481,7 @@ function Segmented({
               "tap flex h-12 items-center justify-between rounded-2xl border px-4 text-[13px] font-semibold",
               active
                 ? "border-accent/40 bg-accent/14 text-ink"
-                : "text-muted border-white/10 bg-white/3",
+                : "text-muted border-[var(--color-line)] bg-[color-mix(in_oklab,var(--color-surface)_85%,transparent)]",
             ].join(" ")}
           >
             {option.label}
@@ -1440,7 +1511,9 @@ function Tile({
       onClick={onClick}
       className={[
         "tap flex h-[58px] w-[64px] flex-col items-center justify-center gap-0.5 rounded-xl border",
-        active ? "border-accent/45 bg-accent/14" : "border-white/10 bg-white/[0.04]",
+        active
+          ? "border-accent/45 bg-accent/14"
+          : "border-[var(--color-line)] bg-[color-mix(in_oklab,var(--color-raised)_45%,transparent)]",
       ].join(" ")}
     >
       <span className="text-[17px] leading-none" aria-hidden>
@@ -1518,7 +1591,7 @@ function PromptSheet({
         <button
           type="button"
           onClick={onCancel}
-          className="h-11 flex-1 rounded-full border border-white/10 text-[13px] font-semibold"
+          className="h-11 flex-1 rounded-full border border-[var(--color-line)] text-[13px] font-semibold"
         >
           Cancel
         </button>
@@ -1563,7 +1636,7 @@ function AccountRow({
 }) {
   const inner = (
     <>
-      <span className="text-accent grid size-8 shrink-0 place-items-center rounded-full bg-white/6">
+      <span className="text-accent grid size-8 shrink-0 place-items-center rounded-full bg-[color-mix(in_oklab,var(--color-raised)_55%,transparent)]">
         {icon}
       </span>
       <span className="min-w-0 flex-1">
@@ -1577,7 +1650,7 @@ function AccountRow({
   );
 
   const className =
-    "tap flex h-11 w-full items-center gap-3 rounded-2xl border border-white/8 bg-white/3 px-3 text-left";
+    "tap flex h-11 w-full items-center gap-3 rounded-2xl border border-[color-mix(in_oklab,var(--color-line)_70%,transparent)] bg-[color-mix(in_oklab,var(--color-surface)_85%,transparent)] px-3 text-left";
 
   if (href) {
     return (
@@ -1611,89 +1684,132 @@ function PulseCard({ pulse }: { pulse: ProfilePulse }) {
         : activeDays >= 5
           ? "You've been around most days this week."
           : `${activeDays} of the last 7 days you were in a chat.`;
+  const todayIndex = pulse.week.length - 1;
+
+  const stats: { label: string; value?: string; count?: number }[] = [
+    { label: "New matches", count: pulse.newMatches },
+    { label: "Messages sent", count: pulse.sent },
+    { label: "Typical reply", value: reply },
+  ];
 
   return (
-    <section className="relative overflow-hidden rounded-[22px] border border-white/[0.08] bg-[var(--color-surface)] p-4">
-      <span
-        aria-hidden
-        className="pointer-events-none absolute -top-20 -right-14 size-44 rounded-full bg-[radial-gradient(circle,rgba(255,77,109,0.26),transparent_70%)]"
-      />
-
-      <div className="relative flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <p className="text-[10px] font-bold tracking-[0.16em] text-[var(--color-muted)] uppercase">
-            Your pulse
-          </p>
-          <p className="mt-1 text-[13px] font-semibold">Your last seven days in chats</p>
-        </div>
+    <section
+      className="raise rise p-4"
+      style={{ "--rise-delay": "60ms" } as React.CSSProperties}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-[10.5px] font-extrabold tracking-[0.18em] uppercase">
+          Your pulse
+        </h3>
         <Link
           href="/chat"
-          className="tap flex shrink-0 items-center gap-0.5 rounded-full border border-white/10 bg-white/[0.05] py-1 pr-1.5 pl-2.5 text-[10.5px] font-bold text-[var(--color-muted)]"
+          className="tap text-accent-soft flex shrink-0 items-center gap-0.5 text-[10.5px] font-bold"
         >
           Chats <ChevronRight size={12} aria-hidden />
         </Link>
       </div>
 
-      <div className="relative mt-3.5 flex items-center justify-between px-1">
-        {pulse.week.map((day, index) => (
-          <div key={index} className="flex w-6 flex-col items-center gap-1.5">
-            <motion.span
-              initial={{ scale: 0.5, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              transition={{
-                delay: 0.04 + index * 0.035,
-                type: "spring",
-                stiffness: 400,
-                damping: 24,
-              }}
-              className={[
-                "size-2.5 rounded-full",
-                day.active
-                  ? "accent-gradient shadow-[0_0_10px_rgba(255,77,109,0.55)]"
-                  : "bg-white/10",
-              ].join(" ")}
-            />
-            <span
-              className={[
-                "text-[9px] font-semibold",
-                day.active ? "text-white/70" : "text-[var(--color-disabled)]",
-              ].join(" ")}
-            >
-              {day.day}
-            </span>
-          </div>
-        ))}
-      </div>
-
-      <dl className="relative mt-4 grid grid-cols-3 divide-x divide-white/[0.07] rounded-2xl border border-white/[0.07] bg-black/25 py-2.5">
-        {[
-          { label: "New matches", value: String(pulse.newMatches) },
-          { label: "Messages sent", value: String(pulse.sent) },
-          { label: "Typical reply", value: reply },
-        ].map((stat) => (
+      <dl className="mt-3.5 grid grid-cols-3">
+        {stats.map((stat, index) => (
           <div
             key={stat.label}
-            className="flex flex-col-reverse items-center gap-0.5 px-1"
+            className={[
+              "flex flex-col items-center gap-1.5 px-1 text-center",
+              index > 0
+                ? "border-l border-[color-mix(in_oklab,var(--color-line)_70%,transparent)]"
+                : "",
+            ].join(" ")}
           >
-            <dt className="text-[9px] font-semibold tracking-[0.04em] text-[var(--color-disabled)] uppercase">
+            <dd className="text-[30px] leading-none font-extrabold text-[var(--color-ink)] tabular-nums">
+              {stat.count !== undefined ? <CountUp value={stat.count} /> : stat.value}
+            </dd>
+            <dt className="text-muted text-[9px] leading-tight font-bold tracking-[0.1em] uppercase">
               {stat.label}
             </dt>
-            <dd className="text-[16px] leading-tight font-extrabold tabular-nums">
-              {stat.value}
-            </dd>
           </div>
         ))}
       </dl>
 
-      <p className="relative mt-2.5 px-0.5 text-[11px] leading-snug text-[var(--color-muted)]">
-        {caption}
-      </p>
+      <div className="mt-4 border-t border-[color-mix(in_oklab,var(--color-line)_60%,transparent)] pt-3">
+        <p className="text-muted text-[9.5px] font-extrabold tracking-[0.16em] uppercase">
+          Activity week
+        </p>
+        <div className="mt-2.5 flex items-end justify-between px-0.5">
+          {pulse.week.map((day, index) => {
+            const isToday = index === todayIndex;
+            return (
+              <div key={index} className="flex w-6 flex-col items-center gap-1.5">
+                <span
+                  aria-hidden
+                  className={[
+                    "rounded-full",
+                    isToday && day.active
+                      ? "pulse-today bg-accent size-3"
+                      : isToday
+                        ? "size-3 bg-[color-mix(in_oklab,var(--color-accent)_30%,transparent)] ring-1 ring-[color-mix(in_oklab,var(--color-accent)_60%,transparent)]"
+                        : day.active
+                          ? "size-2.5 bg-[color-mix(in_oklab,var(--color-accent)_45%,transparent)]"
+                          : "bg-track size-2.5",
+                  ].join(" ")}
+                />
+                <span
+                  className={[
+                    "text-[9.5px] font-semibold",
+                    isToday
+                      ? "text-accent-soft"
+                      : day.active
+                        ? "text-[color-mix(in_oklab,var(--color-ink)_80%,transparent)]"
+                        : "text-disabled",
+                  ].join(" ")}
+                >
+                  {day.day}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <p className="text-muted mt-3 text-[11px] leading-snug">{caption}</p>
     </section>
   );
 }
 
+/**
+ * A number that counts up once. The final value is what the server renders, so
+ * reduced motion (and no JavaScript at all) shows the real figure immediately.
+ */
+function CountUp({ value, duration = 520 }: { value: number; duration?: number }) {
+  const [shown, setShown] = useState(value);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    // No count-up where nobody can see it: reduced motion, or a background
+    // tab whose frames are throttled anyway.
+    if (
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches ||
+      document.visibilityState === "hidden"
+    ) {
+      setShown(value);
+      return;
+    }
+    let frame = 0;
+    const start = performance.now();
+    setShown(0);
+    const tick = (now: number) => {
+      const progress = Math.min(1, (now - start) / duration);
+      setShown(Math.round(value * (1 - Math.pow(1 - progress, 3))));
+      if (progress < 1) frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [value, duration]);
+
+  return <>{shown}</>;
+}
+
 const inputClass =
-  "h-12 w-full rounded-2xl border border-white/10 bg-white/5 px-4 text-[14.5px] text-ink placeholder:text-[var(--color-disabled)] focus:border-[var(--color-accent)]/60 focus:outline-none";
+  "h-12 w-full rounded-2xl border border-[var(--color-line)] bg-[color-mix(in_oklab,var(--color-raised)_45%,transparent)] px-4 text-[14.5px] text-ink placeholder:text-[var(--color-disabled)] focus:border-[var(--color-accent)]/60 focus:outline-none";
 
 const textareaClass =
-  "w-full resize-none rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-[14.5px] leading-relaxed text-ink placeholder:text-[var(--color-disabled)] focus:border-[var(--color-accent)]/60 focus:outline-none";
+  "w-full resize-none rounded-2xl border border-[var(--color-line)] bg-[color-mix(in_oklab,var(--color-raised)_45%,transparent)] px-4 py-3 text-[14.5px] leading-relaxed text-ink placeholder:text-[var(--color-disabled)] focus:border-[var(--color-accent)]/60 focus:outline-none";

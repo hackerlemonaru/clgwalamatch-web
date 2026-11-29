@@ -9,16 +9,16 @@
   glass cards, and a single accent used sparingly. Everything else is neutral.
 */
 @theme {
-  /* Rose-tinted neutrals instead of blue-grey: on a dark screen the surfaces
-     read warmer next to the coral accent, which is what made the old stack look
-     washed out and a little grey. */
-  --color-canvas: #0b0a0d;
-  --color-surface: #17141b;
-  --color-raised: #221c29;
-  --color-line: #332a3a;
-  --color-ink: #f7f5f8;
-  --color-muted: #a79fae;
-  --color-disabled: #6b6373;
+  /* Warm charcoal instead of blue-grey. Every neutral carries a little brown,
+     so the coral accent reads as light on a body rather than neon on glass;
+     nothing in the stack goes blue. */
+  --color-canvas: #141010;
+  --color-surface: #1f1919;
+  --color-raised: #28201f;
+  --color-line: #3a2e2c;
+  --color-ink: #f5efe9;
+  --color-muted: #b0a096;
+  --color-disabled: #7d6d64;
   --color-accent: #ff4d6d;
   --color-accent-soft: #ff8fa3;
   --color-accent-deep: #d62f52;
@@ -26,9 +26,19 @@
      surfaces from reading flat. */
   --color-ember: #ffb36b;
   --color-plum: #2a1622;
+  /* The empty track behind the profile-strength fill. */
+  --color-track: #2c2422;
   --color-success: #2ecc8f;
   --color-warning: #f5a524;
   --color-danger: #ff5a5a;
+
+  /* The one gradient allowed to represent "strength / warmth": accent into
+     ember, composed from the tokens so a rebrand moves both ends. */
+  --gradient-accent: linear-gradient(
+    135deg,
+    var(--color-accent) 0%,
+    var(--color-ember) 100%
+  );
 
   --radius-card: 20px;
   --radius-sheet: 28px;
@@ -150,10 +160,10 @@
     z-index: -1;
     pointer-events: none;
     background:
-      radial-gradient(60% 40% at 12% 0%, rgba(255, 77, 109, 0.2), transparent 70%),
-      radial-gradient(55% 45% at 92% 8%, rgba(160, 96, 255, 0.16), transparent 72%),
+      radial-gradient(60% 40% at 12% 0%, rgba(255, 77, 109, 0.18), transparent 70%),
+      radial-gradient(55% 45% at 92% 8%, rgba(255, 150, 96, 0.13), transparent 72%),
       radial-gradient(45% 35% at 80% 92%, rgba(255, 179, 107, 0.1), transparent 70%),
-      radial-gradient(70% 50% at 50% 108%, rgba(255, 77, 109, 0.1), transparent 70%);
+      radial-gradient(70% 50% at 50% 108%, rgba(214, 47, 82, 0.12), transparent 70%);
   }
 }
 
@@ -188,7 +198,7 @@
   /* Frosted layer used by the tab bar, headers and sheets. The inset ring is
      what sells the "glass edge" — a 1px highlight inside the border. */
   .glass {
-    background-color: color-mix(in oklab, #14161b 68%, transparent);
+    background-color: color-mix(in oklab, var(--color-raised) 62%, transparent);
     backdrop-filter: blur(22px) saturate(160%);
     -webkit-backdrop-filter: blur(22px) saturate(160%);
     box-shadow:
@@ -197,15 +207,15 @@
   }
 
   .glass-strong {
-    background-color: color-mix(in oklab, #101216 86%, transparent);
+    background-color: color-mix(in oklab, var(--color-surface) 92%, transparent);
     backdrop-filter: blur(30px) saturate(170%);
     -webkit-backdrop-filter: blur(30px) saturate(170%);
     box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.09);
   }
 
   .card {
-    background-color: color-mix(in oklab, #1b1720 88%, transparent);
-    border: 1px solid color-mix(in oklab, #ffffff 8%, transparent);
+    background-color: color-mix(in oklab, var(--color-surface) 92%, transparent);
+    border: 1px solid color-mix(in oklab, var(--color-line) 60%, transparent);
     border-radius: var(--radius-card);
     box-shadow:
       inset 0 1px 0 0 rgba(255, 255, 255, 0.05),
@@ -252,6 +262,143 @@
       radial-gradient(120% 90% at 15% -10%, rgba(255, 77, 109, 0.55), transparent 60%),
       radial-gradient(90% 80% at 92% 0%, rgba(255, 179, 107, 0.32), transparent 65%),
       linear-gradient(160deg, #2a1622 0%, #191119 55%, #17141b 100%);
+  }
+}
+
+@layer components {
+  /*
+    A physically raised surface, not a glass panel: a warm vertical gradient, a
+    1px hairline of light along the top edge, a contact shadow and a long soft
+    throw. Used for the profile's own cards and for tappable pills; never as
+    the background of a whole screen.
+  */
+  .raise {
+    border: 1px solid color-mix(in oklab, var(--color-line) 55%, transparent);
+    border-radius: var(--radius-card);
+    background: linear-gradient(
+      180deg,
+      color-mix(in oklab, var(--color-raised) 55%, transparent) 0%,
+      var(--color-surface) 100%
+    );
+    box-shadow:
+      inset 0 1px 0 rgba(255, 240, 225, 0.07),
+      0 1px 2px rgba(0, 0, 0, 0.5),
+      0 16px 40px rgba(0, 0, 0, 0.38);
+  }
+
+  .raise-press {
+    transition:
+      transform 140ms var(--ease-spring),
+      box-shadow 140ms var(--ease-spring);
+  }
+
+  .raise-press:active {
+    transform: translateY(1px) scale(0.98);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 240, 225, 0.05),
+      0 1px 1px rgba(0, 0, 0, 0.5),
+      0 6px 18px rgba(0, 0, 0, 0.35);
+  }
+
+  /*
+    Profile strength. The fill's final width is always set inline via --value,
+    so reduced motion renders the finished bar with no animation at all; the
+    mount animation and the shimmer only exist when motion is welcome.
+  */
+  .strength-track {
+    height: 11px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: var(--color-track);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.55);
+  }
+
+  .strength-fill {
+    position: relative;
+    display: block;
+    width: var(--value, 0%);
+    height: 100%;
+    border-radius: 999px;
+    overflow: hidden;
+    background-image: linear-gradient(
+      90deg,
+      var(--color-accent) 0%,
+      var(--color-ember) 100%
+    );
+    box-shadow: 0 0 8px color-mix(in oklab, var(--color-accent) 50%, transparent);
+  }
+
+  .strength-shine {
+    position: absolute;
+    inset: 0;
+    width: 25%;
+    opacity: 0.35;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      rgba(255, 250, 245, 0.6) 50%,
+      transparent 100%
+    );
+    transform: translateX(-120%);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .strength-fill {
+    animation: strength-fill 900ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .strength-shine {
+    animation: strength-shine 2.8s linear 900ms infinite;
+  }
+
+  /* Today's dot, breathing. Box-shadow only: no layout, no repaint of the card. */
+  .pulse-today {
+    animation: dot-glow 2.4s ease-in-out infinite;
+  }
+
+  .rise {
+    animation: rise 500ms var(--ease-spring) both;
+    animation-delay: var(--rise-delay, 0ms);
+  }
+}
+
+@keyframes strength-fill {
+  from {
+    width: 0;
+  }
+  to {
+    width: var(--value, 100%);
+  }
+}
+
+@keyframes strength-shine {
+  from {
+    transform: translateX(-120%);
+  }
+  to {
+    transform: translateX(520%);
+  }
+}
+
+@keyframes dot-glow {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in oklab, var(--color-accent) 45%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 18px 2px color-mix(in oklab, var(--color-accent) 55%, transparent);
+  }
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
   }
 }
 

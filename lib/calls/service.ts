@@ -235,9 +235,9 @@ export async function startCall(
 }
 
 /**
- * Current state of one call. When the project carrying it stops answering,
- * this moves the call to the next live one and returns fresh coordinates, so
- * both sides reconnect to the same room name on the other host.
+ * Current state of one call. A ring that is still unanswered follows the next
+ * healthy project, because nobody has media yet; an active call whose project
+ * has stopped answering is ended, never migrated mid-sentence.
  */
 export async function readCall(callId: string, userId: string): Promise<CallView | null> {
   // A malformed id would otherwise reach Postgres as a uuid cast error.
@@ -279,6 +279,20 @@ export async function readCall(callId: string, userId: string): Promise<CallView
   // record the move) only when it has genuinely stopped responding.
   const current = callProviders().find((entry) => entry.id === row.providerId) ?? null;
   const currentOk = current ? await providerHealthy(current) : false;
+
+  // A ring has no media yet, so it can move to the spare project and both
+  // people simply connect elsewhere. A live call cannot: moving it tears down
+  // audio and video that are already flowing. When the project carrying an
+  // active call stops answering (a spent key, a paused project), end the call
+  // honestly instead of pretending it survived.
+  if (row.status === "active" && !currentOk) {
+    await getDb()
+      .update(calls)
+      .set({ status: "ended", endedAt: new Date() })
+      .where(and(eq(calls.id, row.id), eq(calls.status, "active")));
+    return { ...base, status: "ended", url: null, token: null, provider: null };
+  }
+
   const provider = currentOk ? current : await pickProvider(row.providerId);
   if (!provider) return { ...base, url: null, token: null, provider: null };
 

@@ -27,9 +27,9 @@ function mmss(seconds: number) {
  *
  * LiveKit carries the media; this component owns only what the user sees and
  * the two things that can go wrong on a phone: a refused microphone and a
- * project that stops answering. On the second, the status poll hands back
- * different connection coordinates and the component reconnects to the next
- * LiveKit project without the call dropping out of the two people's view.
+ * project that stops answering. A ring that cannot connect once may retry on
+ * the spare project; anything after that is a dropped line, and the call is
+ * cut rather than left pretending to be live.
  */
 export function CallScreen({
   call,
@@ -105,6 +105,10 @@ export function CallScreen({
     room.on(RoomEvent.ParticipantDisconnected, () => {
       if (!endedRef.current) leave("The other person left the call.");
     });
+    // The line itself died (project paused, key spent, network gone). Cut it.
+    room.on(RoomEvent.Disconnected, () => {
+      if (!endedRef.current) leave("The call dropped.");
+    });
 
     const start = async () => {
       try {
@@ -129,14 +133,42 @@ export function CallScreen({
         const name = (error as DOMException)?.name;
         if (name === "NotAllowedError" || name === "PermissionDeniedError") {
           setProblem("Microphone is blocked. Allow it for this site, then start again.");
-        } else {
-          setProblem("Couldn’t connect the call. Retrying on the backup line…");
-          // One retry with fresh coordinates; the API moves the call to the
-          // next healthy project if this one is down.
-          await fetch(`/api/calls/${call.id}`).catch(() => undefined);
-          setAttempt((value) => value + 1);
+          setPhase("failed");
+          return;
         }
-        setPhase("failed");
+
+        // Ask the server what this call looks like now. While it is still
+        // ringing the API may move it to the spare project; if it has been
+        // ended (or there is nowhere left to go) the call simply stops.
+        const response = await fetch(`/api/calls/${call.id}`, {
+          cache: "no-store",
+        }).catch(() => null);
+        const payload = response?.ok
+          ? ((await response.json()) as { data?: CallViewData }).data
+          : null;
+
+        if (
+          !payload ||
+          payload.status === "ended" ||
+          payload.status === "declined" ||
+          payload.status === "missed"
+        ) {
+          setProblem("The line dropped. Ending the call.");
+          void hangUp();
+          return;
+        }
+
+        if (payload.url && payload.token && payload.url !== urlRef.current) {
+          setProblem("Reconnecting on the backup line…");
+          setSwitching(true);
+          setAttempt((value) => value + 1);
+          setMedia({ url: payload.url, token: payload.token });
+          return;
+        }
+
+        setProblem("Couldn’t connect the call. Try again in a minute.");
+        void hangUp();
+        return;
       }
     };
     void start();
@@ -146,7 +178,7 @@ export function CallScreen({
       room.removeAllListeners();
       void room.disconnect();
     };
-  }, [call.id, call.kind, media.url, media.token, attempt, leave]);
+  }, [call.id, call.kind, media.url, media.token, attempt, leave, hangUp]);
 
   /* Ring / answered state and provider moves. */
   useEffect(() => {

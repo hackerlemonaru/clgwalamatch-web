@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Same value as the canvas token in app/globals.css. "--" is illegal
-         inside an XML comment, which is what broke the APK build. -->
+    <!-- Same value as the canvas token in app/globals.css. Two hyphens in a row
+         are illegal inside an XML comment, which is what broke this build. -->
     <color name="canvas">#121212</color>
 </resources>

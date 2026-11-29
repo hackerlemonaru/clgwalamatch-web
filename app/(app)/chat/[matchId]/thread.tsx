@@ -29,6 +29,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CallScreen, type CallViewData } from "@/components/app/call-screen";
 import { MessageInfo, MessageMenu, type MenuItem } from "@/components/app/message-menu";
 import { SafetySheet } from "@/components/app/safety-sheet";
 import { Sheet } from "@/components/ui/sheet";
@@ -136,7 +137,8 @@ export function Thread({
   const [infoTarget, setInfoTarget] = useState<Message | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [safetyOpen, setSafetyOpen] = useState(false);
-  const [callOpen, setCallOpen] = useState(false);
+  const [call, setCall] = useState<CallViewData | null>(null);
+  const [callBusy, setCallBusy] = useState<null | "voice" | "video">(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [hidden, setHidden] = useState(false);
@@ -468,6 +470,33 @@ export function Thread({
     router.replace("/chat");
   }
 
+  /** Starts a call and hands the room straight to the full-screen screen. */
+  async function startCall(kind: "voice" | "video") {
+    if (callBusy) return;
+    setCallBusy(kind);
+    try {
+      const response = await fetch("/api/calls", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ matchId, kind }),
+      });
+      const payload = (await response.json()) as {
+        ok: boolean;
+        data?: CallViewData;
+        message?: string;
+      };
+      if (!payload.ok || !payload.data) {
+        setNotice(payload.message ?? "Couldn’t start the call.");
+        return;
+      }
+      setCall(payload.data);
+    } catch {
+      setNotice("Couldn’t start the call. Check your connection.");
+    } finally {
+      setCallBusy(null);
+    }
+  }
+
   async function toggleMute() {
     const next = !muted;
     setMuted(next);
@@ -695,17 +724,19 @@ export function Thread({
         </div>
         <button
           type="button"
-          onClick={() => setCallOpen(true)}
+          onClick={() => void startCall("voice")}
+          disabled={callBusy !== null}
           aria-label="Voice call"
-          className="text-muted grid size-9 place-items-center rounded-full"
+          className="text-muted grid size-9 place-items-center rounded-full disabled:opacity-40"
         >
           <Phone size={18} aria-hidden />
         </button>
         <button
           type="button"
-          onClick={() => setCallOpen(true)}
+          onClick={() => void startCall("video")}
+          disabled={callBusy !== null}
           aria-label="Video call"
-          className="text-muted grid size-9 place-items-center rounded-full"
+          className="text-muted grid size-9 place-items-center rounded-full disabled:opacity-40"
         >
           <Video size={18} aria-hidden />
         </button>
@@ -1064,27 +1095,7 @@ export function Thread({
       </Sheet>
 
       {/* Calls */}
-      <Sheet open={callOpen} onClose={() => setCallOpen(false)} title="Call">
-        <div className="flex flex-col gap-2 pb-2">
-          <p className="text-muted text-[12.5px] leading-relaxed">
-            Call {firstName(partner.name)} without leaving the chat.
-          </p>
-          <div className="flex items-center gap-2 rounded-2xl border border-white/8 bg-white/4 px-3 py-2.5 text-[12px]">
-            <Phone size={15} className="text-accent" aria-hidden />
-            <span className="flex-1">Voice call</span>
-            <span className="text-disabled text-[10px] font-bold uppercase">Soon</span>
-          </div>
-          <div className="flex items-center gap-2 rounded-2xl border border-white/8 bg-white/4 px-3 py-2.5 text-[12px]">
-            <Video size={15} className="text-accent" aria-hidden />
-            <span className="flex-1">Video call</span>
-            <span className="text-disabled text-[10px] font-bold uppercase">Soon</span>
-          </div>
-          <p className="text-disabled text-[10.5px] leading-relaxed">
-            Calling ships as soon as a voice provider key is added to this deployment.
-            Everything else here — voice notes, photos, receipts — works now.
-          </p>
-        </div>
-      </Sheet>
+      {call ? <CallScreen call={call} onClose={() => setCall(null)} /> : null}
 
       <SafetySheet
         open={safetyOpen}

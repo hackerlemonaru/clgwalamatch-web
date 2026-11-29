@@ -1,3 +1,4 @@
+import { CallRinger } from "@/components/app/call-ringer";
 import { SafetyBeacon } from "@/components/app/safety-beacon";
 import { TabBar } from "@/components/app/tab-bar";
 import { requireEligibleUser } from "@/lib/auth/session";
@@ -14,6 +15,8 @@ export default async function AppLayout({ children }: { children: React.ReactNod
       <main className="pb-tabbar flex flex-1 flex-col">{children}</main>
       <TabBar />
       <SafetyBeacon />
+      {/* A call must reach you anywhere in the app, not only inside its chat. */}
+      <CallRinger />
     </>
   );
 }

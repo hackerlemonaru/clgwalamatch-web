@@ -689,6 +689,53 @@ export const samacharAuditLog = pgTable(
   (t) => [index("samachar_audit_log_created_idx").on(sql`${t.createdAt} desc`)],
 );
 
+/**
+ * A voice or video call between two matched people.
+ *
+ * The row is the signalling channel: the caller writes `ringing`, the callee
+ * answers (`active`) or declines, and either side ends it. Media never touches
+ * this table — LiveKit carries it. `providerId` + `providerUrl` are stored so a
+ * call can be re-issued on the other LiveKit project when the one carrying it
+ * stops answering (see lib/calls/providers.ts).
+ */
+export const calls = pgTable(
+  "calls",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    matchId: uuid("match_id")
+      .notNull()
+      .references(() => matches.id, { onDelete: "cascade" }),
+    callerId: text("caller_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    calleeId: text("callee_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    /** voice | video */
+    kind: text("kind").notNull().default("voice"),
+    /** ringing | active | declined | ended | missed */
+    status: text("status").notNull().default("ringing"),
+    /** Which LiveKit project carries this call, and where it connects. */
+    providerId: text("provider_id").notNull(),
+    providerUrl: text("provider_url").notNull(),
+    room: text("room").notNull(),
+    /** Set when the provider has to be swapped mid-call. */
+    switchedAt: timestamp("switched_at", { withTimezone: true }),
+    answeredAt: timestamp("answered_at", { withTimezone: true }),
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check("calls_kind_check", sql`${t.kind} in ('voice','video')`),
+    check(
+      "calls_status_check",
+      sql`${t.status} in ('ringing','active','declined','ended','missed')`,
+    ),
+    index("calls_match_created_idx").on(t.matchId, sql`${t.createdAt} desc`),
+    index("calls_callee_status_idx").on(t.calleeId, t.status, sql`${t.createdAt} desc`),
+  ],
+);
+
 export type User = typeof users.$inferSelect;
 export type Event = typeof events.$inferSelect;
 export type EventMember = typeof eventMembers.$inferSelect;
@@ -702,3 +749,4 @@ export type AnonThread = typeof anonThreads.$inferSelect;
 export type AnonMessage = typeof anonMessages.$inferSelect;
 export type Photo = typeof photos.$inferSelect;
 export type SamacharPost = typeof samacharPosts.$inferSelect;
+export type Call = typeof calls.$inferSelect;

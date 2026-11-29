@@ -11,6 +11,21 @@ const serverSchema = z.object({
   BETTER_AUTH_SECRET: z.string().min(16).optional(),
   GOOGLE_CLIENT_ID: z.string().min(1).optional(),
   GOOGLE_CLIENT_SECRET: z.string().min(1).optional(),
+
+  /**
+   * Calls. LIVEKIT_* is the first project, _2 the spare, _3 a third if one is
+   * ever added. Every complete triple is a provider; the app probes them in
+   * order and moves a call to the next one that answers (see lib/calls).
+   */
+  LIVEKIT_URL: z.string().min(1).optional(),
+  LIVEKIT_API_KEY: z.string().min(1).optional(),
+  LIVEKIT_API_SECRET: z.string().min(1).optional(),
+  LIVEKIT_URL_2: z.string().min(1).optional(),
+  LIVEKIT_API_KEY_2: z.string().min(1).optional(),
+  LIVEKIT_API_SECRET_2: z.string().min(1).optional(),
+  LIVEKIT_URL_3: z.string().min(1).optional(),
+  LIVEKIT_API_KEY_3: z.string().min(1).optional(),
+  LIVEKIT_API_SECRET_3: z.string().min(1).optional(),
   LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
 
   // Storage. All four are required before uploads are offered in the UI.

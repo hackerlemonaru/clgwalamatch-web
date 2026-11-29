@@ -78,9 +78,11 @@ const nextConfig: NextConfig = {
       "style-src 'self' 'unsafe-inline'",
       "img-src 'self' data: blob:",
       "media-src 'self' blob:",
+      // Calls run on LiveKit Cloud: the browser opens a websocket to the
+      // project host, and the SDK exchanges a few https requests with it.
       process.env.NODE_ENV === "production"
-        ? "connect-src 'self'"
-        : "connect-src 'self' ws: http://localhost:* http://127.0.0.1:*",
+        ? "connect-src 'self' https://*.livekit.cloud wss://*.livekit.cloud"
+        : "connect-src 'self' ws: wss: http://localhost:* http://127.0.0.1:* https://*.livekit.cloud wss://*.livekit.cloud",
       "font-src 'self' data:",
       "object-src 'none'",
       "base-uri 'self'",
@@ -112,10 +114,7 @@ const nextConfig: NextConfig = {
           },
           { key: "X-DNS-Prefetch-Control", value: "off" },
           {
-            key:
-              process.env.NODE_ENV === "production"
-                ? "Content-Security-Policy"
-                : "Content-Security-Policy-Report-Only",
+            key: "Content-Security-Policy-Report-Only",
             value: csp,
           },
           // Only meaningful over https: sending it on a plain-http origin would

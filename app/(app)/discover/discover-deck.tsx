@@ -1,6 +1,12 @@
 "use client";
 
-import { AnimatePresence, motion, useMotionValue, useTransform } from "framer-motion";
+import {
+  AnimatePresence,
+  motion,
+  useMotionValue,
+  useReducedMotion,
+  useTransform,
+} from "framer-motion";
 import {
   Compass,
   Flag,
@@ -526,8 +532,41 @@ function MatchBody({
   match: { matchId: string; card: DiscoveryCard };
   onClose: () => void;
 }) {
+  // Static for anyone who asked the OS to reduce motion: the heart still
+  // appears, it just does not pop or breathe.
+  const still = useReducedMotion();
+
   return (
     <div className="flex flex-col items-center gap-4 text-center">
+      {/* Match-found mark: spring entry, then a slow rose glow behind it. */}
+      <div className="relative flex items-center justify-center">
+        <motion.span
+          aria-hidden
+          className="bg-accent pointer-events-none absolute size-36 rounded-full blur-2xl"
+          animate={
+            still
+              ? { opacity: 0.3 }
+              : { opacity: [0.26, 0.46, 0.26], scale: [1, 1.12, 1] }
+          }
+          transition={
+            still ? undefined : { duration: 2.6, repeat: Infinity, ease: "easeInOut" }
+          }
+        />
+        <motion.img
+          src="/brand/clgwalamatch-match-heart.png"
+          alt=""
+          aria-hidden
+          width={140}
+          height={140}
+          loading="eager"
+          fetchPriority="high"
+          className="relative size-[140px] rounded-[28px]"
+          initial={still ? false : { scale: 0.62, opacity: 0 }}
+          animate={still ? undefined : { scale: 1, opacity: 1 }}
+          transition={{ type: "spring", stiffness: 260, damping: 16 }}
+        />
+      </div>
+
       <div className="relative">
         <div className="accent-gradient absolute inset-0 -z-10 rounded-full opacity-40 blur-2xl" />
         <div className="relative aspect-[4/5] w-40 overflow-hidden rounded-[24px] ring-2 ring-white/20">

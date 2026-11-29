@@ -1,15 +1,18 @@
-import { ArrowUpRight, CalendarDays, MapPin, Plus, Sparkles, Video } from "lucide-react";
+import {
+  ArrowUpRight,
+  CalendarDays,
+  MapPin,
+  Plus,
+  Sparkles,
+  Ticket,
+  Video,
+} from "lucide-react";
 import Image from "next/image";
 import Link from "next/link";
 import type { Metadata } from "next";
 import { requireEligibleUser } from "@/lib/auth/session";
-import {
-  EVENT_KINDS,
-  eventKind,
-  eventWhen,
-  lookingForLabel,
-  seatsLabel,
-} from "@/lib/events/meta";
+import { EventCard } from "@/components/app/event-card";
+import { EVENT_KINDS, eventKind, eventWhen, seatsLabel } from "@/lib/events/meta";
 import { listEvents, type EventSummary } from "@/lib/events/queries";
 
 export const metadata: Metadata = { title: "Events" };
@@ -71,12 +74,23 @@ export default async function EventsPage({
               : "Hackathons, fests and plans that need one more person."}
           </p>
         </div>
-        <Link
-          href="/events/new"
-          className="accent-gradient text-canvas tap mt-1 flex h-10 items-center gap-1.5 rounded-full px-4 text-sm font-bold shadow-[0_8px_24px_-8px_rgba(255,77,109,0.9)]"
-        >
-          <Plus size={16} strokeWidth={2.5} aria-hidden /> Post
-        </Link>
+        {/* Two ways in, side by side: your own list, and a new post. Both live
+            in the header so neither hides behind a filter chip. */}
+        <div className="mt-1 flex shrink-0 items-center gap-2">
+          <Link
+            href="/events/mine"
+            className="tap text-ink flex h-10 items-center gap-1.5 rounded-full border border-white/10 bg-white/6 px-3.5 text-[13px] font-semibold backdrop-blur active:bg-white/10"
+          >
+            <Ticket size={15} strokeWidth={2.2} aria-hidden /> My events
+          </Link>
+          <Link
+            href="/events/new"
+            aria-label="Post an event"
+            className="accent-gradient text-canvas tap flex h-10 items-center gap-1.5 rounded-full px-4 text-sm font-bold shadow-[0_8px_24px_-8px_rgba(255,77,109,0.9)]"
+          >
+            <Plus size={16} strokeWidth={2.5} aria-hidden /> Post
+          </Link>
+        </div>
       </header>
 
       <ul className="no-scrollbar -mx-4 flex snap-x gap-2.5 overflow-x-auto px-4 pb-1">
@@ -109,9 +123,6 @@ export default async function EventsPage({
       <div className="no-scrollbar -mx-4 flex gap-2 overflow-x-auto px-4">
         <Chip href="/events" active={!activeKind && !onlyMine}>
           All
-        </Chip>
-        <Chip href="/events?scope=mine" active={onlyMine}>
-          Mine
         </Chip>
         {EVENT_KINDS.map((entry) => (
           <Chip
@@ -229,116 +240,6 @@ function FeaturedBanner({ event }: { event: EventSummary }) {
             </span>
           </div>
         </div>
-      </div>
-    </Link>
-  );
-}
-
-function EventCard({ event }: { event: EventSummary }) {
-  const meta = eventKind(event.kind);
-  const start = event.startsAt;
-
-  return (
-    <Link
-      href={`/events/${event.id}`}
-      className="card tap block overflow-hidden active:scale-[0.99]"
-    >
-      {event.banner ? (
-        <div className="relative h-[124px]">
-          <Image src={event.banner} alt="" fill sizes="430px" className="object-cover" />
-          <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent" />
-          <div className="absolute inset-x-3 top-2.5 flex items-center gap-1.5">
-            <span className="rounded-full bg-black/45 px-2 py-0.5 text-[9px] font-bold tracking-wide text-white uppercase backdrop-blur">
-              {meta.label}
-            </span>
-            {event.joined ? (
-              <span className="ml-auto rounded-full bg-white px-2 py-0.5 text-[9px] font-bold text-black">
-                {event.isMine ? "Hosting" : "Going"}
-              </span>
-            ) : null}
-          </div>
-          <p className="absolute inset-x-3 bottom-2 text-[13px] font-bold text-white">
-            {eventWhen(start)}
-          </p>
-        </div>
-      ) : null}
-
-      <div className="flex gap-3 p-3.5">
-        {/* Calendar tile: the date is the first thing anyone scans for. */}
-        <div
-          className={`relative flex size-[52px] shrink-0 flex-col items-center justify-center overflow-hidden rounded-[16px] bg-gradient-to-br ${meta.gradient} text-white`}
-        >
-          <span className="text-[9px] font-bold tracking-[0.1em] uppercase opacity-90">
-            {start.toLocaleDateString("en-IN", { month: "short" })}
-          </span>
-          <span className="text-[19px] leading-none font-extrabold">
-            {start.getDate()}
-          </span>
-          {event.banner ? null : (
-            <span
-              aria-hidden
-              className="absolute -right-1 -bottom-2 text-[26px] opacity-30"
-            >
-              {meta.emoji}
-            </span>
-          )}
-        </div>
-
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
-            <span className="text-accent text-[10.5px] font-bold tracking-wide uppercase">
-              {eventWhen(start)}
-            </span>
-            {event.lookingFor !== "anyone" ? (
-              <span className="text-accent bg-accent/12 ml-auto shrink-0 rounded-full px-2 py-0.5 text-[9px] font-bold">
-                {lookingForLabel(event.lookingFor)}
-              </span>
-            ) : null}
-          </div>
-          <h2 className="mt-0.5 line-clamp-2 text-[15px] leading-snug font-extrabold">
-            {event.title}
-          </h2>
-          <p className="text-muted mt-1 flex items-center gap-2 text-[10.5px]">
-            <span className="flex min-w-0 items-center gap-1">
-              <MapPin size={10} aria-hidden />
-              <span className="truncate">
-                {event.mode === "online"
-                  ? "Online"
-                  : [event.venue, event.city].filter(Boolean).join(", ") || "Campus"}
-              </span>
-            </span>
-            <span className="shrink-0 font-semibold">
-              {seatsLabel(event.capacity, event.going)}
-            </span>
-            {event.joined ? (
-              <span className="text-success shrink-0 font-bold">
-                {event.isMine ? "Hosting" : "Going"}
-              </span>
-            ) : null}
-          </p>
-        </div>
-      </div>
-
-      <div className="flex items-center gap-2 border-t border-white/6 px-3.5 py-2.5">
-        <span className="relative size-6 shrink-0 overflow-hidden rounded-full bg-[var(--color-raised)]">
-          {event.host.photo ? (
-            <Image
-              src={event.host.photo}
-              alt={event.host.name}
-              fill
-              sizes="24px"
-              className="object-cover"
-            />
-          ) : null}
-        </span>
-        <span className="text-muted min-w-0 flex-1 truncate text-[10.5px]">
-          by {event.host.name}
-          {event.venue ? ` · ${event.venue}` : ""}
-        </span>
-        <span className="text-disabled flex shrink-0 items-center gap-1 text-[10px] font-semibold">
-          Open
-          <ArrowUpRight size={11} aria-hidden />
-        </span>
       </div>
     </Link>
   );

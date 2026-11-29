@@ -1,3 +1,4 @@
+import { cache } from "react";
 import { and, asc, eq, gte, sql } from "drizzle-orm";
 import { getDb } from "@/lib/db";
 import { colleges, eventMembers, events, users } from "@/lib/db/schema";
@@ -133,7 +134,14 @@ function audienceFor(viewerId: string) {
 
 export async function listEvents(
   viewerId: string,
-  options: { kind?: string; mine?: boolean } = {},
+  options: {
+    kind?: string;
+    mine?: boolean;
+    /** Only events this person created. */
+    hosted?: boolean;
+    /** Only events they joined as a guest — hosting has its own list. */
+    attending?: boolean;
+  } = {},
 ): Promise<EventSummary[]> {
   const rows = await getDb()
     .select(columns(viewerId))
@@ -151,6 +159,15 @@ export async function listEvents(
               where em.event_id = ${events.id} and em.user_id = ${viewerId}
             )`
           : undefined,
+        options.hosted ? eq(events.hostId, viewerId) : undefined,
+        options.attending
+          ? sql`exists (
+              select 1 from event_members em
+              where em.event_id = ${events.id}
+                and em.user_id = ${viewerId}
+                and ${events.hostId} <> ${viewerId}
+            )`
+          : undefined,
       ),
     )
     .orderBy(asc(events.startsAt))
@@ -159,34 +176,41 @@ export async function listEvents(
   return rows.map((row) => shape(row, viewerId));
 }
 
-export async function getEvent(
-  id: string,
-  viewerId: string,
-): Promise<{ event: EventSummary; attendees: EventAttendee[] } | null> {
-  const [row] = await getDb()
-    .select(columns(viewerId))
-    .from(events)
-    .innerJoin(users, eq(users.id, events.hostId))
-    .where(and(eq(events.id, id), audienceFor(viewerId)))
-    .limit(1);
+export const getEvent = cache(
+  async (
+    id: string,
+    viewerId: string,
+  ): Promise<{ event: EventSummary; attendees: EventAttendee[] } | null> => {
+    // The event row and its guest list do not depend on each other, so they run
+    // together. React `cache` also makes generateMetadata and the page share
+    // one read instead of querying the same event twice per open.
+    const [rows, attendees] = await Promise.all([
+      getDb()
+        .select(columns(viewerId))
+        .from(events)
+        .innerJoin(users, eq(users.id, events.hostId))
+        .where(and(eq(events.id, id), audienceFor(viewerId)))
+        .limit(1),
+      getDb()
+        .select({
+          userId: users.id,
+          name: users.name,
+          photo: hostPhoto,
+          role: eventMembers.role,
+        })
+        .from(eventMembers)
+        .innerJoin(users, eq(users.id, eventMembers.userId))
+        .where(eq(eventMembers.eventId, id))
+        .orderBy(asc(eventMembers.createdAt))
+        .limit(60),
+    ]);
 
-  if (!row) return null;
+    const [row] = rows;
+    if (!row) return null;
 
-  const attendees = await getDb()
-    .select({
-      userId: users.id,
-      name: users.name,
-      photo: hostPhoto,
-      role: eventMembers.role,
-    })
-    .from(eventMembers)
-    .innerJoin(users, eq(users.id, eventMembers.userId))
-    .where(eq(eventMembers.eventId, id))
-    .orderBy(asc(eventMembers.createdAt))
-    .limit(60);
-
-  return { event: shape(row, viewerId), attendees };
-}
+    return { event: shape(row, viewerId), attendees };
+  },
+);
 
 export async function eventsForCollege(
   collegeId: number,

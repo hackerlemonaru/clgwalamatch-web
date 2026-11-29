@@ -1170,8 +1170,8 @@ export function ProfileEditor({
             <AccountRow
               icon={<Sparkles size={15} aria-hidden />}
               label="My events"
-              detail="Hosting and joining"
-              href="/events?scope=mine"
+              detail="Hosting and going"
+              href="/events/mine"
               onNavigate={() => setMoreOpen(false)}
             />
             <AccountRow

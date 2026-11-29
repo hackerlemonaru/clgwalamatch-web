@@ -24,10 +24,20 @@ export type AnonThreadView = {
   partnerId: string;
 };
 
+/**
+ * `sender` is the literal "me" or "them" — never a user id.
+ *
+ * The real UUID used to travel to the client so it could compare `sender ===
+ * meId`. That is a deanonymisation bridge: the id is actionable, and like/report
+ * accept a target id. The comparison now happens in SQL, so the wire cannot
+ * carry an identity at all.
+ */
+export type AnonSender = "me" | "them";
+
 export type AnonMessageView = {
   id: string;
   body: string;
-  sender: string;
+  sender: AnonSender;
   createdAt: Date;
 };
 
@@ -95,7 +105,7 @@ export async function getAnonThread(
     .select({
       id: anonMessages.id,
       body: anonMessages.body,
-      sender: anonMessages.sender,
+      sender: sql<AnonSender>`case when ${anonMessages.sender} = ${userId} then 'me' else 'them' end`,
       createdAt: anonMessages.createdAt,
     })
     .from(anonMessages)
@@ -143,7 +153,7 @@ export async function getAnonMessages(
     .select({
       id: anonMessages.id,
       body: anonMessages.body,
-      sender: anonMessages.sender,
+      sender: sql<AnonSender>`case when ${anonMessages.sender} = ${userId} then 'me' else 'them' end`,
       createdAt: anonMessages.createdAt,
     })
     .from(anonMessages)

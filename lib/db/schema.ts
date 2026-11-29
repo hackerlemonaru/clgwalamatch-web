@@ -3,6 +3,7 @@ import {
   boolean,
   check,
   date,
+  real,
   index,
   integer,
   jsonb,
@@ -68,6 +69,12 @@ export const users = pgTable(
       .$onUpdate(() => new Date()),
     /** DPDP soft-delete. Purged by cron; discovery excludes non-null. */
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
+    /**
+     * DPDP proof of consent: when this person ticked the signup checkbox. Null
+     * for accounts created before the checkbox existed (and for Google
+     * signups, where the notice is accepted on the next screen).
+     */
+    consentAt: timestamp("consent_at", { withTimezone: true }),
     /**
      * Seeded demo profile. Lets the owner wipe all test data with one query
      * (`pnpm db:demo:clean`) before real launch, without touching real users.
@@ -617,6 +624,56 @@ export const samacharReports = pgTable(
     ),
     index("samachar_reports_post_idx").on(t.postId),
   ],
+);
+
+/**
+ * Sign-in security log.
+ *
+ * This answers "who signed in, from roughly where, and when" for account
+ * safety and for a lawful law-enforcement request. It is NOT live tracking: we
+ * write one row per successful session, the browser may complete it once with
+ * the GPS fix taken at that moment, and we keep the newest three per person.
+ * The raw IP is never stored — only a keyed hash, so the row can be matched
+ * against an IP a lawful request gives us without becoming an IP database.
+ */
+export const loginEvents = pgTable(
+  "login_events",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    /** sha256(ip + BETTER_AUTH_SECRET). Never the raw address. */
+    ipHash: text("ip_hash").notNull(),
+    /** Precise browser GPS at sign-in, nullable; never streamed or updated later. */
+    geoLat: real("geo_lat"),
+    geoLng: real("geo_lng"),
+    geoAccuracyM: real("geo_accuracy_m"),
+    approxCity: text("approx_city"),
+    approxCountry: text("approx_country"),
+    userAgent: text("user_agent"),
+    /** Better Auth session this event belongs to; the beacon correlates on it. */
+    sessionId: text("session_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("login_events_user_created_idx").on(t.userId, sql`${t.createdAt} desc`),
+    index("login_events_created_idx").on(sql`${t.createdAt} desc`),
+  ],
+);
+
+/** Every owner visit to the safety log leaves a row. Its own table: this data
+ * is more sensitive than Samachar moderation, so the access trail is separate. */
+export const safetyAuditLog = pgTable(
+  "safety_audit_log",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    actorId: text("actor_id").references(() => users.id, { onDelete: "set null" }),
+    action: text("action").notNull(),
+    detail: text("detail"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("safety_audit_log_created_idx").on(sql`${t.createdAt} desc`)],
 );
 
 /** Every visit to the owner audit surface leaves a row. */

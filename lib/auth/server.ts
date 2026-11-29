@@ -6,6 +6,7 @@ import { evaluateDob } from "@/lib/auth/age";
 import { getDb } from "@/lib/db";
 import { accounts, sessions, users, verifications } from "@/lib/db/schema";
 import { env, googleAuthEnabled } from "@/lib/env";
+import { recordLoginEvent } from "@/lib/safety/login-events";
 
 const globalForAuth = globalThis as unknown as { __cwmAuth?: Auth };
 
@@ -70,6 +71,24 @@ function buildAuth() {
        */
       cookieCache: { enabled: true, maxAge: 60 },
     },
+    /**
+     * Better Auth's defaults are 100 requests per 10 seconds per IP and nothing
+     * path-specific — far too loose for a password endpoint, and in-memory (so
+     * a restart resets it). These rules are the ones that actually matter.
+     * A single instance is the deployment, so the memory store is honest here;
+     * swapping it for Redis is a one-line `secondaryStorage` change.
+     */
+    rateLimit: {
+      enabled: true,
+      window: 60,
+      max: 100,
+      customRules: {
+        "/sign-in/email": { window: 60, max: 10 },
+        "/sign-up/email": { window: 3600, max: 5 },
+        "/sign-in/social": { window: 60, max: 20 },
+        "/forget-password": { window: 3600, max: 5 },
+      },
+    },
     emailAndPassword: {
       enabled: true,
       minPasswordLength: 8,
@@ -109,6 +128,13 @@ function buildAuth() {
           input: false,
           returned: true,
         },
+        /** DPDP proof of consent. Never accepted from the client directly. */
+        consentAt: {
+          type: "date",
+          required: false,
+          input: false,
+          returned: false,
+        },
       },
     },
     databaseHooks: {
@@ -123,6 +149,22 @@ function buildAuth() {
             const raw = (user as Record<string, unknown>).dob;
             const dob = typeof raw === "string" ? raw : undefined;
             const isPasswordSignup = ctx?.path?.includes("/sign-up/email") ?? false;
+
+            /**
+             * Consent is enforced here, not only in the form: a scripted
+             * signup posts to this endpoint directly. The body carries the
+             * hidden `consent=yes` field the checkbox writes.
+             */
+            if (isPasswordSignup) {
+              const body = ctx?.body as Record<string, unknown> | undefined;
+              if (body?.consent !== "yes") {
+                throw new APIError("BAD_REQUEST", {
+                  code: "CONSENT_REQUIRED",
+                  message:
+                    "Please accept the Privacy Policy and Terms, and confirm you are 18 or older.",
+                });
+              }
+            }
 
             if (!dob) {
               if (isPasswordSignup) {
@@ -151,8 +193,38 @@ function buildAuth() {
                 ...user,
                 dob: decision.dob,
                 ageVerifiedAt: new Date(),
-              },
+                // Stamped server-side, at the moment the account is created.
+                ...(isPasswordSignup ? { consentAt: new Date() } : {}),
+              } as typeof user,
             };
+          },
+        },
+      },
+      /**
+       * Sign-in location log (lib/safety/login-events.ts). One row per
+       * successful session, newest three kept, IP stored only as a keyed hash.
+       * A failure here must never block a sign-in, so it is caught.
+       *
+       * `session.create.after` is the only hook that sees both the new session
+       * id and Better Auth's own ipAddress/userAgent on every sign-in path —
+       * email/password and Google land here identically.
+       */
+      session: {
+        create: {
+          after: async (session) => {
+            const row = session as unknown as {
+              id?: string;
+              userId?: string;
+              ipAddress?: string | null;
+              userAgent?: string | null;
+            };
+            if (!row.userId) return;
+            await recordLoginEvent({
+              userId: row.userId,
+              sessionId: row.id ?? null,
+              ip: row.ipAddress ?? null,
+              userAgent: row.userAgent ?? null,
+            }).catch(() => undefined);
           },
         },
       },

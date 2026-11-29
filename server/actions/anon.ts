@@ -165,11 +165,9 @@ async function memberThread(threadId: string, userId: string) {
   return { ...row, otherId: row.userA === userId ? row.userB : row.userA };
 }
 
-export async function sendAnonMessage(input: {
-  threadId: string;
-  body: string;
-}): Promise<
-  ActionResult<{ id: string; body: string; sender: string; createdAt: string }>
+export async function sendAnonMessage(input: { threadId: string; body: string }): Promise<
+  // The echo carries "me", never this user's id: the room never learns one.
+  ActionResult<{ id: string; body: string; sender: "me"; createdAt: string }>
 > {
   const userId = await requireVerifiedUserId();
   if (!userId) return fail("AUTH_UNAUTHENTICATED");
@@ -208,7 +206,12 @@ export async function sendAnonMessage(input: {
 
   if (!created) return fail("INTERNAL");
 
-  return ok({ ...created, createdAt: created.createdAt.toISOString() });
+  return ok({
+    id: created.id,
+    body: created.body,
+    sender: "me" as const,
+    createdAt: created.createdAt.toISOString(),
+  });
 }
 
 /** Ends the thread for both sides. The room switches to its ended state. */

@@ -5,10 +5,14 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: cwm
-      POSTGRES_PASSWORD: cwm
+      # Override in .env on any host that is reachable from the internet. The
+      # default only exists so `docker compose up` works on a laptop.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cwm}
       POSTGRES_DB: cwm
     ports:
-      - "5432:5432"
+      # Loopback only: this used to publish Postgres on 0.0.0.0 with a known
+      # password, i.e. an open database on a $6 VPS.
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -21,7 +25,7 @@ services:
     build: .
     environment:
       APP_ORIGIN: ${APP_ORIGIN:-http://localhost:3000}
-      DATABASE_URL: postgres://cwm:cwm@db:5432/cwm
+      DATABASE_URL: postgres://cwm:${POSTGRES_PASSWORD:-cwm}@db:5432/cwm
       BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?set BETTER_AUTH_SECRET in .env}
       NODE_ENV: production
     command: sh -c "pnpm db:migrate && pnpm db:seed && pnpm start"

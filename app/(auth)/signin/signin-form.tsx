@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
+import { GoogleButton } from "@/components/app/google-button";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { authClient } from "@/lib/auth/client";
@@ -83,19 +84,18 @@ export function SigninForm({
       </form>
 
       {googleEnabled ? (
-        <Button
-          type="button"
-          variant="ghost"
-          fullWidth
-          onClick={async () => {
-            setPending(true);
-            await authClient.signIn.social({ provider: "google", callbackURL: next });
-            setPending(false);
-          }}
-          disabled={pending}
-        >
-          Continue with Google
-        </Button>
+        <div className="flex flex-col gap-3">
+          <div className="text-disabled flex items-center gap-3 text-xs">
+            <span className="bg-line h-px flex-1" />
+            or
+            <span className="bg-line h-px flex-1" />
+          </div>
+          <GoogleButton
+            label="Continue with Google"
+            // Same-origin only: `/signin?next=//evil.com` never reaches Google.
+            next={next}
+          />
+        </div>
       ) : null}
 
       <p className="text-muted text-center text-sm">

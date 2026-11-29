@@ -13,6 +13,7 @@ import {
   GraduationCap,
   HelpCircle,
   Home,
+  Lock,
   LogOut,
   MapPin,
   MoreHorizontal,
@@ -1184,6 +1185,13 @@ export function ProfileEditor({
 
           <AccountGroup label="Privacy & safety">
             <AccountRow
+              icon={<Lock size={15} aria-hidden />}
+              label="Security & sign-ins"
+              detail="Permissions, vibration, recent logins"
+              href="/settings/security"
+              onNavigate={() => setMoreOpen(false)}
+            />
+            <AccountRow
               icon={<ShieldOff size={15} aria-hidden />}
               label="Blocked accounts"
               detail={`${blockedList.length} blocked`}
@@ -1200,6 +1208,12 @@ export function ProfileEditor({
               icon={<ShieldCheck size={15} aria-hidden />}
               label="Privacy & your data"
               href="/legal/privacy"
+              onNavigate={() => setMoreOpen(false)}
+            />
+            <AccountRow
+              icon={<Shield size={15} aria-hidden />}
+              label="Terms of service"
+              href="/legal/terms"
               onNavigate={() => setMoreOpen(false)}
             />
           </AccountGroup>

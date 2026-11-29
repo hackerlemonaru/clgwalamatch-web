@@ -23,7 +23,8 @@ import {
 type Message = {
   id: string;
   body: string;
-  sender: string;
+  /** "me" | "them" — the server never sends a user id to this room. */
+  sender: "me" | "them";
   createdAt: string;
   pending?: boolean;
 };
@@ -40,7 +41,6 @@ const REPORT_REASONS = [
 
 export function AnonRoom({
   threadId,
-  meId,
   meName,
   partnerMask,
   topicLabel,
@@ -51,7 +51,6 @@ export function AnonRoom({
   initialMessages,
 }: {
   threadId: string;
-  meId: string;
   meName: string;
   partnerMask: { name: string; hue: number; emoji: string };
   topicLabel: string;
@@ -133,7 +132,7 @@ export function AnonRoom({
     const temp: Message = {
       id: `temp-${crypto.randomUUID()}`,
       body,
-      sender: meId,
+      sender: "me",
       createdAt: new Date().toISOString(),
       pending: true,
     };
@@ -266,7 +265,7 @@ export function AnonRoom({
         <ul className="flex flex-col gap-1.5">
           <AnimatePresence initial>
             {messages.map((message, index) => {
-              const mine = message.sender === meId;
+              const mine = message.sender === "me";
               const previous = messages[index - 1];
               const newDay =
                 !previous ||

@@ -7,6 +7,7 @@ import { photos } from "@/lib/db/schema";
 import { photoAutoApprove } from "@/lib/env";
 import { logger, newRequestId } from "@/lib/observability/logger";
 import { checkLimit } from "@/lib/ratelimit";
+import { declaredBodyTooLarge } from "@/lib/storage/limits";
 import { mediaUrl, putObject, storageConfigured } from "@/lib/storage/r2";
 import { IMAGE_MIME, sniffImage } from "@/lib/storage/sniff";
 
@@ -43,6 +44,12 @@ export async function POST(request: Request) {
   }
 
   if (!checkLimit("upload", userId)) return error("RATE_LIMITED", 429);
+
+  // Refuse an oversized body from its Content-Length, before `formData()`
+  // buffers it. The per-file check below is still the authority.
+  if (declaredBodyTooLarge(request, MAX_BYTES)) {
+    return error("VALIDATION_FAILED", 413, "That photo is over the 8 MB limit.");
+  }
 
   const db = getDb();
   const [counted] = await db

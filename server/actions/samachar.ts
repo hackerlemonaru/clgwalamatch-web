@@ -13,6 +13,7 @@ import {
   samacharReactions,
   samacharReports,
   samacharUpvotes,
+  sessions,
   users,
 } from "@/lib/db/schema";
 import { isOwnerEmail } from "@/lib/env";
@@ -141,7 +142,20 @@ export async function toggleSamacharUpvote(input: {
       return { direction: -1, existing: true };
     }
 
-    await tx.insert(samacharUpvotes).values({ postId, userId }).onConflictDoNothing();
+    /**
+     * The counter must move only when a row was really inserted. Two concurrent
+     * taps both read `existing = null`; the loser's insert no-ops, and an
+     * unconditional +1 then left the counter permanently two ahead of the rows.
+     * `.returning()` is the gate: no row, no increment.
+     */
+    const [inserted] = await tx
+      .insert(samacharUpvotes)
+      .values({ postId, userId })
+      .onConflictDoNothing()
+      .returning({ postId: samacharUpvotes.postId });
+
+    if (!inserted) return { direction: 1, existing: true };
+
     await tx
       .update(samacharPosts)
       .set({ upvotes: sql`${samacharPosts.upvotes} + 1` })
@@ -207,6 +221,24 @@ export async function loadSamacharComments(input: {
 
   const parsed = z.object({ postId: z.string().uuid() }).safeParse(input);
   if (!parsed.success) return fail("VALIDATION_FAILED");
+
+  /**
+   * A hidden post must take its replies with it. Without this check the body
+   * disappears from the wall while any student who kept the id still reads the
+   * whole thread — moderation theatre for the body, an open door for comments.
+   */
+  const [post] = await getDb()
+    .select({ id: samacharPosts.id })
+    .from(samacharPosts)
+    .where(
+      and(
+        eq(samacharPosts.id, parsed.data.postId),
+        eq(samacharPosts.hidden, false),
+        isNull(samacharPosts.deletedAt),
+      ),
+    )
+    .limit(1);
+  if (!post) return fail("NOT_FOUND");
 
   return ok(await getSamacharComments(parsed.data.postId));
 }
@@ -362,6 +394,9 @@ export async function ownerBanSamacharUser(input: {
       .update(users)
       .set({ deletedAt: new Date() })
       .where(eq(users.id, parsed.data.userId));
+    // A banned account must not keep live sessions: soft-delete alone leaves
+    // 30-day session rows behind that every gate has to bounce.
+    await tx.delete(sessions).where(eq(sessions.userId, parsed.data.userId));
   });
 
   logger.info("samachar_owner_ban", {

@@ -6,6 +6,7 @@ import { getDb } from "@/lib/db";
 import { profiles } from "@/lib/db/schema";
 import { logger, newRequestId } from "@/lib/observability/logger";
 import { checkLimit } from "@/lib/ratelimit";
+import { declaredBodyTooLarge } from "@/lib/storage/limits";
 import { deleteObject, mediaUrl, putObject, storageConfigured } from "@/lib/storage/r2";
 import { IMAGE_MIME, sniffImage } from "@/lib/storage/sniff";
 
@@ -42,6 +43,10 @@ export async function POST(request: Request) {
   }
 
   if (!checkLimit("upload", userId)) return error("RATE_LIMITED", 429);
+
+  if (declaredBodyTooLarge(request, MAX_BYTES)) {
+    return error("VALIDATION_FAILED", 413, "That banner is over the 8 MB limit.");
+  }
 
   let form: FormData;
   try {

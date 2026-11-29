@@ -1,6 +1,7 @@
 "use client";
 
 import { motion } from "framer-motion";
+import { haptic } from "@/lib/haptics";
 import {
   ArrowLeft,
   Bell,
@@ -411,7 +412,7 @@ export function Thread({
       recorderRef.current = recorder;
       streamRef.current = stream;
       setRecording({ startedAt: Date.now() });
-      navigator.vibrate?.(12);
+      haptic("tap");
     } catch (error) {
       const name = (error as DOMException)?.name;
       setNotice(
@@ -530,7 +531,7 @@ export function Thread({
     longPressFired.current = false;
     longPressTimer.current = window.setTimeout(() => {
       longPressFired.current = true;
-      navigator.vibrate?.(10);
+      haptic("select");
       setMenu({ message, ...at });
     }, 400);
   };

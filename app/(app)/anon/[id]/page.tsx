@@ -24,7 +24,6 @@ export default async function AnonRoomPage({
   return (
     <AnonRoom
       threadId={found.thread.id}
-      meId={session.user.id}
       meName={me.name}
       partnerMask={{ name: them.name, hue: them.hue, emoji: them.emoji }}
       topicLabel={anonTopic(found.thread.topic).label}

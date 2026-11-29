@@ -57,6 +57,38 @@ const nextConfig: NextConfig = {
     minimumCacheTTL: 31536000,
   },
   async headers() {
+    const https = appOrigin?.startsWith("https://") ?? false;
+
+    /**
+     * The app-wide CSP. `/api/media` already pins its own far stricter one.
+     *
+     * `unsafe-inline` on scripts is not laziness: Next inlines its bootstrap
+     * and RSC payload scripts, and a nonce would mean threading one through
+     * every render. It is still a large win over no policy at all — the
+     * directives that stop exfiltration (`connect-src`, `img-src`, `form-
+     * action`, `object-src`, `base-uri`) are tight, so injected markup has
+     * nowhere to send what it steals.
+     *
+     * Development carries Report-Only plus the HMR websocket, so a policy
+     * mistake shows up as a console report instead of a broken preview.
+     */
+    const csp = [
+      "default-src 'self'",
+      "script-src 'self' 'unsafe-inline'",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: blob:",
+      "media-src 'self' blob:",
+      process.env.NODE_ENV === "production"
+        ? "connect-src 'self'"
+        : "connect-src 'self' ws: http://localhost:* http://127.0.0.1:*",
+      "font-src 'self' data:",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "form-action 'self'",
+      "frame-ancestors 'none'",
+      "manifest-src 'self'",
+    ].join("; ");
+
     return [
       {
         source: "/:path*",
@@ -67,15 +99,35 @@ const nextConfig: NextConfig = {
           // `microphone=()` denied the mic to our own page, so every voice
           // note died with NotAllowedError even after the user allowed it in
           // the browser prompt. Voice notes and photo capture are the app.
+          // `geolocation=()` blocked the sign-in safety beacon outright: the
+          // browser refused before the permission prompt. The app asks for a
+          // fix exactly once, at sign-in (lib/permissions), and never again.
           {
             key: "Permissions-Policy",
-            value: "camera=(self), microphone=(self), geolocation=(), payment=()",
+            value: "camera=(self), microphone=(self), geolocation=(self), payment=()",
           },
           {
             key: "Cross-Origin-Opener-Policy",
             value: "same-origin",
           },
           { key: "X-DNS-Prefetch-Control", value: "off" },
+          {
+            key:
+              process.env.NODE_ENV === "production"
+                ? "Content-Security-Policy"
+                : "Content-Security-Policy-Report-Only",
+            value: csp,
+          },
+          // Only meaningful over https: sending it on a plain-http origin would
+          // lock the developer's own localhost out of http forever.
+          ...(https
+            ? [
+                {
+                  key: "Strict-Transport-Security",
+                  value: "max-age=31536000; includeSubDomains",
+                },
+              ]
+            : []),
         ],
       },
       {

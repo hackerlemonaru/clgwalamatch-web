@@ -10,6 +10,7 @@ import { blocks, matches, messageHides, messages, mutes } from "@/lib/db/schema"
 import { claimIdempotencyKey } from "@/lib/idempotency";
 import { logger, newRequestId } from "@/lib/observability/logger";
 import { checkLimit } from "@/lib/ratelimit";
+import { deleteObject } from "@/lib/storage/r2";
 
 const sendSchema = z
   .object({
@@ -77,6 +78,16 @@ export async function sendMessage(input: {
 
   const match = await matchForUser(parsed.data.matchId, userId);
   if (!match) return fail("NOT_FOUND");
+
+  /**
+   * A media key is a capability. Shape alone was not enough: a key learned from
+   * anywhere (a shared URL, a shared device) could be attached into any
+   * conversation. The middle segment is the uploader's id, so prove it is ours
+   * — the same check event posters already had.
+   */
+  if (parsed.data.mediaKey && !parsed.data.mediaKey.startsWith(`chat/${userId}/`)) {
+    return fail("VALIDATION_FAILED", "That attachment isn't yours. Upload it again.");
+  }
 
   const db = getDb();
   const [blocked] = await db
@@ -203,7 +214,7 @@ export async function deleteMessage(input: {
 
   const db = getDb();
   const [row] = await db
-    .select({ id: messages.id, sender: messages.sender })
+    .select({ id: messages.id, sender: messages.sender, mediaKey: messages.mediaKey })
     .from(messages)
     .where(eq(messages.id, parsed.data.messageId))
     .limit(1);
@@ -215,6 +226,9 @@ export async function deleteMessage(input: {
     .update(messages)
     .set({ deletedAt: new Date(), body: "", mediaKey: null })
     .where(and(eq(messages.id, row.id), eq(messages.sender, userId)));
+
+  // Nulling the column used to leave the object in the bucket forever.
+  if (row.mediaKey) await deleteObject(row.mediaKey).catch(() => undefined);
 
   return ok(null);
 }

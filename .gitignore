@@ -21,3 +21,11 @@ next-env.d.ts
 
 # local design review captures
 screenshots/
+
+# Android build outputs and signing material
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+*.jks
+*.keystore

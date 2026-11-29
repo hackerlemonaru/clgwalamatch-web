@@ -3,6 +3,7 @@
 import { Check, Loader2, Plus } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { haptic } from "@/lib/haptics";
 import { joinEvent, leaveEvent } from "@/server/actions/events";
 
 /** Optimistic join/leave: the button flips on tap, the server is asked after. */
@@ -27,9 +28,7 @@ export function JoinButton({
     setState("busy");
     setError(null);
 
-    if (typeof navigator !== "undefined" && "vibrate" in navigator) {
-      navigator.vibrate?.(12);
-    }
+    haptic("tap");
 
     const result = next ? await joinEvent({ eventId }) : await leaveEvent({ eventId });
 

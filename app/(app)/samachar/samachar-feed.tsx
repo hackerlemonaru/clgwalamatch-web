@@ -4,6 +4,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { Flag, Loader2, MessageCircle, Plus, Send, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Sheet } from "@/components/ui/sheet";
+import { haptic } from "@/lib/haptics";
 import { findBanned } from "@/lib/moderation/banned-words";
 import type { FeaturedPost } from "@/lib/samachar/queries";
 import {
@@ -156,6 +157,8 @@ export function SamacharFeed({
           : item,
       ),
     );
+    // An upvote is the smallest possible "yes"; one short tick, not a pattern.
+    haptic("like");
     enqueue(`vote:${post.id}`, async () => {
       const result = await toggleSamacharUpvote({ postId: post.id });
       if (!result.ok) {
@@ -193,6 +196,7 @@ export function SamacharFeed({
         };
       }),
     );
+    haptic("select");
     enqueue(`react:${post.id}`, async () => {
       const result = await reactToSamacharPost({ postId: post.id, emoji });
       if (!result.ok) flash(result.message);

@@ -124,3 +124,51 @@ restored is a hope, not a backup.
 `pnpm typecheck && pnpm lint && pnpm test && pnpm build` green, then:
 migrate staging → deploy → smoke signup/signin/healthz → watch logs for 10 minutes.
 Environments: `local`, `staging`, `production`. Never share secrets between them.
+
+## 5. Sign-in security log (retention + purge)
+
+`login_events` holds one row per successful sign-in: a keyed hash of the IP
+(`sha256(ip + BETTER_AUTH_SECRET)`), the one GPS fix the browser may send right
+after sign-in, the user-agent and the session id. Nothing else. The newest three
+rows per person are kept by the sign-in hook itself.
+
+The 90-day purge is a single statement; run it from the host's cron (or a
+DigitalOcean scheduled job) once a day:
+
+```bash
+psql "$DATABASE_URL" -c "delete from login_events where created_at < now() - interval '90 days';"
+psql "$DATABASE_URL" -c "delete from safety_audit_log where created_at < now() - interval '365 days';"
+```
+
+Crontab on the droplet:
+
+```cron
+15 3 * * *  psql "$DATABASE_URL" -c "delete from login_events where created_at < now() - interval '90 days'" >> /var/log/cwm-retention.log 2>&1
+```
+
+Notes that must keep being true:
+
+- The raw IP is never stored. A lawful request gives an IP; hash it the same way
+  (`sha256(ip + BETTER_AUTH_SECRET)`) to match rows.
+- `/settings/safety-audit` is owner-email gated and writes a row to
+  `safety_audit_log` on every view, before any data is read.
+- `/settings/security` shows each member their own three sign-ins.
+- Account deletion removes the rows immediately (server/actions/account.ts).
+
+## 6. Consent and legal pages (DPDP)
+
+- `/legal/privacy` — full notice, English + Hindi summary. `/legal/terms`,
+  `/legal/guidelines`.
+- Signup requires the checkbox, and the server refuses any `/sign-up/email` body
+  without `consent=yes` (`lib/auth/server.ts`, `user.create.before`).
+  `users.consent_at` is stamped server-side at that moment.
+- Set the real grievance mailbox before public launch; the pages currently use
+  `grievance@clgwalamatch.in` and `support@clgwalamatch.app`.
+- `PHOTO_AUTO_APPROVE` must be `false` before public launch (M2 in the audit).
+
+## 7. Android app
+
+See `android/README.md`. In short: every push that touches `android/**` builds a
+debug APK in the **Android** workflow and uploads it as an artifact. Product
+changes do not need an APK — the shell loads the deployed web app, so a web
+deploy is the live update channel.

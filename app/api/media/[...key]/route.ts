@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { clientIp } from "@/lib/http/client-ip";
 import { checkLimit } from "@/lib/ratelimit";
 import { getObject } from "@/lib/storage/r2";
 
@@ -14,7 +15,7 @@ export const dynamic = "force-dynamic";
  * host or walked by guessing paths.
  */
 const KEY_SHAPE =
-  /^(photos|banners|chat)\/[A-Za-z0-9_-]+\/[A-Za-z0-9-]+\.(jpg|jpeg|png|webp|avif|webm|ogg|mp4)$/;
+  /^(photos|banners|chat|event-banners)\/[A-Za-z0-9_-]+\/[A-Za-z0-9-]+\.(jpg|jpeg|png|webp|avif|webm|ogg|mp4)$/;
 
 function notFound() {
   return new NextResponse("Not found", { status: 404 });
@@ -29,11 +30,9 @@ export async function GET(
 
   if (!KEY_SHAPE.test(key)) return notFound();
 
-  // A scraper trying to walk the bucket hits this long before R2 does.
-  const ip =
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-    request.headers.get("x-real-ip") ??
-    "unknown";
+  // A scraper trying to walk the bucket hits this long before R2 does. The IP
+  // comes from the right-most proxy hop, never the client's own header value.
+  const ip = clientIp(request);
   if (!checkLimit("media", ip)) {
     return new NextResponse("Slow down", { status: 429 });
   }
@@ -45,8 +44,13 @@ export async function GET(
     status: 200,
     headers: {
       "Content-Type": object.headers.get("Content-Type") ?? "application/octet-stream",
-      // Keys contain a random UUID, so the URL itself is the version.
-      "Cache-Control": "public, max-age=31536000, immutable",
+      /**
+       * Private, not public: a leaked URL used to stay in a shared cache for a
+       * year and kept working after an unmatch. The ETag still yields 304s, so
+       * repeat views stay cheap without handing the object to a CDN.
+       */
+      "Cache-Control": "private, no-cache",
+      ETag: object.headers.get("ETag") ?? "",
       "X-Content-Type-Options": "nosniff",
       "Content-Security-Policy": "default-src 'none'; sandbox",
       // Images are for this app's pages, not for other sites to hotlink.

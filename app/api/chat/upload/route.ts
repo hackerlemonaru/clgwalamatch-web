@@ -3,6 +3,7 @@ import { requireVerifiedUserId } from "@/lib/auth/guard";
 import { WARM_COPY } from "@/lib/contracts/result";
 import { logger, newRequestId } from "@/lib/observability/logger";
 import { checkLimit } from "@/lib/ratelimit";
+import { declaredBodyTooLarge } from "@/lib/storage/limits";
 import { mediaUrl, putObject, storageConfigured } from "@/lib/storage/r2";
 import { AUDIO_MIME, IMAGE_MIME, sniffAudio, sniffImage } from "@/lib/storage/sniff";
 
@@ -41,6 +42,12 @@ export async function POST(request: Request) {
   }
 
   if (!checkLimit("upload", userId)) return error("RATE_LIMITED", 429);
+
+  // Largest accepted file is an 8 MB image; anything above that plus multipart
+  // overhead is refused before the body is buffered.
+  if (declaredBodyTooLarge(request, MAX_IMAGE_BYTES)) {
+    return error("VALIDATION_FAILED", 413, "That attachment is over the 8 MB limit.");
+  }
 
   let form: FormData;
   try {

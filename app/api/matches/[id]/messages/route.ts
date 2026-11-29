@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireVerifiedUserId } from "@/lib/auth/guard";
 import { WARM_COPY } from "@/lib/contracts/result";
+import { checkLimit } from "@/lib/ratelimit";
 import { getConversation, getMessages } from "@/lib/social/queries";
 
 export const runtime = "nodejs";
@@ -23,6 +24,13 @@ export async function GET(
         message: WARM_COPY.AUTH_UNAUTHENTICATED,
       },
       { status: 401 },
+    );
+  }
+
+  if (!checkLimit("poll", userId)) {
+    return NextResponse.json(
+      { ok: false, code: "RATE_LIMITED", message: WARM_COPY.RATE_LIMITED },
+      { status: 429 },
     );
   }
 

@@ -26,6 +26,10 @@ export const LIMITS = {
   samacharReact: { points: 300, windowMs: 60 * 60 * 1000 },
   samacharComment: { points: 30, windowMs: 60 * 60 * 1000 },
   media: { points: 1200, windowMs: 60 * 60 * 1000 },
+  /** One GPS completion per sign-in; 20/hour is already generous. */
+  loginBeacon: { points: 20, windowMs: 60 * 60 * 1000 },
+  /** Chat poll endpoints: a 2.4s loop is ~1500/hour, so 2000 is a ceiling. */
+  poll: { points: 2000, windowMs: 60 * 60 * 1000 },
 } satisfies Record<string, Limit>;
 
 function sweep(now: number): void {

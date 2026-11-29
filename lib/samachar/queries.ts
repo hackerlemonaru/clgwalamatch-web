@@ -229,7 +229,15 @@ export async function getAuditPosts(search: string): Promise<AuditRow[]> {
     })
     .from(samacharPosts)
     .leftJoin(users, eq(users.id, samacharPosts.userId))
-    .where(needle ? ilike(samacharPosts.heading, `%${needle}%`) : undefined)
+    // A `%` typed into the search box must be a character, not a wildcard.
+    .where(
+      needle
+        ? ilike(
+            samacharPosts.heading,
+            `%${needle.replace(/[\\%_]/g, (match) => `\\${match}`)}%`,
+          )
+        : undefined,
+    )
     .orderBy(desc(samacharPosts.createdAt))
     .limit(100);
 

@@ -10,6 +10,7 @@ import { eventMembers, events, users } from "@/lib/db/schema";
 import { EVENT_KIND_VALUES, LOOKING_FOR_VALUES } from "@/lib/events/meta";
 import { logger, newRequestId } from "@/lib/observability/logger";
 import { checkLimit } from "@/lib/ratelimit";
+import { deleteObject } from "@/lib/storage/r2";
 
 const createSchema = z.object({
   title: z.string().trim().min(4).max(120),
@@ -233,9 +234,13 @@ export async function deleteEvent(input: {
   const deleted = await getDb()
     .delete(events)
     .where(and(eq(events.id, parsed.data.eventId), eq(events.hostId, userId)))
-    .returning({ id: events.id });
+    .returning({ id: events.id, bannerKey: events.bannerKey });
 
   if (deleted.length === 0) return fail("NOT_FOUND");
+
+  // The row is gone, so nothing else will ever reference this poster.
+  const posterKey = deleted[0]?.bannerKey;
+  if (posterKey) await deleteObject(posterKey).catch(() => undefined);
 
   revalidatePath("/events");
   return ok(null);

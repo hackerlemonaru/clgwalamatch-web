@@ -17,6 +17,7 @@ import { useCallback, useEffect, useState } from "react";
 import { SafetySheet } from "@/components/app/safety-sheet";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Sheet } from "@/components/ui/sheet";
+import { haptic } from "@/lib/haptics";
 import type { DiscoveryCard } from "@/lib/matching/discovery";
 import { firstName } from "@/lib/text";
 import { likeUser, loadMoreDiscover, passUser } from "@/server/actions/discovery";
@@ -30,10 +31,14 @@ const INTENT_COPY: Record<string, string> = {
 
 const spring = { type: "spring", stiffness: 420, damping: 32 } as const;
 
-function buzz(ms: number) {
-  if (typeof navigator !== "undefined" && "vibrate" in navigator) {
-    navigator.vibrate?.(ms);
-  }
+/**
+ * Two different gestures deserve two different feelings: a like is a short
+ * double tick, a pass is one duller tick, a swipe threshold crossed is a tiny
+ * one. All routed through lib/haptics so the Settings switch and iOS no-op
+ * apply everywhere.
+ */
+function buzz(name: "like" | "pass" | "success" | "select") {
+  haptic(name);
 }
 
 /**
@@ -214,7 +219,7 @@ export function DiscoverDeck({
       if (!current) return;
       const card = current;
       advance();
-      buzz(16);
+      buzz("like");
 
       const result = await likeUser({
         targetId: card.userId,
@@ -228,7 +233,7 @@ export function DiscoverDeck({
       }
       if (result.data.matched && result.data.matchId) {
         setMatch({ matchId: result.data.matchId, card });
-        buzz(35);
+        buzz("success");
       }
     },
     [advance, current],
@@ -238,7 +243,7 @@ export function DiscoverDeck({
     if (!current) return;
     const card = current;
     advance();
-    buzz(8);
+    buzz("pass");
     const result = await passUser({
       targetId: card.userId,
       idempotencyKey: crypto.randomUUID(),
@@ -404,7 +409,7 @@ export function DiscoverDeck({
                 setPhotoIndex((value) => {
                   const total = current.photos.length;
                   if (total <= 1) return 0;
-                  buzz(6);
+                  buzz("select");
                   return (value + delta + total) % total;
                 })
               }

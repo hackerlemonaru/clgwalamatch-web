@@ -5,6 +5,7 @@ import { CalendarDays, Compass, MessageCircle, Newspaper, User } from "lucide-re
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { haptic } from "@/lib/haptics";
 
 const TABS = [
   { href: "/discover", label: "Discover", icon: Compass },
@@ -79,9 +80,10 @@ export function TabBar() {
                   // start warming the route now, not on the click event.
                   router.prefetch(href);
                   setPending(href);
-                  if (typeof navigator !== "undefined" && "vibrate" in navigator) {
-                    navigator.vibrate?.(8);
-                  }
+                  // The lightest tick in the app: a tab change is the most
+                  // frequent gesture, so 8 ms reads as "registered", not as a
+                  // buzz. Respects the Settings switch and no-ops on iOS.
+                  haptic("tab");
                 }}
                 className="relative flex h-full flex-col items-center justify-center gap-1"
               >

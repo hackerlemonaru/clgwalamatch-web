@@ -13,6 +13,8 @@ export function AgeForm() {
   const [error, setError] = useState<string | null>(null);
   const [consent, setConsent] = useState(false);
   const [consentError, setConsentError] = useState<string | null>(null);
+  const [gender, setGender] = useState("");
+  const [genderError, setGenderError] = useState<string | null>(null);
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -23,6 +25,10 @@ export function AgeForm() {
       setConsentError("Tick the box to continue — we need your consent on record.");
       return;
     }
+    if (gender !== "woman" && gender !== "man" && gender !== "other") {
+      setGenderError("Select your gender — it is required.");
+      return;
+    }
 
     const form = new FormData(event.currentTarget);
     setPending(true);
@@ -30,6 +36,7 @@ export function AgeForm() {
     const result = await verifyAge({
       dob: String(form.get("dob") ?? ""),
       consent,
+      gender: gender as "woman" | "man" | "other",
     });
     setPending(false);
 
@@ -54,6 +61,37 @@ export function AgeForm() {
 
       <form onSubmit={onSubmit} className="flex flex-col gap-4" noValidate>
         <Input name="dob" type="date" label="Date of birth" autoComplete="bday" />
+
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor="gender" className="text-muted text-sm font-medium">
+            Gender
+          </label>
+          <select
+            id="gender"
+            value={gender}
+            onChange={(event) => {
+              setGender(event.target.value);
+              setGenderError(null);
+            }}
+            aria-invalid={genderError ? true : undefined}
+            className={[
+              "bg-surface text-ink h-12 w-full appearance-none rounded-xl border px-4",
+              genderError ? "border-danger" : "border-line",
+            ].join(" ")}
+          >
+            <option value="" disabled>
+              Select your gender
+            </option>
+            <option value="woman">Woman</option>
+            <option value="man">Man</option>
+            <option value="other">Other / prefer to self-describe</option>
+          </select>
+          {genderError ? (
+            <p role="alert" className="text-danger text-xs">
+              {genderError}
+            </p>
+          ) : null}
+        </div>
 
         <div className="flex flex-col gap-1.5">
           <label className="flex cursor-pointer items-start gap-3">

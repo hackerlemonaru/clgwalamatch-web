@@ -257,6 +257,34 @@ export function DiscoverDeck({
     if (!result.ok) setNotice(result.message);
   }, [advance, current]);
 
+  // Desktop convenience: arrow keys mirror the two buttons. Ignored while a
+  // dialog is open or the user is typing, so forms never eat a like.
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey)
+        return;
+      if (match) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.isContentEditable ||
+          ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) ||
+          target.closest('[role="dialog"]'))
+      ) {
+        return;
+      }
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        void pass();
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        void like();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [like, pass, match]);
+
   // Warm the next page while the deck still has two cards left, so the stack
   // never pauses between batches.
   useEffect(() => {

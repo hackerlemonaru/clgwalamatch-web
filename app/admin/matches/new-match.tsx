@@ -11,6 +11,7 @@ type Person = {
   collegeName: string | null;
   branch: string | null;
   year: number | null;
+  gender: string | null;
   status: string;
 };
 
@@ -20,6 +21,7 @@ export function NewMatch({ seedId }: { seedId?: string }) {
   const [query, setQuery] = useState("");
   const [branch, setBranch] = useState("");
   const [year, setYear] = useState("");
+  const [gender, setGender] = useState("");
   const [verified, setVerified] = useState(false);
   const [activeOnly, setActiveOnly] = useState(true);
   const [results, setResults] = useState<Person[]>([]);
@@ -53,6 +55,7 @@ export function NewMatch({ seedId }: { seedId?: string }) {
       if (query.trim()) params.set("q", query.trim());
       if (branch.trim()) params.set("branch", branch.trim());
       if (year) params.set("year", year);
+      if (gender) params.set("gender", gender);
       if (verified) params.set("verified", "1");
       if (activeOnly) params.set("active", "1");
       params.set("exclude", [...selected.keys()].join(","));
@@ -64,7 +67,7 @@ export function NewMatch({ seedId }: { seedId?: string }) {
         .catch(() => setResults([]));
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [open, query, branch, year, verified, activeOnly, selected]);
+  }, [open, query, branch, year, gender, verified, activeOnly, selected]);
 
   const count = useMemo(() => {
     const n = selected.size;
@@ -171,6 +174,17 @@ export function NewMatch({ seedId }: { seedId?: string }) {
             placeholder="Year"
             className="h-9 w-16 rounded-xl border border-[var(--color-line)] bg-[var(--color-canvas)] px-2 text-[12px] focus:outline-none"
           />
+          <select
+            value={gender}
+            onChange={(event) => setGender(event.target.value)}
+            aria-label="Gender filter"
+            className="h-9 rounded-xl border border-[var(--color-line)] bg-[var(--color-canvas)] px-2 text-[12px]"
+          >
+            <option value="">Any gender</option>
+            <option value="woman">Girls</option>
+            <option value="man">Boys</option>
+            <option value="other">Other</option>
+          </select>
           <label className="flex h-9 items-center gap-1.5 rounded-xl border border-[var(--color-line)] px-2 text-[11px]">
             <input
               type="checkbox"
@@ -228,7 +242,7 @@ export function NewMatch({ seedId }: { seedId?: string }) {
                         </span>
                       </span>
                       <span className="block truncate text-[10.5px] text-[var(--color-muted)]">
-                        {[person.collegeName, person.branch, person.year]
+                        {[person.collegeName, person.branch, person.year, person.gender]
                           .filter(Boolean)
                           .join(" · ") || "No college on file"}
                       </span>

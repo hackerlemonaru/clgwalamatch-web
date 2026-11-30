@@ -109,6 +109,7 @@ async function main(): Promise<void> {
         emailVerified: true,
         dob: dobForAge(18 + Math.floor(random() * 6), random),
         ageVerifiedAt: new Date(),
+        gender: counter % 10 === 0 ? "other" : counter % 2 === 0 ? "woman" : "man",
         collegeId,
         isDemo: true,
       });

@@ -4,6 +4,7 @@ import { requireVerifiedUserId } from "@/lib/auth/guard";
 import { WARM_COPY } from "@/lib/contracts/result";
 import { getDb } from "@/lib/db";
 import { photos } from "@/lib/db/schema";
+import { recordOrphan } from "@/lib/media/orphans";
 import { logger, newRequestId } from "@/lib/observability/logger";
 import { checkLimit } from "@/lib/ratelimit";
 import { declaredBodyTooLarge } from "@/lib/storage/limits";
@@ -114,15 +115,13 @@ export async function POST(request: Request) {
   }
 
   if (previous && !previous.url) {
-    await deleteObject(previous.r2Key).catch((deleteError) => {
-      // Orphaned object: logged with its key so the retention job can sweep it.
-      logger.warn("media_orphan", {
-        requestId,
-        userId,
+    await deleteObject(previous.r2Key).catch((deleteError) =>
+      recordOrphan({
         key: previous.r2Key,
-        error: String(deleteError),
-      });
-    });
+        userId,
+        reason: `avatar replace: ${String(deleteError)}`,
+      }),
+    );
   }
 
   logger.info("avatar_uploaded", { requestId, userId });
@@ -144,13 +143,13 @@ export async function DELETE() {
 
   await db.delete(photos).where(eq(photos.id, previous.id));
   if (!previous.url) {
-    await deleteObject(previous.r2Key).catch((deleteError) => {
-      logger.warn("media_orphan", {
-        userId,
+    await deleteObject(previous.r2Key).catch((deleteError) =>
+      recordOrphan({
         key: previous.r2Key,
-        error: String(deleteError),
-      });
-    });
+        userId,
+        reason: `avatar remove: ${String(deleteError)}`,
+      }),
+    );
   }
 
   return NextResponse.json({ ok: true, data: null });

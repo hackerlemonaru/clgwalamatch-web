@@ -119,6 +119,17 @@ function buildAuth() {
           input: true,
         },
         /**
+         * Required at registration. Enforced again in the create hook, because
+         * this endpoint is reachable by script and `required: false` only
+         * describes the client field.
+         */
+        gender: {
+          type: "string",
+          required: false,
+          input: true,
+          returned: true,
+        },
+        /**
          * Must be `returned` — every gate (layout, action, middleware handoff)
          * reads it off the session. It is a timestamp, not personal data.
          */
@@ -162,6 +173,16 @@ function buildAuth() {
                   code: "CONSENT_REQUIRED",
                   message:
                     "Please accept the Privacy Policy and Terms, and confirm you are 18 or older.",
+                });
+              }
+            }
+
+            if (isPasswordSignup) {
+              const gender = (user as Record<string, unknown>).gender;
+              if (gender !== "woman" && gender !== "man" && gender !== "other") {
+                throw new APIError("BAD_REQUEST", {
+                  code: "VALIDATION_FAILED",
+                  message: "Select your gender — it is required to build your profile.",
                 });
               }
             }

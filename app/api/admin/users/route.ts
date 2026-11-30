@@ -26,6 +26,7 @@ export async function GET(request: Request) {
   const collegeId = Number(url.searchParams.get("collegeId") ?? "");
   const branch = (url.searchParams.get("branch") ?? "").trim();
   const year = Number(url.searchParams.get("year") ?? "");
+  const gender = (url.searchParams.get("gender") ?? "").trim();
   const verifiedOnly = url.searchParams.get("verified") === "1";
   const activeOnly = url.searchParams.get("active") === "1";
   const exclude = (url.searchParams.get("exclude") ?? "")
@@ -48,6 +49,9 @@ export async function GET(request: Request) {
       : undefined,
     branch ? ilike(profiles.branch, `%${branch}%`) : undefined,
     Number.isFinite(year) && year > 0 ? eq(profiles.year, year) : undefined,
+    gender === "woman" || gender === "man" || gender === "other"
+      ? eq(users.gender, gender)
+      : undefined,
     verifiedOnly ? sql`${users.ageVerifiedAt} is not null` : undefined,
     activeOnly ? eq(users.accountStatus, "active") : undefined,
     exclude.length > 0 ? sql`${users.id} <> all(${exclude})` : undefined,
@@ -61,6 +65,7 @@ export async function GET(request: Request) {
       collegeName: colleges.name,
       branch: profiles.branch,
       year: profiles.year,
+      gender: users.gender,
       status: users.accountStatus,
     })
     .from(users)

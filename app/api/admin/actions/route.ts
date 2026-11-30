@@ -9,11 +9,13 @@ import {
   anonQueue,
   calls,
   matches,
+  mediaOrphans,
   messages,
   profiles,
   sessions,
   users,
 } from "@/lib/db/schema";
+import { deleteObject } from "@/lib/storage/r2";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -50,6 +52,11 @@ const bodySchema = z.discriminatedUnion("action", [
     action: z.literal("edit_message"),
     messageId: z.string().uuid(),
     body: z.string().trim().min(1).max(2000),
+    reason: z.string().trim().min(3).max(500),
+  }),
+  z.object({
+    action: z.literal("clean_orphan"),
+    orphanId: z.string().uuid(),
     reason: z.string().trim().min(3).max(500),
   }),
 ]);
@@ -278,6 +285,42 @@ export async function POST(request: Request) {
     }
 
     return NextResponse.json({ ok: true, data: { messageId: message.id } });
+  }
+
+  if (input.action === "clean_orphan") {
+    const [orphan] = await db
+      .select({
+        id: mediaOrphans.id,
+        objectKey: mediaOrphans.objectKey,
+        userId: mediaOrphans.userId,
+      })
+      .from(mediaOrphans)
+      .where(eq(mediaOrphans.id, input.orphanId))
+      .limit(1);
+    if (!orphan) return notFound();
+
+    try {
+      await deleteObject(orphan.objectKey);
+    } catch (error) {
+      return NextResponse.json(
+        {
+          ok: false,
+          code: "DELETE_FAILED",
+          message: `Storage still refused: ${String(error).slice(0, 200)}`,
+        },
+        { status: 502 },
+      );
+    }
+
+    await db.delete(mediaOrphans).where(eq(mediaOrphans.id, orphan.id));
+    await writeAdminAudit({
+      adminEmail,
+      action: "clean_orphan",
+      targetUserId: orphan.userId,
+      details: { objectKey: orphan.objectKey, reason: input.reason },
+      ip,
+    });
+    return NextResponse.json({ ok: true, data: { orphanId: orphan.id } });
   }
 
   return notFound();

@@ -8,6 +8,7 @@ import {
   History,
   LayoutDashboard,
   MessageSquare,
+  Trash2,
   Users,
 } from "lucide-react";
 
@@ -18,6 +19,7 @@ const LINKS = [
   { href: "/admin/chats", label: "Chats", icon: MessageSquare },
   { href: "/admin/aggregate", label: "Aggregate", icon: BarChart3 },
   { href: "/admin/audit", label: "Audit", icon: History },
+  { href: "/admin/orphans", label: "Orphans", icon: Trash2 },
 ] as const;
 
 export function AdminNav({ email }: { email: string }) {

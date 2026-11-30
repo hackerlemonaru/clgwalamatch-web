@@ -15,6 +15,7 @@ type Row = {
   college: string | null;
   branch: string | null;
   year: number | null;
+  gender: string | null;
   age: number | null;
   status: "active" | "frozen" | "banned";
   suspect: boolean;
@@ -28,7 +29,13 @@ type Row = {
 export default async function AdminUsers({
   searchParams,
 }: {
-  searchParams: Promise<{ q?: string; status?: string; group?: string; page?: string }>;
+  searchParams: Promise<{
+    q?: string;
+    status?: string;
+    gender?: string;
+    group?: string;
+    page?: string;
+  }>;
 }) {
   const session = await getAdminSession();
   if (!session) return null;
@@ -36,6 +43,7 @@ export default async function AdminUsers({
   const params = await searchParams;
   const q = (params.q ?? "").trim();
   const status = params.status ?? "";
+  const gender = params.gender ?? "";
   const grouped = params.group === "1";
   const page = Math.max(0, Number(params.page ?? 0) || 0);
   const db = getDb();
@@ -97,12 +105,15 @@ export default async function AdminUsers({
     status === "active" || status === "frozen" || status === "banned"
       ? sql`u.account_status = ${status}`
       : sql`true`,
+    gender === "woman" || gender === "man" || gender === "other"
+      ? sql`u.gender = ${gender}`
+      : sql`true`,
   ];
 
   const rows = (await db.execute(sql`
     select u.id, u.name, u.email,
            c.name as college,
-           p.branch, p.year,
+           p.branch, p.year, u.gender,
            date_part('year', age(u.dob))::int as age,
            u.account_status as status,
            coalesce(p.suspect, false) as suspect,
@@ -144,6 +155,16 @@ export default async function AdminUsers({
           <option value="frozen">Frozen</option>
           <option value="banned">Banned</option>
         </select>
+        <select
+          name="gender"
+          defaultValue={gender}
+          className="h-9 rounded-xl border border-[var(--color-line)] bg-[var(--color-surface)] px-2 text-[12px]"
+        >
+          <option value="">Any gender</option>
+          <option value="woman">Women</option>
+          <option value="man">Men</option>
+          <option value="other">Other</option>
+        </select>
         <button
           type="submit"
           className="h-9 rounded-xl bg-[var(--color-accent)] px-4 text-[12px] font-bold text-[var(--color-canvas)]"
@@ -169,6 +190,7 @@ export default async function AdminUsers({
                   <th className="py-2">Email</th>
                   <th>College</th>
                   <th>Branch / year</th>
+                  <th>Gender</th>
                   <th>Age</th>
                   <th>Joined</th>
                   <th>Last city</th>
@@ -194,6 +216,7 @@ export default async function AdminUsers({
                     <td className="text-[var(--color-muted)]">
                       {[row.branch, row.year].filter(Boolean).join(" · ") || "—"}
                     </td>
+                    <td className="capitalize">{row.gender ?? "Not set"}</td>
                     <td className="tabular-nums">{row.age ?? "—"}</td>
                     <td className="text-[var(--color-muted)]">
                       {formatDate(row.joined)}
@@ -242,7 +265,7 @@ export default async function AdminUsers({
 
       <div className="flex items-center justify-between text-[12px]">
         <Link
-          href={`/admin/users?q=${encodeURIComponent(q)}&status=${status}&page=${Math.max(0, page - 1)}`}
+          href={`/admin/users?q=${encodeURIComponent(q)}&status=${status}&gender=${gender}&page=${Math.max(0, page - 1)}`}
           aria-disabled={page === 0}
           className={page === 0 ? "pointer-events-none opacity-40" : "underline"}
         >
@@ -250,7 +273,7 @@ export default async function AdminUsers({
         </Link>
         <span className="text-[var(--color-muted)]">Page {page + 1}</span>
         <Link
-          href={`/admin/users?q=${encodeURIComponent(q)}&status=${status}&page=${page + 1}`}
+          href={`/admin/users?q=${encodeURIComponent(q)}&status=${status}&gender=${gender}&page=${page + 1}`}
           className={rows.length < 50 ? "pointer-events-none opacity-40" : "underline"}
         >
           Next →

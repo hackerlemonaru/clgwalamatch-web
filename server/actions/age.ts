@@ -18,6 +18,7 @@ const schema = z.object({
    * checked here rather than trusted from the form.
    */
   consent: z.boolean().optional(),
+  gender: z.enum(["woman", "man", "other"]).optional(),
 });
 
 /**
@@ -32,6 +33,7 @@ const schema = z.object({
 export async function verifyAge(input: {
   dob: string;
   consent?: boolean;
+  gender?: "woman" | "man" | "other";
 }): Promise<ActionResult<null>> {
   const requestId = newRequestId();
   const parsed = schema.safeParse(input);
@@ -45,6 +47,10 @@ export async function verifyAge(input: {
       "VALIDATION_FAILED",
       "Tick the box to accept the Privacy Policy and Terms, and confirm you are 18 or older.",
     );
+  }
+
+  if (!parsed.data.gender) {
+    return fail("VALIDATION_FAILED", "Select your gender — it is required.");
   }
 
   const decision = evaluateDob(parsed.data.dob);
@@ -63,6 +69,7 @@ export async function verifyAge(input: {
     .set({
       dob: decision.dob,
       ageVerifiedAt: new Date(),
+      gender: parsed.data.gender,
       // Stamped server-side, at the moment this person actually agreed.
       consentAt: new Date(),
     })

@@ -4,6 +4,7 @@ import { requireVerifiedUserId } from "@/lib/auth/guard";
 import { WARM_COPY } from "@/lib/contracts/result";
 import { getDb } from "@/lib/db";
 import { profiles } from "@/lib/db/schema";
+import { recordOrphan } from "@/lib/media/orphans";
 import { logger, newRequestId } from "@/lib/observability/logger";
 import { checkLimit } from "@/lib/ratelimit";
 import { declaredBodyTooLarge } from "@/lib/storage/limits";
@@ -111,15 +112,13 @@ export async function POST(request: Request) {
   }
 
   if (previous?.bannerKey) {
-    await deleteObject(previous.bannerKey).catch((deleteError) => {
-      // Orphaned object: the key is in the log so retention can sweep it.
-      logger.warn("media_orphan", {
-        requestId,
+    await deleteObject(previous.bannerKey).catch((deleteError) =>
+      recordOrphan({
+        key: previous.bannerKey!,
         userId,
-        key: previous.bannerKey,
-        error: String(deleteError),
-      });
-    });
+        reason: `banner replace: ${String(deleteError)}`,
+      }),
+    );
   }
 
   logger.info("banner_uploaded", { requestId, userId });
@@ -140,13 +139,13 @@ export async function DELETE() {
 
   if (previous?.bannerKey) {
     await db.update(profiles).set({ bannerKey: null }).where(eq(profiles.userId, userId));
-    await deleteObject(previous.bannerKey).catch((deleteError) => {
-      logger.warn("media_orphan", {
+    await deleteObject(previous.bannerKey).catch((deleteError) =>
+      recordOrphan({
+        key: previous.bannerKey!,
         userId,
-        key: previous.bannerKey,
-        error: String(deleteError),
-      });
-    });
+        reason: `banner remove: ${String(deleteError)}`,
+      }),
+    );
   }
 
   return NextResponse.json({ ok: true, data: null });

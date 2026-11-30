@@ -76,6 +76,12 @@ export const users = pgTable(
      */
     consentAt: timestamp("consent_at", { withTimezone: true }),
     /**
+     * Self-described gender, required at registration and on the Google
+     * onboarding gate. Null only for accounts created before the field
+     * existed; those are asked once before the app opens.
+     */
+    gender: text("gender"),
+    /**
      * Seeded demo profile. Lets the owner wipe all test data with one query
      * (`pnpm db:demo:clean`) before real launch, without touching real users.
      */
@@ -95,6 +101,10 @@ export const users = pgTable(
     check(
       "users_account_status_check",
       sql`${t.accountStatus} in ('active','frozen','banned')`,
+    ),
+    check(
+      "users_gender_check",
+      sql`${t.gender} is null or ${t.gender} in ('woman','man','other')`,
     ),
   ],
 );
@@ -689,6 +699,26 @@ export const safetyAuditLog = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("safety_audit_log_created_idx").on(sql`${t.createdAt} desc`)],
+);
+
+/**
+ * Objects whose old version could not be deleted after a successful replace.
+ * Written only when the storage delete fails; the admin console lists them so
+ * the owner can retry instead of paying for invisible bytes forever.
+ */
+export const mediaOrphans = pgTable(
+  "media_orphans",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    objectKey: text("object_key").notNull(),
+    userId: text("user_id").references(() => users.id, { onDelete: "set null" }),
+    reason: text("reason").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("media_orphans_key_unique").on(t.objectKey),
+    index("media_orphans_created_idx").on(sql`${t.createdAt} desc`),
+  ],
 );
 
 /**

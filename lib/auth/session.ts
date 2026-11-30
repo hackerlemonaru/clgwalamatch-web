@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { cache } from "react";
 import { isAgeVerified } from "./verified";
 import { accountState } from "@/lib/admin/account-status";
+import { needsGender } from "./gender";
 import { getAuth } from "./server";
 
 export type SessionUser = {
@@ -51,6 +52,11 @@ export const requireEligibleUser = cache(async (): Promise<Session> => {
   const session = await requireSession();
   if (!(await isAgeVerified(session.user.id))) {
     redirect("/onboarding/age");
+  }
+  // One-time gender completion for accounts created before the field existed
+  // (and for Google accounts that skipped it).
+  if (await needsGender(session.user.id)) {
+    redirect("/onboarding/gender");
   }
   // Freeze/ban is checked on every gated request, not only at sign-in, so a
   // session created before the action cannot keep browsing.

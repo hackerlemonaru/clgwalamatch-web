@@ -33,6 +33,7 @@ export function SignupForm({ googleEnabled }: { googleEnabled: boolean }) {
     const email = String(form.get("email") ?? "").trim();
     const password = String(form.get("password") ?? "");
     const dob = String(form.get("dob") ?? "");
+    const gender = String(form.get("gender") ?? "");
     const collegeIdRaw = String(form.get("collegeId") ?? "");
 
     const nextFieldErrors: Record<string, string> = {};
@@ -40,6 +41,9 @@ export function SignupForm({ googleEnabled }: { googleEnabled: boolean }) {
     if (!email.includes("@")) nextFieldErrors.email = "That email looks incomplete.";
     if (password.length < 8) nextFieldErrors.password = "At least 8 characters.";
     if (!dob) nextFieldErrors.dob = "We need your date of birth.";
+    if (gender !== "woman" && gender !== "man" && gender !== "other") {
+      nextFieldErrors.gender = "Pick one — this is required.";
+    }
     if (!collegeIdRaw || !college) nextFieldErrors.collegeId = "Pick your college.";
     if (!consent) {
       nextFieldErrors.consent =
@@ -66,6 +70,7 @@ export function SignupForm({ googleEnabled }: { googleEnabled: boolean }) {
       email,
       password,
       dob,
+      gender,
       collegeId: Number(collegeIdRaw),
       /** Read by the user.create.before hook; never a column the client sets. */
       consent: "yes" as const,
@@ -132,6 +137,34 @@ export function SignupForm({ googleEnabled }: { googleEnabled: boolean }) {
           autoComplete="bday"
           error={fieldErrors.dob}
         />
+
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor="gender" className="text-muted text-sm font-medium">
+            Gender
+          </label>
+          <select
+            id="gender"
+            name="gender"
+            defaultValue=""
+            aria-invalid={fieldErrors.gender ? true : undefined}
+            className={[
+              "bg-surface text-ink h-12 w-full appearance-none rounded-xl border px-4",
+              fieldErrors.gender ? "border-danger" : "border-line",
+            ].join(" ")}
+          >
+            <option value="" disabled>
+              Select your gender
+            </option>
+            <option value="woman">Woman</option>
+            <option value="man">Man</option>
+            <option value="other">Other / prefer to self-describe</option>
+          </select>
+          {fieldErrors.gender ? (
+            <p role="alert" className="text-danger text-xs">
+              {fieldErrors.gender}
+            </p>
+          ) : null}
+        </div>
 
         <CollegeCombobox onPick={setCollege} error={fieldErrors.collegeId} />
 

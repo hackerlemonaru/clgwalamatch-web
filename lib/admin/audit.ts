@@ -24,7 +24,8 @@ export type AdminAction =
   | "delete_message"
   | "edit_message"
   | "export_chats"
-  | "export_aggregate";
+  | "export_aggregate"
+  | "clean_orphan";
 
 export function hashIp(ip: string): string {
   const secret = process.env.BETTER_AUTH_SECRET ?? "";

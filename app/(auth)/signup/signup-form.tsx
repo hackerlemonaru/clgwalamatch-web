@@ -5,19 +5,13 @@ import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { GoogleButton } from "@/components/app/google-button";
 import { Button } from "@/components/ui/button";
+import { CollegeCombobox } from "@/components/ui/college-combobox";
 import { Input } from "@/components/ui/input";
 import { authClient } from "@/lib/auth/client";
+import { ensureCollegeRow, type PickedCollege } from "@/lib/colleges/client";
 import { isErrorCode, WARM_COPY } from "@/lib/contracts/result";
 
-type CollegeOption = { id: number; name: string; city: string };
-
-export function SignupForm({
-  colleges,
-  googleEnabled,
-}: {
-  colleges: CollegeOption[];
-  googleEnabled: boolean;
-}) {
+export function SignupForm({ googleEnabled }: { googleEnabled: boolean }) {
   const router = useRouter();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -28,6 +22,7 @@ export function SignupForm({
    * carry `consent=yes` (lib/auth/server.ts), so this is not cosmetic.
    */
   const [consent, setConsent] = useState(false);
+  const [college, setCollege] = useState<PickedCollege | null>(null);
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -45,7 +40,7 @@ export function SignupForm({
     if (!email.includes("@")) nextFieldErrors.email = "That email looks incomplete.";
     if (password.length < 8) nextFieldErrors.password = "At least 8 characters.";
     if (!dob) nextFieldErrors.dob = "We need your date of birth.";
-    if (!collegeIdRaw) nextFieldErrors.collegeId = "Pick your college.";
+    if (!collegeIdRaw || !college) nextFieldErrors.collegeId = "Pick your college.";
     if (!consent) {
       nextFieldErrors.consent =
         "Tick the box to continue — it is how we record your consent.";
@@ -57,6 +52,14 @@ export function SignupForm({
     }
     setFieldErrors({});
     setPending(true);
+
+    // The typeahead cites ~70k institutions; materialize the chosen one before
+    // Better Auth inserts the user, so the foreign key is always valid.
+    if (college && !(await ensureCollegeRow(college))) {
+      setPending(false);
+      setError("We couldn't save that college. Pick it again and retry.");
+      return;
+    }
 
     const payload = {
       name,
@@ -130,35 +133,7 @@ export function SignupForm({
           error={fieldErrors.dob}
         />
 
-        <div className="flex flex-col gap-1.5">
-          <label htmlFor="collegeId" className="text-muted text-sm font-medium">
-            College
-          </label>
-          <select
-            id="collegeId"
-            name="collegeId"
-            defaultValue=""
-            aria-invalid={fieldErrors.collegeId ? true : undefined}
-            className={[
-              "bg-surface text-ink h-12 w-full appearance-none rounded-xl border px-4",
-              fieldErrors.collegeId ? "border-danger" : "border-line",
-            ].join(" ")}
-          >
-            <option value="" disabled>
-              Select your college
-            </option>
-            {colleges.map((college) => (
-              <option key={college.id} value={college.id}>
-                {college.name} — {college.city}
-              </option>
-            ))}
-          </select>
-          {fieldErrors.collegeId ? (
-            <p role="alert" className="text-danger text-xs">
-              {fieldErrors.collegeId}
-            </p>
-          ) : null}
-        </div>
+        <CollegeCombobox onPick={setCollege} error={fieldErrors.collegeId} />
 
         {error ? (
           <p

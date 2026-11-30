@@ -5,10 +5,10 @@ import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
 import { PhotoUploader } from "@/components/app/photo-uploader";
 import { Button } from "@/components/ui/button";
+import { CollegeCombobox } from "@/components/ui/college-combobox";
 import { Input } from "@/components/ui/input";
+import { ensureCollegeRow, type PickedCollege } from "@/lib/colleges/client";
 import { completeOnboarding } from "@/server/actions/profile";
-
-type College = { id: number; name: string; city: string };
 type Intent = "dating" | "friends" | "see-where-it-goes";
 type PromptDraft = { question: string; answer: string; custom: boolean };
 
@@ -40,10 +40,10 @@ const INTENTS: { value: Intent; title: string; body: string }[] = [
 const STEPS = ["Basics", "Photo", "Prompts", "Intent"] as const;
 
 export function Wizard({
-  colleges,
+  initialCollege,
   initial,
 }: {
-  colleges: College[];
+  initialCollege: PickedCollege | null;
   initial: {
     name: string;
     collegeId: number | null;
@@ -65,6 +65,7 @@ export function Wizard({
 
   const [name, setName] = useState(initial.name);
   const [collegeId, setCollegeId] = useState<number | null>(initial.collegeId);
+  const [college, setCollege] = useState<PickedCollege | null>(initialCollege);
   const [year, setYear] = useState<number | null>(initial.year);
   const [branch, setBranch] = useState(initial.branch);
   const [height, setHeight] = useState(initial.heightCm ? String(initial.heightCm) : "");
@@ -107,6 +108,19 @@ export function Wizard({
     if (collegeId === null || year === null) return;
     setSaving(true);
     setError(null);
+
+    // A college picked from the full directory may not have a row yet. The
+    // stored college arrives without a state, so it never needs re-ensuring.
+    if (
+      college &&
+      college.state.length > 0 &&
+      college.id !== initial.collegeId &&
+      !(await ensureCollegeRow(college))
+    ) {
+      setSaving(false);
+      setError("We couldn't save that college. Pick it again and retry.");
+      return;
+    }
 
     const result = await completeOnboarding({
       basics: {
@@ -176,23 +190,13 @@ export function Wizard({
               autoComplete="name"
             />
 
-            <label className="flex flex-col gap-1.5">
-              <span className="text-muted text-sm font-medium">College</span>
-              <select
-                value={collegeId ?? ""}
-                onChange={(event) => setCollegeId(Number(event.target.value))}
-                className="bg-surface border-line focus:border-accent h-12 rounded-xl border px-3"
-              >
-                <option value="" disabled>
-                  Select your college
-                </option>
-                {colleges.map((college) => (
-                  <option key={college.id} value={college.id}>
-                    {college.name} — {college.city}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <CollegeCombobox
+              initial={initialCollege}
+              onPick={(picked) => {
+                setCollege(picked);
+                setCollegeId(picked?.id ?? null);
+              }}
+            />
 
             <div className="grid grid-cols-2 gap-3">
               <label className="flex flex-col gap-1.5">

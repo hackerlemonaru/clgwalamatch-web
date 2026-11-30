@@ -121,6 +121,44 @@ async function tokenFor(
   return { url: provider.url, token, provider: provider.id };
 }
 
+type CallRow = typeof calls.$inferSelect;
+type Partner = Awaited<ReturnType<typeof partnerOf>>;
+
+/** The call already open for this match, as this person should see it. */
+async function reuseOpen(
+  open: CallRow,
+  userId: string,
+  partner: Partner,
+): Promise<{ ok: true; call: CallView } | { ok: false; code: string; message: string }> {
+  const role = open.callerId === userId ? "caller" : "callee";
+  if (role === "callee" && open.status === "ringing") {
+    // They are already ringing me; answer that instead of ringing them.
+    return { ok: false, code: "INCOMING", message: "They’re already calling you." };
+  }
+  const media = await tokenFor(open, userId, partner.name);
+  if (!media) {
+    return {
+      ok: false,
+      code: "CALLS_UNAVAILABLE",
+      message: "Calling is temporarily unavailable. Try again in a minute.",
+    };
+  }
+  return {
+    ok: true,
+    call: {
+      id: open.id,
+      kind: open.kind as CallKind,
+      status: open.status as CallStatus,
+      role,
+      partner,
+      url: media.url,
+      token: media.token,
+      provider: media.provider,
+      createdAt: open.createdAt.toISOString(),
+    },
+  };
+}
+
 /**
  * Start a call, or hand back the one already in progress for this match.
  *
@@ -158,37 +196,12 @@ export async function startCall(
 
   const partner = await partnerOf(parties.otherId);
 
-  if (open) {
-    const role = open.callerId === userId ? "caller" : "callee";
-    if (role === "callee" && open.status === "ringing") {
-      // They are already ringing me; answer that instead of ringing them.
-      return { ok: false, code: "INCOMING", message: "They’re already calling you." };
-    }
-    const media = await tokenFor(open, userId, partner.name);
-    if (!media) {
-      return {
-        ok: false,
-        code: "CALLS_UNAVAILABLE",
-        message: "Calling is temporarily unavailable. Try again in a minute.",
-      };
-    }
-    return {
-      ok: true,
-      call: {
-        id: open.id,
-        kind: open.kind as CallKind,
-        status: open.status as CallStatus,
-        role,
-        partner,
-        url: media.url,
-        token: media.token,
-        provider: media.provider,
-        createdAt: open.createdAt.toISOString(),
-      },
-    };
-  }
+  if (open) return reuseOpen(open, userId, partner);
 
-  const provider = await pickProvider(avoid);
+  // A brand-new ring must not be handed to a project that died seconds ago and
+  // is still inside the 60s health cache, so this pick probes for real. Ring
+  // migration (readCall) keeps the cache: it does not need a fresh answer.
+  const provider = await pickProvider(avoid, true);
   if (!provider) {
     return {
       ok: false,
@@ -210,10 +223,28 @@ export async function startCall(
       providerUrl: provider.url,
       room,
     })
+    // The partial unique index `calls_one_open_per_match` makes a double tap on
+    // two devices resolve to one row: the loser inserts nothing and reuses the
+    // winner below instead of throwing.
+    .onConflictDoNothing()
     .returning();
 
   if (!row) {
-    return { ok: false, code: "CALLS_UNAVAILABLE", message: "Couldn’t start the call." };
+    const [winner] = await getDb()
+      .select()
+      .from(calls)
+      .where(
+        and(eq(calls.matchId, matchId), inArray(calls.status, ["ringing", "active"])),
+      )
+      .limit(1);
+    if (!winner) {
+      return {
+        ok: false,
+        code: "CALLS_UNAVAILABLE",
+        message: "Couldn’t start the call.",
+      };
+    }
+    return reuseOpen(winner, userId, partner);
   }
 
   const token = await roomToken(provider, room, userId, "You");
@@ -311,6 +342,16 @@ export async function readCall(callId: string, userId: string): Promise<CallView
   return { ...base, url: provider.url, token, provider: provider.id };
 }
 
+/** What the row says now, after a guarded update refused to change it. */
+async function currentStatus(callId: string): Promise<CallStatus | undefined> {
+  const [row] = await getDb()
+    .select({ status: calls.status })
+    .from(calls)
+    .where(eq(calls.id, callId))
+    .limit(1);
+  return row ? (row.status as CallStatus) : undefined;
+}
+
 export async function answerCall(
   callId: string,
   userId: string,
@@ -335,34 +376,52 @@ export async function answerCall(
   const isCallee = row.calleeId === userId;
 
   if (action === "accept") {
-    if (!isCallee || row.status !== "ringing") return { ok: false };
-    await getDb()
+    if (!isCallee) return { ok: false, status: row.status as CallStatus };
+    /**
+     * Only a ring may become a live call. The status predicate is the whole
+     * point: without it an accept that lands a millisecond after the caller
+     * hung up (or after the 45s timeout) would resurrect a dead call into
+     * "active" on both phones.
+     */
+    const [updated] = await getDb()
       .update(calls)
       .set({ status: "active", answeredAt: new Date() })
-      .where(eq(calls.id, callId));
+      .where(and(eq(calls.id, callId), eq(calls.status, "ringing")))
+      .returning({ status: calls.status });
+    if (!updated) return { ok: false, status: await currentStatus(callId) };
     return { ok: true, status: "active" };
   }
 
   if (action === "decline") {
-    if (!isCallee) return { ok: false };
-    await getDb()
+    if (!isCallee) return { ok: false, status: row.status as CallStatus };
+    const [updated] = await getDb()
       .update(calls)
       .set({ status: "declined", endedAt: new Date() })
-      .where(and(eq(calls.id, callId), eq(calls.status, "ringing")));
+      .where(and(eq(calls.id, callId), eq(calls.status, "ringing")))
+      .returning({ status: calls.status });
+    // The call already went live, was cancelled or timed out: say so instead of
+    // reporting a decline that never happened.
+    if (!updated) return { ok: false, status: await currentStatus(callId) };
     return { ok: true, status: "declined" };
   }
 
-  await getDb()
+  const [updated] = await getDb()
     .update(calls)
     .set({ status: "ended", endedAt: new Date() })
-    .where(and(eq(calls.id, callId), inArray(calls.status, ["ringing", "active"])));
+    .where(and(eq(calls.id, callId), inArray(calls.status, ["ringing", "active"])))
+    .returning({ status: calls.status });
 
-  return { ok: true, status: "ended" };
+  // Hanging up twice is not an error; report the state that actually holds.
+  return { ok: true, status: updated ? "ended" : await currentStatus(callId) };
 }
 
 /** The newest ring waiting for this person, for the in-app incoming banner. */
 export async function pendingCall(userId: string): Promise<CallView | null> {
   await expireStale();
+  // The app-wide ringer polls this for every signed-in person, which makes it
+  // the natural clock for housekeeping: a ghost `active` row is closed here
+  // rather than by a job nobody scheduled.
+  await sweepCalls();
 
   const [row] = await getDb()
     .select()

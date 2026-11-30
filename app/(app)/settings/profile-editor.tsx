@@ -33,6 +33,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
+import { AvatarPicker } from "@/components/app/avatar-picker";
 import { BannerPicker } from "@/components/app/banner-picker";
 import { PhotoUploader } from "@/components/app/photo-uploader";
 import { RangeSlider } from "@/components/ui/range-slider";
@@ -163,10 +164,13 @@ export function ProfileEditor({
   profile,
   blocked,
   pulse,
+  canAdmin = false,
 }: {
   profile: OwnProfile;
   blocked: BlockedPerson[];
   pulse: ProfilePulse;
+  /** Computed server-side from ADMIN_EMAILS; never inferred in the browser. */
+  canAdmin?: boolean;
 }) {
   const router = useRouter();
 
@@ -411,40 +415,11 @@ export function ProfileEditor({
 
         <div className="relative z-[1] -mt-[46px] px-4">
           <div className="flex items-end gap-3">
-            <button
-              type="button"
-              onClick={() => {
-                haptic("tap");
-                setPreviewOpen(true);
-              }}
-              className="tap raise-press relative size-[78px] shrink-0 rounded-full"
-              aria-label="Preview your card"
-            >
-              {/* 1.5px of warm gradient standing in for a ring. */}
-              <span
-                aria-hidden
-                className="absolute inset-0 rounded-full"
-                style={{
-                  backgroundImage:
-                    "linear-gradient(150deg, color-mix(in oklab, var(--color-accent) 65%, transparent), color-mix(in oklab, var(--color-ember) 55%, transparent))",
-                }}
-              />
-              <span className="absolute inset-[1.5px] overflow-hidden rounded-full bg-[var(--color-surface)] shadow-[0_10px_24px_rgba(0,0,0,0.5)]">
-                {cover ? (
-                  <Image
-                    src={cover}
-                    alt={profile.name}
-                    fill
-                    sizes="78px"
-                    className="object-cover"
-                  />
-                ) : (
-                  <span className="text-muted grid size-full place-items-center text-[20px] font-bold">
-                    {profile.name.slice(0, 1)}
-                  </span>
-                )}
-              </span>
-            </button>
+            <AvatarPicker
+              name={profile.name}
+              initialAvatar={profile.avatar}
+              banner={profile.banner}
+            />
 
             <div className="mb-1.5 min-w-0 flex-1">
               <div className="flex items-start justify-between gap-2">
@@ -1218,8 +1193,14 @@ export function ProfileEditor({
         <div className="flex max-h-[74vh] flex-col gap-3.5 overflow-y-auto pb-2">
           <div className="flex items-center gap-3 rounded-2xl border border-[color-mix(in_oklab,var(--color-line)_70%,transparent)] bg-[color-mix(in_oklab,var(--color-surface)_85%,transparent)] p-3">
             <span className="relative size-11 shrink-0 overflow-hidden rounded-full bg-[var(--color-raised)]">
-              {cover ? (
-                <Image src={cover} alt="" fill sizes="44px" className="object-cover" />
+              {profile.avatar || cover ? (
+                <Image
+                  src={profile.avatar ?? cover!}
+                  alt=""
+                  fill
+                  sizes="44px"
+                  className="object-cover"
+                />
               ) : null}
             </span>
             <div className="min-w-0 flex-1">
@@ -1304,6 +1285,15 @@ export function ProfileEditor({
             >
               <LogOut size={16} aria-hidden /> Log out
             </button>
+            {canAdmin ? (
+              <Link
+                href="/admin"
+                className="border-accent/35 bg-accent/10 text-accent-soft flex h-11 items-center gap-3 rounded-2xl border px-4 text-[13px] font-semibold"
+              >
+                <Shield size={16} aria-hidden /> Admin panel
+                <ChevronRight size={15} className="ml-auto" aria-hidden />
+              </Link>
+            ) : null}
             <button
               type="button"
               onClick={() => {
@@ -1780,7 +1770,9 @@ function PulseCard({ pulse }: { pulse: ProfilePulse }) {
  * reduced motion (and no JavaScript at all) shows the real figure immediately.
  */
 function CountUp({ value, duration = 520 }: { value: number; duration?: number }) {
-  const [shown, setShown] = useState(value);
+  // Starts at 0, not at `value`: painting the final number and then resetting
+  // it to 0 is a visible flash, which is exactly what a count-up must not do.
+  const [shown, setShown] = useState(0);
 
   useEffect(() => {
     if (typeof window === "undefined") return;

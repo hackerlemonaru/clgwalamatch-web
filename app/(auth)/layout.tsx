@@ -13,7 +13,9 @@ export default function AuthLayout({ children }: { children: React.ReactNode }) 
           <ArrowLeft size={20} strokeWidth={1.5} />
         </Link>
       </div>
-      <main className="flex flex-1 flex-col justify-center pb-10">{children}</main>
+      <main className="mx-auto flex w-full max-w-[420px] flex-1 flex-col justify-center pb-10 lg:px-2">
+        {children}
+      </main>
     </div>
   );
 }

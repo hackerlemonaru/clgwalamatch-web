@@ -132,19 +132,23 @@ Environments: `local`, `staging`, `production`. Never share secrets between them
 after sign-in, the user-agent and the session id. Nothing else. The newest three
 rows per person are kept by the sign-in hook itself.
 
-The 90-day purge is a single statement; run it from the host's cron (or a
-DigitalOcean scheduled job) once a day:
+The 90-day purge is scheduled, not a command somebody remembers to run.
+`vercel.json` registers a cron at 03:15 UTC that calls
+`/api/cron/maintenance`, which authorises with `Authorization: Bearer
+$CRON_SECRET`, deletes `login_events` older than 90 days, hard-deletes accounts
+soft-deleted more than 90 days ago, and sweeps calls older than any real call.
+It answers with counts, never with rows. On the Hobby plan Vercel runs a cron at
+most once a day, which is exactly the cadence this needs.
+
+On a host that is not Vercel, the same job is one curl:
 
 ```bash
-psql "$DATABASE_URL" -c "delete from login_events where created_at < now() - interval '90 days';"
-psql "$DATABASE_URL" -c "delete from safety_audit_log where created_at < now() - interval '365 days';"
+15 3 * * *  curl -fsS -H "Authorization: Bearer $CRON_SECRET" \
+  https://www.clgwalamatch.in/api/cron/maintenance >> /var/log/cwm-retention.log 2>&1
 ```
 
-Crontab on the droplet:
-
-```cron
-15 3 * * *  psql "$DATABASE_URL" -c "delete from login_events where created_at < now() - interval '90 days'" >> /var/log/cwm-retention.log 2>&1
-```
+`safety_audit_log` is owner-visible history and is deliberately **not** trimmed
+by that job; rotate it manually after a year if it ever grows.
 
 Notes that must keep being true:
 
@@ -165,6 +169,33 @@ Notes that must keep being true:
 - Set the real grievance mailbox before public launch; the pages currently use
   `grievance@clgwalamatch.in` and `support@clgwalamatch.app`.
 - `PHOTO_AUTO_APPROVE` must be `false` before public launch (M2 in the audit).
+
+## 6a. Admin console
+
+- Set `ADMIN_EMAILS` in Vercel Production (comma-separated). Unset means
+  `/admin` returns 404 for everyone, including the owner.
+- The session email must ALSO be verified. Sign in with Google for the
+  allowlisted address; a password signup leaves `email_verified` false and is
+  refused. This is deliberate: an allowlist keyed on an unverified address can
+  be claimed by anyone who registers it first.
+- Admin mutations are same-origin + JSON only, rate limited (60 reads/min,
+  20 mutations/min), and every view/action writes `admin_audit_log` with the
+  acting admin and `sha256(ip + BETTER_AUTH_SECRET)`. The retention job never
+  purges that table; keep it for at least 365 days.
+- `drizzle/0011_*.sql` adds `users.account_status`, `profiles.suspect`,
+  `matches.source` and `admin_audit_log`. Take an owner-approved Neon
+  backup/branch, then run `pnpm db:migrate` before using `/admin`.
+- `/admin` sends `X-Robots-Tag: noindex` and `Cache-Control: no-store`, and
+  `robots.txt` disallows it.
+
+## 6b. College directory
+
+`public/data/colleges.json` is the AISHE directory (69,974 institutions,
+~1.34 MB gzipped), fetched lazily by the signup/onboarding typeahead. The page
+no longer embeds the list. A picked college is materialized once by
+`POST /api/colleges/ensure`, so `colleges` only holds institutions someone
+selected. Regenerate with `node scripts/collect-colleges.mjs --input <dump>`;
+the hand-picked first 120 ids are preserved. Attribution: THIRD_PARTY_DATA.md.
 
 ## 7. Android app
 

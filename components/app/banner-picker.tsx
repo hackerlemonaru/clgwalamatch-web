@@ -1,6 +1,6 @@
 "use client";
 
-import { Camera, Loader2, Trash2 } from "lucide-react";
+import { Camera, Loader2, Pencil, Trash2 } from "lucide-react";
 import Image from "next/image";
 import { useRef, useState } from "react";
 
@@ -105,6 +105,8 @@ export function BannerPicker({
         >
           {busy ? (
             <Loader2 size={12} className="animate-spin" aria-hidden />
+          ) : url ? (
+            <Pencil size={12} aria-hidden />
           ) : (
             <Camera size={13} aria-hidden />
           )}

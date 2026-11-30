@@ -32,6 +32,9 @@ export const LIMITS = {
   poll: { points: 2000, windowMs: 60 * 60 * 1000 },
   /** Call invites. A real person starts a handful an hour, never 40. */
   call: { points: 40, windowMs: 60 * 60 * 1000 },
+  /** Admin console reads: 60/min. Mutations: 20/min. */
+  adminRead: { points: 60, windowMs: 60 * 1000 },
+  adminMutation: { points: 20, windowMs: 60 * 1000 },
 } satisfies Record<string, Limit>;
 
 function sweep(now: number): void {

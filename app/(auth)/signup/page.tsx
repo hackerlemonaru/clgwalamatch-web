@@ -1,10 +1,7 @@
-import { asc } from "drizzle-orm";
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { getSession } from "@/lib/auth/session";
 import { isAgeVerified } from "@/lib/auth/verified";
-import { getDb } from "@/lib/db";
-import { colleges } from "@/lib/db/schema";
 import { googleAuthEnabled } from "@/lib/env";
 import { AuthMark } from "@/components/ui/auth-mark";
 import { SignupForm } from "./signup-form";
@@ -25,15 +22,12 @@ export default async function SignupPage() {
     redirect((await isAgeVerified(session.user.id)) ? "/discover" : "/onboarding/age");
   }
 
-  const collegeOptions = await getDb()
-    .select({ id: colleges.id, name: colleges.name, city: colleges.city })
-    .from(colleges)
-    .orderBy(asc(colleges.name));
-
   return (
     <div className="flex flex-col gap-7">
       <AuthMark />
-      <SignupForm colleges={collegeOptions} googleEnabled={googleAuthEnabled()} />
+      {/* The college list is a static asset fetched by the typeahead, not rows
+          embedded in this page: the directory is ~70k institutions. */}
+      <SignupForm googleEnabled={googleAuthEnabled()} />
     </div>
   );
 }

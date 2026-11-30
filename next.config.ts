@@ -56,6 +56,19 @@ const nextConfig: NextConfig = {
     // cache them for a year instead of paying for re-optimisation.
     minimumCacheTTL: 31536000,
   },
+  async rewrites() {
+    /**
+     * Android App Links verification fetches a fixed path. A directory whose
+     * name starts with a dot is not a route segment Next will serve, so the
+     * handler lives at /api/assetlinks and the well-known path forwards to it.
+     */
+    return [
+      {
+        source: "/.well-known/assetlinks.json",
+        destination: "/api/assetlinks",
+      },
+    ];
+  },
   async headers() {
     const https = appOrigin?.startsWith("https://") ?? false;
 
@@ -133,6 +146,21 @@ const nextConfig: NextConfig = {
         // Bucket keys and signed URLs must never sit in a shared cache.
         source: "/api/:path*",
         headers: [{ key: "Cache-Control", value: "private, no-store" }],
+      },
+      {
+        // The admin console must never be indexed or cached anywhere.
+        source: "/admin/:path*",
+        headers: [
+          { key: "X-Robots-Tag", value: "noindex, nofollow, noarchive" },
+          { key: "Cache-Control", value: "private, no-store" },
+        ],
+      },
+      {
+        source: "/admin",
+        headers: [
+          { key: "X-Robots-Tag", value: "noindex, nofollow, noarchive" },
+          { key: "Cache-Control", value: "private, no-store" },
+        ],
       },
     ];
   },

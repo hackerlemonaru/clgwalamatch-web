@@ -120,11 +120,16 @@ export async function providerReport(): Promise<
 
 /**
  * The project to use for a call. `avoid` is the one that just failed on the
- * client; it is tried last so a retry actually lands somewhere else. Returns
- * null when nothing is configured or every project is down — the UI then says
- * calls are unavailable instead of handing out a token that cannot connect.
+ * client; it is tried last so a retry actually lands somewhere else. `force`
+ * re-probes instead of trusting the 60s cache, which is what a brand-new ring
+ * wants: a project that died seconds ago must not receive it. Returns null when
+ * nothing is configured or every project is down — the UI then says calls are
+ * unavailable instead of handing out a token that cannot connect.
  */
-export async function pickProvider(avoid?: string | null): Promise<CallProvider | null> {
+export async function pickProvider(
+  avoid?: string | null,
+  force = false,
+): Promise<CallProvider | null> {
   const list = callProviders();
   if (list.length === 0) return null;
 
@@ -133,7 +138,7 @@ export async function pickProvider(avoid?: string | null): Promise<CallProvider 
     : list;
 
   for (const provider of ordered) {
-    if (await providerHealthy(provider)) return provider;
+    if (await providerHealthy(provider, force)) return provider;
   }
   return null;
 }

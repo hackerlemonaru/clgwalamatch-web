@@ -1780,7 +1780,9 @@ function PulseCard({ pulse }: { pulse: ProfilePulse }) {
  * reduced motion (and no JavaScript at all) shows the real figure immediately.
  */
 function CountUp({ value, duration = 520 }: { value: number; duration?: number }) {
-  const [shown, setShown] = useState(value);
+  // Starts at 0, not at `value`: painting the final number and then resetting
+  // it to 0 is a visible flash, which is exactly what a count-up must not do.
+  const [shown, setShown] = useState(0);
 
   useEffect(() => {
     if (typeof window === "undefined") return;

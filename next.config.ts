@@ -56,6 +56,19 @@ const nextConfig: NextConfig = {
     // cache them for a year instead of paying for re-optimisation.
     minimumCacheTTL: 31536000,
   },
+  async rewrites() {
+    /**
+     * Android App Links verification fetches a fixed path. A directory whose
+     * name starts with a dot is not a route segment Next will serve, so the
+     * handler lives at /api/assetlinks and the well-known path forwards to it.
+     */
+    return [
+      {
+        source: "/.well-known/assetlinks.json",
+        destination: "/api/assetlinks",
+      },
+    ];
+  },
   async headers() {
     const https = appOrigin?.startsWith("https://") ?? false;
 

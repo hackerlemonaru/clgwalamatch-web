@@ -733,6 +733,15 @@ export const calls = pgTable(
     ),
     index("calls_match_created_idx").on(t.matchId, sql`${t.createdAt} desc`),
     index("calls_callee_status_idx").on(t.calleeId, t.status, sql`${t.createdAt} desc`),
+    /**
+     * One open call per match, enforced by the database rather than by the
+     * read-then-insert in startCall: two phones double-tapping "call" at the
+     * same moment would otherwise create two rings. Partial, so history
+     * (declined/ended/missed) is unconstrained.
+     */
+    uniqueIndex("calls_one_open_per_match")
+      .on(t.matchId)
+      .where(sql`${t.status} in ('ringing','active')`),
   ],
 );
 

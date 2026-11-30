@@ -58,6 +58,8 @@ android {
 
 dependencies {
     implementation("androidx.core:core:1.13.1")
+    // Google sign-in runs in a Chrome Custom Tab, never in the WebView.
+    implementation("androidx.browser:browser:1.8.0")
     implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
     implementation("androidx.webkit:webkit:1.11.0")
 }

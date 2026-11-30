@@ -28,6 +28,25 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!--
+                The OAuth callback returning from the Custom Tab. Verified against
+                /.well-known/assetlinks.json (app/api/assetlinks/route.ts), which
+                needs ANDROID_SHA256_FINGERPRINTS set in the deployment; while the
+                link is unverified the callback simply stays in the browser.
+            -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="www.clgwalamatch.in"
+                    android:pathPrefix="/api/auth" />
+                <data
+                    android:scheme="https"
+                    android:host="clgwalamatch.in"
+                    android:pathPrefix="/api/auth" />
+            </intent-filter>
         </activity>
     </application>
 </manifest>

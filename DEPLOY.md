@@ -132,19 +132,23 @@ Environments: `local`, `staging`, `production`. Never share secrets between them
 after sign-in, the user-agent and the session id. Nothing else. The newest three
 rows per person are kept by the sign-in hook itself.
 
-The 90-day purge is a single statement; run it from the host's cron (or a
-DigitalOcean scheduled job) once a day:
+The 90-day purge is scheduled, not a command somebody remembers to run.
+`vercel.json` registers a cron at 03:15 UTC that calls
+`/api/cron/maintenance`, which authorises with `Authorization: Bearer
+$CRON_SECRET`, deletes `login_events` older than 90 days, hard-deletes accounts
+soft-deleted more than 90 days ago, and sweeps calls older than any real call.
+It answers with counts, never with rows. On the Hobby plan Vercel runs a cron at
+most once a day, which is exactly the cadence this needs.
+
+On a host that is not Vercel, the same job is one curl:
 
 ```bash
-psql "$DATABASE_URL" -c "delete from login_events where created_at < now() - interval '90 days';"
-psql "$DATABASE_URL" -c "delete from safety_audit_log where created_at < now() - interval '365 days';"
+15 3 * * *  curl -fsS -H "Authorization: Bearer $CRON_SECRET" \
+  https://www.clgwalamatch.in/api/cron/maintenance >> /var/log/cwm-retention.log 2>&1
 ```
 
-Crontab on the droplet:
-
-```cron
-15 3 * * *  psql "$DATABASE_URL" -c "delete from login_events where created_at < now() - interval '90 days'" >> /var/log/cwm-retention.log 2>&1
-```
+`safety_audit_log` is owner-visible history and is deliberately **not** trimmed
+by that job; rotate it manually after a year if it ever grows.
 
 Notes that must keep being true:
 

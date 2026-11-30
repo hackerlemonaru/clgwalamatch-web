@@ -69,6 +69,37 @@ keystore, alias and both passwords as repository secrets
 today; wire those secrets into a `signingConfigs` block when the first Play
 release is actually planned.
 
+## Google sign-in (Custom Tab + App Links)
+
+Google's OAuth endpoint refuses embedded WebViews (`disallowed_useragent`) and
+its policy forbids them outright, so the Google button leaves the WebView:
+
+1. `shouldOverrideUrlLoading` spots `accounts.google.*` and opens a **Chrome
+   Custom Tab** — the user's real browser session, visible address bar.
+2. Google returns to `https://www.clgwalamatch.in/api/auth/callback/google`.
+   The manifest declares that path as a verified **App Link**, so Android hands
+   it back to `MainActivity`, which loads it in the WebView. The session cookie
+   is then written where the page lives and the app is signed in.
+3. Verification is `/.well-known/assetlinks.json`, served by
+   `app/api/assetlinks/route.ts` from two environment variables:
+   `ANDROID_SHA256_FINGERPRINTS` (colon-separated, comma for several) and
+   `ANDROID_PACKAGE_NAME` (default `in.clgwalamatch.app`). Until the fingerprint
+   is set the JSON is `[]`, the link stays unverified and the callback simply
+   finishes in the browser instead.
+
+Get the fingerprint from the signing key:
+
+```bash
+keytool -list -v -keystore release.jks -alias clgwalamatch | grep SHA256
+```
+
+The debug APK is signed by the debug keystore, so it needs _that_ fingerprint
+(`~/.android/debug.keystore`, password `android`) to test the return path. Email
+and password sign-in stay inside the WebView, untouched.
+
+**This path needs one run on a physical device.** It is the reviewed plan, not a
+verified fix: no emulator or phone has completed it yet.
+
 ## Permissions, and why each exists
 
 | Permission             | Used for                               | When it is asked                                        |
@@ -89,4 +120,6 @@ in-app sheet and the Android prompt.
 - forwards the file picker so photo upload works,
 - grants mic/geolocation to web content only after the Android permission,
 - pull-to-refresh,
-- accepts third-party cookies so the Google OAuth round trip completes.
+- sends `accounts.google.*` to a Chrome Custom Tab, never to the WebView, and
+  takes the callback back over an https App Link, so Google never answers
+  `disallowed_useragent`.

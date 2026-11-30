@@ -12,20 +12,40 @@ import { logger, newRequestId } from "@/lib/observability/logger";
 
 const schema = z.object({
   dob: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  /**
+   * The checkbox is not decoration: this action is the only place a Google
+   * account can record consent, and it is reachable directly, so the tick is
+   * checked here rather than trusted from the form.
+   */
+  consent: z.boolean().optional(),
 });
 
 /**
  * Second half of the 18+ gate. Email signups are checked during account
  * creation; OAuth signups arrive without a DOB and must come through here
  * before any protected surface will render.
+ *
+ * This is also where a Google account's DPDP consent is recorded: signup for
+ * them is a Google consent screen plus this step, and until now nothing wrote
+ * `consent_at` for that path at all.
  */
-export async function verifyAge(input: { dob: string }): Promise<ActionResult<null>> {
+export async function verifyAge(input: {
+  dob: string;
+  consent?: boolean;
+}): Promise<ActionResult<null>> {
   const requestId = newRequestId();
   const parsed = schema.safeParse(input);
   if (!parsed.success) return fail("VALIDATION_FAILED");
 
   const session = await getSession();
   if (!session) return fail("AUTH_UNAUTHENTICATED");
+
+  if (parsed.data.consent !== true) {
+    return fail(
+      "VALIDATION_FAILED",
+      "Tick the box to accept the Privacy Policy and Terms, and confirm you are 18 or older.",
+    );
+  }
 
   const decision = evaluateDob(parsed.data.dob);
   if (!decision.ok) {
@@ -40,7 +60,12 @@ export async function verifyAge(input: { dob: string }): Promise<ActionResult<nu
 
   await getDb()
     .update(users)
-    .set({ dob: decision.dob, ageVerifiedAt: new Date() })
+    .set({
+      dob: decision.dob,
+      ageVerifiedAt: new Date(),
+      // Stamped server-side, at the moment this person actually agreed.
+      consentAt: new Date(),
+    })
     .where(eq(users.id, session.user.id));
 
   logger.info("age_verified", { requestId, userId: session.user.id });

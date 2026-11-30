@@ -71,6 +71,13 @@
       "when": 1795962559273,
       "tag": "0009_clammy_masque",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1796039935238,
+      "tag": "0010_lazy_mordo",
+      "breakpoints": true
     }
   ]
 }

@@ -78,6 +78,13 @@
       "when": 1796039935238,
       "tag": "0010_lazy_mordo",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796045925644,
+      "tag": "0011_gifted_stark_industries",
+      "breakpoints": true
     }
   ]
 }

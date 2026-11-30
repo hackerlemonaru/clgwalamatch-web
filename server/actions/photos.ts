@@ -1,6 +1,6 @@
 "use server";
 
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, gte, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { requireVerifiedUserId } from "@/lib/auth/guard";
@@ -59,7 +59,8 @@ export async function makePrimaryPhoto(input: {
   await db
     .update(photos)
     .set({ ord: sql`${photos.ord} + 1` })
-    .where(eq(photos.userId, userId));
+    // Never shift the avatar (ord -1) when the gallery is reordered.
+    .where(and(eq(photos.userId, userId), gte(photos.ord, 0)));
   await db.update(photos).set({ ord: 0 }).where(eq(photos.id, target.id));
 
   revalidatePath("/settings");

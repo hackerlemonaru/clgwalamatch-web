@@ -2,6 +2,7 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { cache } from "react";
 import { isAgeVerified } from "./verified";
+import { accountState } from "@/lib/admin/account-status";
 import { getAuth } from "./server";
 
 export type SessionUser = {
@@ -50,6 +51,12 @@ export const requireEligibleUser = cache(async (): Promise<Session> => {
   const session = await requireSession();
   if (!(await isAgeVerified(session.user.id))) {
     redirect("/onboarding/age");
+  }
+  // Freeze/ban is checked on every gated request, not only at sign-in, so a
+  // session created before the action cannot keep browsing.
+  const state = await accountState(session.user.id);
+  if (state !== "active") {
+    redirect(`/account-frozen?state=${state}`);
   }
   return session;
 });

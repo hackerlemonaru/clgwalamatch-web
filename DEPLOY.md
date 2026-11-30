@@ -170,6 +170,33 @@ Notes that must keep being true:
   `grievance@clgwalamatch.in` and `support@clgwalamatch.app`.
 - `PHOTO_AUTO_APPROVE` must be `false` before public launch (M2 in the audit).
 
+## 6a. Admin console
+
+- Set `ADMIN_EMAILS` in Vercel Production (comma-separated). Unset means
+  `/admin` returns 404 for everyone, including the owner.
+- The session email must ALSO be verified. Sign in with Google for the
+  allowlisted address; a password signup leaves `email_verified` false and is
+  refused. This is deliberate: an allowlist keyed on an unverified address can
+  be claimed by anyone who registers it first.
+- Admin mutations are same-origin + JSON only, rate limited (60 reads/min,
+  20 mutations/min), and every view/action writes `admin_audit_log` with the
+  acting admin and `sha256(ip + BETTER_AUTH_SECRET)`. The retention job never
+  purges that table; keep it for at least 365 days.
+- `drizzle/0011_*.sql` adds `users.account_status`, `profiles.suspect`,
+  `matches.source` and `admin_audit_log`. Take an owner-approved Neon
+  backup/branch, then run `pnpm db:migrate` before using `/admin`.
+- `/admin` sends `X-Robots-Tag: noindex` and `Cache-Control: no-store`, and
+  `robots.txt` disallows it.
+
+## 6b. College directory
+
+`public/data/colleges.json` is the AISHE directory (69,974 institutions,
+~1.34 MB gzipped), fetched lazily by the signup/onboarding typeahead. The page
+no longer embeds the list. A picked college is materialized once by
+`POST /api/colleges/ensure`, so `colleges` only holds institutions someone
+selected. Regenerate with `node scripts/collect-colleges.mjs --input <dump>`;
+the hand-picked first 120 ids are preserved. Attribution: THIRD_PARTY_DATA.md.
+
 ## 7. Android app
 
 See `android/README.md`. In short: every push that touches `android/**` builds a

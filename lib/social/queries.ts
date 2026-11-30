@@ -400,6 +400,8 @@ export type OwnProfile = {
   prompts: { question: string; answer: string }[];
   age: number;
   banner: string | null;
+  /** Dedicated avatar (photos row at ord -1), null when never uploaded. */
+  avatar: string | null;
   interests: string[];
   hometown: string | null;
   lifestyle: Record<string, string>;
@@ -448,7 +450,8 @@ export async function getOwnProfile(userId: string): Promise<OwnProfile | null> 
         ord: photos.ord,
       })
       .from(photos)
-      .where(eq(photos.userId, userId))
+      // The avatar is the same table at ord -1; it has its own slot above.
+      .where(and(eq(photos.userId, userId), gte(photos.ord, 0)))
       .orderBy(photos.ord, photos.createdAt),
   ]);
 
@@ -476,6 +479,7 @@ export async function getOwnProfile(userId: string): Promise<OwnProfile | null> 
     banner: row.bannerKey
       ? `/api/media/${row.bannerKey.split("/").map(encodeURIComponent).join("/")}`
       : null,
+    avatar: gallery.find((photo) => photo.ord === -1)?.url ?? null,
     interests: row.interests ?? [],
     hometown: row.hometown ?? null,
     lifestyle: row.lifestyle ?? {},

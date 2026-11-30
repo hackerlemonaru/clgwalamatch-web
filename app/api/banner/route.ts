@@ -97,13 +97,29 @@ export async function POST(request: Request) {
     .where(eq(profiles.userId, userId))
     .limit(1);
 
-  await db
-    .insert(profiles)
-    .values({ userId, lookingFor: "see-where-it-goes", bannerKey: key })
-    .onConflictDoUpdate({ target: profiles.userId, set: { bannerKey: key } });
+  // Upload first, commit second. If the commit fails, the new object is
+  // removed and the old banner stays live — never the other way around.
+  try {
+    await db
+      .insert(profiles)
+      .values({ userId, lookingFor: "see-where-it-goes", bannerKey: key })
+      .onConflictDoUpdate({ target: profiles.userId, set: { bannerKey: key } });
+  } catch (dbError) {
+    await deleteObject(key).catch(() => undefined);
+    logger.error("banner_commit_failed", { requestId, userId, error: String(dbError) });
+    return error("INTERNAL", 500, "Couldn't save that cover. Try again.");
+  }
 
   if (previous?.bannerKey) {
-    await deleteObject(previous.bannerKey).catch(() => undefined);
+    await deleteObject(previous.bannerKey).catch((deleteError) => {
+      // Orphaned object: the key is in the log so retention can sweep it.
+      logger.warn("media_orphan", {
+        requestId,
+        userId,
+        key: previous.bannerKey,
+        error: String(deleteError),
+      });
+    });
   }
 
   logger.info("banner_uploaded", { requestId, userId });
@@ -124,7 +140,13 @@ export async function DELETE() {
 
   if (previous?.bannerKey) {
     await db.update(profiles).set({ bannerKey: null }).where(eq(profiles.userId, userId));
-    await deleteObject(previous.bannerKey).catch(() => undefined);
+    await deleteObject(previous.bannerKey).catch((deleteError) => {
+      logger.warn("media_orphan", {
+        userId,
+        key: previous.bannerKey,
+        error: String(deleteError),
+      });
+    });
   }
 
   return NextResponse.json({ ok: true, data: null });

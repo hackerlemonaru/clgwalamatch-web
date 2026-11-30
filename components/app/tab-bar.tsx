@@ -61,7 +61,7 @@ export function TabBar() {
   return (
     <nav
       aria-label="Main"
-      className="fixed inset-x-0 bottom-0 z-40 mx-auto w-full max-w-[430px] px-3"
+      className="fixed inset-x-0 bottom-0 z-40 mx-auto w-full max-w-[430px] px-3 lg:hidden"
       style={{ paddingBottom: "calc(0.5rem + var(--safe-bottom))" }}
     >
       {/* Stronger than the sheet glass: a bright event card scrolling underneath

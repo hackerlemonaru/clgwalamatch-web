@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, gte, sql } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { requireVerifiedUserId } from "@/lib/auth/guard";
 import { WARM_COPY } from "@/lib/contracts/result";
@@ -55,7 +55,8 @@ export async function POST(request: Request) {
   const [counted] = await db
     .select({ count: sql<number>`count(*)::int` })
     .from(photos)
-    .where(eq(photos.userId, userId));
+    // The avatar (ord -1) does not use one of the five gallery slots.
+    .where(and(eq(photos.userId, userId), gte(photos.ord, 0)));
 
   if (Number(counted?.count ?? 0) >= MAX_PHOTOS) {
     return error(
@@ -153,7 +154,7 @@ export async function GET() {
       url: sql<string>`case when ${photos.url} is not null then ${photos.url} else '/api/media/' || ${photos.r2Key} end`,
     })
     .from(photos)
-    .where(and(eq(photos.userId, userId)))
+    .where(and(eq(photos.userId, userId), gte(photos.ord, 0)))
     .orderBy(photos.ord, photos.createdAt);
 
   return NextResponse.json({ ok: true, data: { photos: gallery } });

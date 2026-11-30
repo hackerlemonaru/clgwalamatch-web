@@ -1,10 +1,7 @@
-import { asc } from "drizzle-orm";
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { requireSession } from "@/lib/auth/session";
 import { isAgeVerified } from "@/lib/auth/verified";
-import { getDb } from "@/lib/db";
-import { colleges } from "@/lib/db/schema";
 import { getOwnProfile } from "@/lib/social/queries";
 import { Wizard } from "./wizard";
 
@@ -15,13 +12,7 @@ export default async function OnboardingPage() {
   const session = await requireSession("/onboarding");
   if (!(await isAgeVerified(session.user.id))) redirect("/onboarding/age");
 
-  const [profile, collegeOptions] = await Promise.all([
-    getOwnProfile(session.user.id),
-    getDb()
-      .select({ id: colleges.id, name: colleges.name, city: colleges.city })
-      .from(colleges)
-      .orderBy(asc(colleges.name)),
-  ]);
+  const profile = await getOwnProfile(session.user.id);
 
   const complete =
     Boolean(profile?.year) &&
@@ -32,7 +23,16 @@ export default async function OnboardingPage() {
 
   return (
     <Wizard
-      colleges={collegeOptions}
+      initialCollege={
+        profile?.collegeId && profile.collegeName
+          ? {
+              id: profile.collegeId,
+              name: profile.collegeName,
+              city: profile.collegeCity ?? "",
+              state: "",
+            }
+          : null
+      }
       initial={{
         name: profile?.name ?? session.user.name,
         collegeId: profile?.collegeId ?? null,

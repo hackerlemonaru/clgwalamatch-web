@@ -1,4 +1,5 @@
-import { and, asc, desc, eq, isNull, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, ne, notInArray, sql, type SQL } from "drizzle-orm";
+import { moderatedUserIds } from "@/lib/admin/account-status";
 import { getDb } from "@/lib/db";
 import { colleges, profiles, users } from "@/lib/db/schema";
 import { ageFromDob } from "@/lib/dates";
@@ -141,6 +142,8 @@ export async function discoverBatch(
 ): Promise<DiscoveryPage> {
   const cursor = decodeCursor(cursorRaw);
   const score = scoreSql(viewer);
+  // Frozen and banned accounts never enter the deck, and never see anyone.
+  const moderated = await moderatedUserIds();
 
   const location =
     viewer.collegeId !== null || viewer.metro !== null
@@ -149,6 +152,7 @@ export async function discoverBatch(
 
   const where = and(
     ne(users.id, viewer.userId),
+    moderated.length > 0 ? notInArray(users.id, moderated) : undefined,
     isNull(users.deletedAt),
     sql`${users.dob} is not null`,
     // Age window, evaluated on the only side that matters (the candidate's).

@@ -360,7 +360,7 @@ export function DiscoverDeck({
   return (
     // -1.5rem cancels the shell's pb-tabbar so the card never creates a page
     // scrollbar behind its own overflow-hidden.
-    <div className="relative flex h-[calc(100dvh-var(--tabbar-height)-var(--safe-bottom)-1.5rem)] flex-col overflow-hidden">
+    <div className="relative flex h-[calc(100dvh-var(--tabbar-height)-var(--safe-bottom)-1.5rem)] flex-col overflow-hidden lg:mx-auto lg:h-[calc(100dvh-2rem)] lg:w-full lg:max-w-[460px] lg:rounded-[28px] lg:ring-1 lg:ring-[var(--color-line)]">
       <header
         className="absolute inset-x-0 top-0 z-20 px-4 pb-8"
         style={{ paddingTop: "calc(1.6rem + var(--safe-top))" }}

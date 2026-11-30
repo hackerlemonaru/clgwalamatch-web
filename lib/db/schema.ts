@@ -80,12 +80,22 @@ export const users = pgTable(
      * (`pnpm db:demo:clean`) before real launch, without touching real users.
      */
     isDemo: boolean("is_demo").notNull().default(false),
+    /**
+     * Admin moderation state. `frozen` and `banned` block sign-in and hide the
+     * profile from discovery; only an admin can move a row back to `active`.
+     * The gate reads this on every request (lib/admin/account-status.ts).
+     */
+    accountStatus: text("account_status").notNull().default("active"),
   },
   (t) => [
     // Portable stand-in for citext: no extension required on any host.
     uniqueIndex("users_email_lower_unique").on(sql`lower(${t.email})`),
     index("users_college_id_idx").on(t.collegeId),
     index("users_deleted_at_idx").on(t.deletedAt),
+    check(
+      "users_account_status_check",
+      sql`${t.accountStatus} in ('active','frozen','banned')`,
+    ),
   ],
 );
 
@@ -181,6 +191,8 @@ export const profiles = pgTable("profiles", {
     .default(sql`'{}'::jsonb`),
   /** Hostel / PG / Day scholar / With family — the "Living in" chip. */
   living: text("living"),
+  /** Admin triage marker only: changes nothing public. */
+  suspect: boolean("suspect").notNull().default(false),
   /** Optional game tiles (valorant, bgmi, …). Cap is enforced in the action. */
   games: jsonb("games")
     .$type<string[]>()
@@ -245,9 +257,12 @@ export const matches = pgTable(
     userB: text("user_b")
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
+    /** pair (a like-back) | admin (created from the owner console). */
+    source: text("source").notNull().default("pair"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
+    check("matches_source_check", sql`${t.source} in ('pair','admin')`),
     uniqueIndex("matches_pair_unique").on(t.userA, t.userB),
     check("matches_ordered_pair_check", sql`${t.userA} < ${t.userB}`),
     index("matches_user_b_idx").on(t.userB),
@@ -676,6 +691,34 @@ export const safetyAuditLog = pgTable(
   (t) => [index("safety_audit_log_created_idx").on(sql`${t.createdAt} desc`)],
 );
 
+/**
+ * Admin console trail. Append-only: every view and every moderation action
+ * writes one row, with the acting admin and a keyed hash of the request IP.
+ * The retention job never purges this table.
+ */
+export const adminAuditLog = pgTable(
+  "admin_audit_log",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    adminEmail: text("admin_email").notNull(),
+    action: text("action").notNull(),
+    targetUserId: text("target_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    details: jsonb("details")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    /** sha256(ip + BETTER_AUTH_SECRET); the raw address is never stored. */
+    ipHash: text("ip_hash"),
+  },
+  (t) => [
+    index("admin_audit_log_created_idx").on(sql`${t.createdAt} desc`),
+    index("admin_audit_log_target_idx").on(t.targetUserId),
+  ],
+);
+
 /** Every visit to the owner audit surface leaves a row. */
 export const samacharAuditLog = pgTable(
   "samachar_audit_log",
@@ -759,3 +802,4 @@ export type AnonMessage = typeof anonMessages.$inferSelect;
 export type Photo = typeof photos.$inferSelect;
 export type SamacharPost = typeof samacharPosts.$inferSelect;
 export type Call = typeof calls.$inferSelect;
+export type AdminAuditEntry = typeof adminAuditLog.$inferSelect;

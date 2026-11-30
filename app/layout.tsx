@@ -44,8 +44,8 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   return (
     <html lang="en" className={manrope.variable}>
       <body>
-        {/* One centered shell everywhere: phone width on desktop, nothing bespoke. */}
-        <div className="relative mx-auto flex min-h-dvh w-full max-w-[430px] flex-col">
+        {/* Phone width below lg; the app shell owns the desktop grid from there. */}
+        <div className="relative mx-auto flex min-h-dvh w-full max-w-[430px] flex-col lg:max-w-none">
           {children}
         </div>
       </body>

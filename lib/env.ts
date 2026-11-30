@@ -44,6 +44,13 @@ const serverSchema = z.object({
 
   /** Owner email: unlocks the demo-data console in settings. */
   OWNER_EMAIL: z.string().email().optional(),
+
+  /**
+   * Admin console allowlist, comma-separated. Unset means /admin is a 404 for
+   * everyone, including the owner. Checked server-side on every render and
+   * every admin API call (lib/admin/access.ts) — never trusted from the client.
+   */
+  ADMIN_EMAILS: z.string().optional(),
 });
 
 export type ServerEnv = z.infer<typeof serverSchema>;
@@ -74,6 +81,20 @@ export function photoAutoApprove(): boolean {
 export function isOwnerEmail(email: string | null | undefined): boolean {
   const owner = env().OWNER_EMAIL?.toLowerCase();
   return Boolean(owner && email && email.toLowerCase() === owner);
+}
+
+/** Parsed admin allowlist. Empty when unset or malformed — fail closed. */
+export function adminEmails(): string[] {
+  const raw = env().ADMIN_EMAILS ?? "";
+  return raw
+    .split(",")
+    .map((email) => email.trim().toLowerCase())
+    .filter((email) => email.includes("@"));
+}
+
+export function isAdminEmail(email: string | null | undefined): boolean {
+  if (!email) return false;
+  return adminEmails().includes(email.trim().toLowerCase());
 }
 
 export function googleAuthEnabled(): boolean {

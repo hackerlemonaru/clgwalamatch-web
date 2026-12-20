@@ -415,3 +415,113 @@ used alongside the model before expecting production traffic at these levels.
 - Local verification: `pnpm lint` passed, `pnpm typecheck` passed, full
   `TEST_DATABASE_URL=postgres://cwm@127.0.0.1:55432/cwm_test pnpm test` passed
   **22 files / 126 tests**, and the standalone Next build passed.
+
+## 14. Complete work log
+
+1. **NOVA inspection.** Connected over SSH through the existing Cloudflare
+   Access path and recorded host, OS, kernel, CPU, memory, HDD/SMART, mounts,
+   Node.js, PostgreSQL, swap, ZRAM, cgroup slices, memory-controller files and
+   `/run/nova-memory/status.json`. Read the existing tunnel and DNS routing
+   without changing SSH authentication, passwords, authorized keys or tunnel
+   settings beyond the additive ChatMesh route.
+2. **Memory-controller review and host measurements.** Reviewed the installed
+   controller, writeback tier and slice policy. Confirmed Cloudflared and SSH
+   were excluded from targeted reclamation and that the existing controller was
+   preserved. Measured sequential disk I/O, `pg_test_fsync` durability latency,
+   SMART state, CPU temperature, swap devices and filesystem free space.
+3. **Staging artifact build.** Built the Next.js standalone API on Windows.
+   Used an elevated build for symlinks, restored top-level pnpm packages and
+   Linux sharp/libvips packages dropped when copying the dereferenced tree, and
+   added a `createRequire` banner for esbuild ESM bundles.
+4. **Service installation.** Created service user `chatmesh`; installed
+   root-owned files under `/opt/chatmesh/{bin,api}`, root-only environment at
+   `/etc/chatmesh/chatmesh.env` (`0600`) and data at `/var/lib/chatmesh`. Placed
+   API, gateway, PostgreSQL, agent and hardware probe in
+   `novachatmesh-critical.slice`, and outbox/backup/quota workers in
+   `novachatmesh-background.slice` with cgroup memory limits. Enabled all
+   services and timers.
+5. **Staging database.** Initialized loopback-only PostgreSQL 17 on
+   `127.0.0.1:55432` with durable WAL/fsync settings, applied migrations through
+   `0015`, and seeded synthetic staging data. Verified PostgreSQL was reachable
+   only on loopback and that the existing NOVA controller, SSH and tunnel units
+   remained unchanged.
+6. **Public route.** Added the proxied DNS CNAME
+   `chatmesh.clgwalamatch.in` and the additive `nova-os` tunnel ingress rule to
+   `http://localhost:8787`, while preserving `clgwalamatch.in`,
+   `ssh.clgwalamatch.in` and the catch-all 404. Verified public `/healthz` 200,
+   unauthenticated `/publish` 401 and a two-user authenticated WebSocket session
+   with publish, delivery and reconnect.
+7. **Phase 3 control-plane code.** Added migration `0015` (`node_telemetry`,
+   `database_placements`), NOVA health/hysteresis, capacity model, snapshot,
+   database-placement planner, telemetry ingest and admin snapshot endpoints,
+   the authenticated `/admin/infrastructure` page, quota-aware provider
+   registration/collection, and telemetry/quota-aware realtime selection and
+   outbox publishing. Added matching tests and benchmark/load scripts.
+8. **Provider registry and quota.** Registered 13 provider nodes across the
+   available accounts without approving candidates automatically, collected 18
+   quota samples, and recorded a non-destructive placement plan for partition
+   `default` (`action: none`, `source_has_runway`). Did not change
+   `DATABASE_URL` automatically or move data.
+9. **Telemetry validation and fix.** Ran the NOVA node agent live. Its initial
+   memory limits (`24M/48M`) caused RSS growth, `D` state and stalled probes,
+   which correctly drove the node to `draining`. Raised limits to `64M/128M`,
+   restarted the agent, verified normal telemetry, and confirmed recovery to
+   `healthy` at `2026-12-20T19:48:31Z` after three healthy samples.
+10. **Load and durability benchmarks.** Ran synthetic 50/100/250/500-user
+    tests over the public WebSocket path, loopback API HTTP path and core
+    PostgreSQL chat path. All requests completed without failures; measurements
+    and saturation points are recorded in Section 7 and the result JSON files.
+11. **Backup, restore and outage tests.** Ran encrypted checkpoint and daily
+    backups to the existing staging R2 prefix, restored the daily dump into a
+    fresh `chatmesh_restore_test` database with zero row-count mismatches, and
+    verified checkpoint deferral under `defer_optional_jobs`. Stopped and
+    restarted the gateway and PostgreSQL to verify health responses and
+    recovery.
+12. **Outbox bug fix.** Found sequential publishing and missing expired-lease
+    reclamation. Changed publishing to parallel provider/channel fan-out with
+    bounded row concurrency and made `claimOutboxBatch` reclaim expired leases.
+    Rebuilt and redeployed the API and worker. All 900 synthetic outbox rows
+    reached `published`.
+13. **Final checks and cleanup.** Ran lint, typecheck, the full local test suite
+    (22 files / 126 tests) and standalone build, wrote this report and result
+    JSON files, removed temporary secret-bearing staging uploads from
+    `/home/aru`, and committed and pushed `b0953fe` to `origin/feat/chatmesh`.
+    A final check after the commit confirmed all 9 staging services/timers
+    active, API `readyz` 200, gateway/public `/healthz` 200, and local lint,
+    typecheck and 126 tests passing.
+
+## 15. Source files changed in commit `b0953fe`
+
+**Application and UI**
+
+- `app/admin/admin-nav.tsx`
+- `app/admin/infrastructure/page.tsx`
+- `app/admin/infrastructure/auto-refresh.tsx`
+- `app/api/admin/chatmesh/infrastructure/route.ts`
+- `app/api/chatmesh/node/telemetry/route.ts`
+
+**Database and library code**
+
+- `drizzle/0015_chatmesh_phase3.sql`, `drizzle/meta/0015_snapshot.json`,
+  `drizzle/meta/_journal.json`
+- `lib/db/schema.ts`
+- `lib/chatmesh/infra/{nova,capacity,database-placement,snapshot}.ts`
+- `lib/chatmesh/infra/{infra,telemetry-selection}.test.ts`
+- `lib/chatmesh/core/chat.ts`
+- `lib/chatmesh/realtime/{dispatch,select}.ts`
+- `lib/chatmesh/realtime/realtime.test.ts`
+
+**Scripts and services**
+
+- `scripts/chatmesh/{load-gateway.mjs,load-http.mjs,bench-core.ts,outbox-worker.ts,db-placement.ts}`
+- `scripts/chatmesh/{backup,collect-quota,register-providers}.ts`
+- `services/laptop-gateway/{server.mjs,nova-node-agent.mjs}`
+- `services/nova/*` (systemd units and timers, `install-nova.sh`,
+  `hardware-probe.sh`, `postgresql.conf`, `pg_hba.conf`)
+
+**Configuration, docs and build/test setup**
+
+- `.env.example`, `next.config.ts`, `package.json`, `eslint.config.mjs`,
+  `vitest.config.ts`
+- `docs/chatmesh/phase-3-report.md`
+- `docs/chatmesh/phase-3-results/{gateway-load,http-load,core-bench,infrastructure-snapshot}.json`

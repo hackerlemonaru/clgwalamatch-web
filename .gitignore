@@ -8,6 +8,7 @@ coverage/
 .env
 .env.*
 !.env.example
+.secrets/
 # local credentials / paste-ready env for the host; never committed
 .vercel-token
 vercel-env.txt

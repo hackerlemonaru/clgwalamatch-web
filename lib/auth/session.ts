@@ -1,8 +1,7 @@
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { cache } from "react";
-import { isAgeVerified } from "./verified";
-import { accountState } from "@/lib/admin/account-status";
+import { accountGate } from "./verified";
 import { needsGender } from "./gender";
 import { getAuth } from "./server";
 
@@ -50,19 +49,25 @@ export async function requireSession(nextPath?: string): Promise<Session> {
  */
 export const requireEligibleUser = cache(async (): Promise<Session> => {
   const session = await requireSession();
-  if (!(await isAgeVerified(session.user.id))) {
+  // One fail-closed gate read covers 18+, deletion and moderation state.
+  const gate = await accountGate(session.user.id);
+  if (gate === "underage") {
     redirect("/onboarding/age");
+  }
+  if (gate === "frozen" || gate === "banned") {
+    redirect(`/account-frozen?state=${gate}`);
+  }
+  if (gate === "revoked") {
+    redirect("/signin");
+  }
+  if (gate === "unavailable") {
+    // Fail closed: do not render protected data when the gate cannot answer.
+    throw new Error("Account check is temporarily unavailable.");
   }
   // One-time gender completion for accounts created before the field existed
   // (and for Google accounts that skipped it).
   if (await needsGender(session.user.id)) {
     redirect("/onboarding/gender");
-  }
-  // Freeze/ban is checked on every gated request, not only at sign-in, so a
-  // session created before the action cannot keep browsing.
-  const state = await accountState(session.user.id);
-  if (state !== "active") {
-    redirect(`/account-frozen?state=${state}`);
   }
   return session;
 });

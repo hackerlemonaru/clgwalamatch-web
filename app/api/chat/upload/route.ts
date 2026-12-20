@@ -1,16 +1,26 @@
+import { and, eq, sql } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { requireVerifiedUserId } from "@/lib/auth/guard";
 import { WARM_COPY } from "@/lib/contracts/result";
+import { getDb } from "@/lib/db";
+import { attachmentIntents } from "@/lib/db/schema";
+import { ATTACHMENT_LIMITS, type AttachmentKind } from "@/lib/chatmesh/contracts";
 import { logger, newRequestId } from "@/lib/observability/logger";
 import { checkLimit } from "@/lib/ratelimit";
 import { declaredBodyTooLarge } from "@/lib/storage/limits";
-import { mediaUrl, putObject, storageConfigured } from "@/lib/storage/r2";
+import {
+  headObject,
+  mediaUrl,
+  presignPut,
+  putObject,
+  storageConfigured,
+} from "@/lib/storage/r2";
 import { AUDIO_MIME, IMAGE_MIME, sniffAudio, sniffImage } from "@/lib/storage/sniff";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-/** A photo in chat is capped like a profile photo; a voice note is capped too. */
+const INTENT_TTL_MS = 5 * 60 * 1000;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
 
@@ -21,12 +31,97 @@ function error(code: keyof typeof WARM_COPY, status: number, message?: string) {
   );
 }
 
+function normalizeMime(raw: string): string {
+  return raw.split(";")[0]!.trim().toLowerCase();
+}
+
+function extensionFor(kind: AttachmentKind, mime: string): string | null {
+  const table = ATTACHMENT_LIMITS[kind].mimes as Record<string, string>;
+  return table[mime] ?? null;
+}
+
+async function completeIntent(userId: string, key: string) {
+  const db = getDb();
+  const [intent] = await db
+    .select()
+    .from(attachmentIntents)
+    .where(
+      and(eq(attachmentIntents.objectKey, key), eq(attachmentIntents.userId, userId)),
+    )
+    .limit(1);
+
+  if (!intent) return error("NOT_FOUND", 404, "Upload not found.");
+  if (intent.status === "complete") {
+    return NextResponse.json({
+      ok: true,
+      data: { key, url: mediaUrl(key), mime: intent.expectedMime },
+    });
+  }
+  if (intent.status !== "pending" || intent.expiresAt.getTime() < Date.now()) {
+    return error("VALIDATION_FAILED", 410, "That upload expired. Try again.");
+  }
+
+  let head;
+  try {
+    head = await headObject(key);
+  } catch (headError) {
+    logger.error("chat_upload_head_failed", { userId, error: String(headError) });
+    return error("INTERNAL", 502, "Storage didn't answer. Try again.");
+  }
+  if (!head.exists) {
+    return error(
+      "VALIDATION_FAILED",
+      400,
+      "The file didn't finish uploading. Try again.",
+    );
+  }
+
+  const kind = intent.kind as AttachmentKind;
+  const limits = ATTACHMENT_LIMITS[kind];
+  const actualSize = head.contentLength;
+  const actualMime = head.contentType ? normalizeMime(head.contentType) : null;
+
+  if (
+    actualSize === null ||
+    actualSize <= 0 ||
+    actualSize > limits.maxBytes ||
+    actualSize > intent.expectedSize
+  ) {
+    return error("VALIDATION_FAILED", 413, "That file is larger than declared.");
+  }
+  if (actualMime && actualMime !== intent.expectedMime) {
+    return error(
+      "VALIDATION_FAILED",
+      400,
+      "That file type doesn't match what was promised.",
+    );
+  }
+
+  await db
+    .update(attachmentIntents)
+    .set({ status: "complete", completedAt: new Date() })
+    .where(
+      and(eq(attachmentIntents.id, intent.id), eq(attachmentIntents.status, "pending")),
+    );
+
+  return NextResponse.json({
+    ok: true,
+    data: { key, url: mediaUrl(key), mime: intent.expectedMime },
+  });
+}
+
 /**
- * Chat attachments: one door for photos and voice notes.
+ * Chat attachments.
  *
- * Same rules as profile photos — the server decides the key, sniffs the real
- * bytes, and returns an app-relative URL. The client never sees a bucket
- * credential, a signed URL or a key it chose.
+ * Preferred flow (keeps bytes out of the server function):
+ *   1. POST { action: "intent", kind, mime, size } -> scoped key + presigned PUT
+ *   2. browser PUTs the file directly to R2
+ *   3. POST { action: "complete", key } -> server HEADs the object, checks
+ *      owner/type/size, marks the intent complete; only then may a message
+ *      reference the key.
+ *
+ * Legacy multipart upload stays for old clients and small files; it creates
+ * the same completed intent row so send validation is uniform.
  */
 export async function POST(request: Request) {
   const requestId = newRequestId();
@@ -43,8 +138,117 @@ export async function POST(request: Request) {
 
   if (!checkLimit("upload", userId)) return error("RATE_LIMITED", 429);
 
-  // Largest accepted file is an 8 MB image; anything above that plus multipart
-  // overhead is refused before the body is buffered.
+  const contentType = request.headers.get("content-type") ?? "";
+  if (contentType.toLowerCase().includes("application/json")) {
+    let body: {
+      action?: unknown;
+      kind?: unknown;
+      mime?: unknown;
+      size?: unknown;
+      key?: unknown;
+    };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return error("VALIDATION_FAILED", 400);
+    }
+
+    if (body.action === "intent") {
+      const kind =
+        body.kind === "audio" ? "audio" : body.kind === "image" ? "image" : null;
+      if (!kind) return error("VALIDATION_FAILED", 400, "Unknown attachment kind.");
+      const mime = typeof body.mime === "string" ? normalizeMime(body.mime) : "";
+      const ext = extensionFor(kind, mime);
+      if (!ext) {
+        return error(
+          "VALIDATION_FAILED",
+          400,
+          kind === "image"
+            ? "That file isn't a JPG, PNG, WebP or AVIF image."
+            : "That recording type isn't supported.",
+        );
+      }
+      const size = typeof body.size === "number" ? Math.floor(body.size) : NaN;
+      const limits = ATTACHMENT_LIMITS[kind];
+      if (!Number.isFinite(size) || size <= 0 || size > limits.maxBytes) {
+        return error(
+          "VALIDATION_FAILED",
+          413,
+          kind === "image"
+            ? "That photo is over the 8 MB limit."
+            : "That voice note is over the 4 MB limit.",
+        );
+      }
+
+      const db = getDb();
+      // One live pending intent per user keeps abandoned-upload rows bounded.
+      await db
+        .update(attachmentIntents)
+        .set({ status: "expired" })
+        .where(
+          and(
+            eq(attachmentIntents.userId, userId),
+            eq(attachmentIntents.status, "pending"),
+            sql`${attachmentIntents.expiresAt} < now()`,
+          ),
+        );
+
+      const key = `chat/${userId}/${crypto.randomUUID()}.${ext}`;
+      const expiresAt = new Date(Date.now() + INTENT_TTL_MS);
+      await db.insert(attachmentIntents).values({
+        userId,
+        objectKey: key,
+        kind,
+        expectedMime: mime,
+        expectedSize: size,
+        expiresAt,
+      });
+
+      try {
+        const signed = await presignPut(key, {
+          contentType: mime,
+          expiresSeconds: Math.floor(INTENT_TTL_MS / 1000),
+        });
+        return NextResponse.json({
+          ok: true,
+          data: {
+            key,
+            url: mediaUrl(key),
+            mime,
+            uploadUrl: signed.uploadUrl,
+            headers: signed.headers,
+            expiresAt: expiresAt.toISOString(),
+          },
+        });
+      } catch (signError) {
+        logger.error("chat_upload_presign_failed", {
+          requestId,
+          userId,
+          error: String(signError),
+        });
+        return error("INTERNAL", 502, "Storage didn't answer. Try again.");
+      }
+    }
+
+    if (body.action === "complete") {
+      const key = typeof body.key === "string" ? body.key : "";
+      if (
+        !/^chat\/[A-Za-z0-9_-]+\/[A-Za-z0-9-]+\.(jpg|jpeg|png|webp|avif|webm|ogg|mp4|m4a)$/.test(
+          key,
+        )
+      ) {
+        return error("VALIDATION_FAILED", 400);
+      }
+      if (!key.startsWith(`chat/${userId}/`)) {
+        return error("NOT_FOUND", 404);
+      }
+      return completeIntent(userId, key);
+    }
+
+    return error("VALIDATION_FAILED", 400);
+  }
+
+  // --- Legacy multipart path (old clients, small files) ---------------------
   if (declaredBodyTooLarge(request, MAX_IMAGE_BYTES)) {
     return error("VALIDATION_FAILED", 413, "That attachment is over the 8 MB limit.");
   }
@@ -62,6 +266,7 @@ export async function POST(request: Request) {
     return error("VALIDATION_FAILED", 400, "Pick a file first.");
 
   const bytes = new Uint8Array(await file.arrayBuffer());
+  const db = getDb();
 
   if (kind === "audio") {
     if (file.size > MAX_AUDIO_BYTES) {
@@ -90,6 +295,16 @@ export async function POST(request: Request) {
       });
       return error("INTERNAL", 502, "The voice note didn't make it to storage.");
     }
+    await db.insert(attachmentIntents).values({
+      userId,
+      objectKey: key,
+      kind: "audio",
+      expectedMime: AUDIO_MIME[audio],
+      expectedSize: file.size,
+      status: "complete",
+      expiresAt: new Date(Date.now() + INTENT_TTL_MS),
+      completedAt: new Date(),
+    });
     return NextResponse.json({
       ok: true,
       data: { key, url: mediaUrl(key), mime: AUDIO_MIME[audio] },
@@ -125,6 +340,17 @@ export async function POST(request: Request) {
     });
     return error("INTERNAL", 502, "The photo didn't make it to storage.");
   }
+
+  await db.insert(attachmentIntents).values({
+    userId,
+    objectKey: key,
+    kind: "image",
+    expectedMime: IMAGE_MIME[image],
+    expectedSize: file.size,
+    status: "complete",
+    expiresAt: new Date(Date.now() + INTENT_TTL_MS),
+    completedAt: new Date(),
+  });
 
   return NextResponse.json({
     ok: true,

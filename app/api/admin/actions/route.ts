@@ -16,6 +16,12 @@ import {
   users,
 } from "@/lib/db/schema";
 import { deleteObject } from "@/lib/storage/r2";
+import {
+  enqueueMatchMediaDeletion,
+  enqueueObjectDeletion,
+  ensureConversation,
+} from "@/lib/chatmesh/core/chat";
+import { processDeletionJobs } from "@/lib/media/cleanup";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -172,7 +178,15 @@ export async function POST(request: Request) {
       .limit(1);
     if (!match) return notFound();
 
-    await db.delete(matches).where(eq(matches.id, input.matchId));
+    await db.transaction(async (tx) => {
+      await enqueueMatchMediaDeletion(tx, {
+        matchId: match.id,
+        actorId: "admin",
+        reason: "admin de_match",
+      });
+      await tx.delete(matches).where(eq(matches.id, match.id));
+    });
+    void processDeletionJobs(10).catch(() => undefined);
 
     await writeAdminAudit({
       adminEmail,
@@ -218,11 +232,21 @@ export async function POST(request: Request) {
 
     const created: { userA: string; userB: string }[] = [];
     for (const pair of pairs) {
-      const [row] = await db
-        .insert(matches)
-        .values({ ...pair, source: "admin" })
-        .onConflictDoNothing({ target: [matches.userA, matches.userB] })
-        .returning({ id: matches.id });
+      const row = await db.transaction(async (tx) => {
+        const [inserted] = await tx
+          .insert(matches)
+          .values({ ...pair, source: "admin" })
+          .onConflictDoNothing({ target: [matches.userA, matches.userB] })
+          .returning({ id: matches.id });
+        if (inserted) {
+          await ensureConversation(tx, {
+            matchId: inserted.id,
+            userA: pair.userA,
+            userB: pair.userB,
+          });
+        }
+        return inserted ?? null;
+      });
       if (row) created.push(pair);
     }
 
@@ -246,7 +270,12 @@ export async function POST(request: Request) {
 
   if (input.action === "delete_message" || input.action === "edit_message") {
     const [message] = await db
-      .select({ id: messages.id, matchId: messages.matchId, sender: messages.sender })
+      .select({
+        id: messages.id,
+        matchId: messages.matchId,
+        sender: messages.sender,
+        mediaKey: messages.mediaKey,
+      })
       .from(messages)
       .where(eq(messages.id, input.messageId))
       .limit(1);
@@ -254,7 +283,20 @@ export async function POST(request: Request) {
 
     if (input.action === "delete_message") {
       // Hard delete is an owner permission; the audit row keeps the record.
-      await db.delete(messages).where(eq(messages.id, message.id));
+      // The attachment key is queued for durable deletion in the same tx so a
+      // storage failure cannot leave private media behind.
+      await db.transaction(async (tx) => {
+        if (message.mediaKey) {
+          await enqueueObjectDeletion(tx, {
+            objectKey: message.mediaKey,
+            reason: "admin delete_message",
+            userId: message.sender,
+            subjectId: message.matchId,
+          });
+        }
+        await tx.delete(messages).where(eq(messages.id, message.id));
+      });
+      void processDeletionJobs(10).catch(() => undefined);
       await writeAdminAudit({
         adminEmail,
         action: "delete_message",

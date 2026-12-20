@@ -1,5 +1,6 @@
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
+import { markDbAttempt } from "./health";
 import * as schema from "./schema";
 
 /**
@@ -45,6 +46,14 @@ function createDb() {
     fetch_types: false,
     // Neon/Supabase/pg all work over this single client.
     prepare: false,
+    /**
+     * Record real query attempts for readiness checks. Readiness reads this
+     * marker instead of issuing its own `SELECT 1`, so a health checker never
+     * wakes a scale-to-zero database by itself.
+     */
+    debug: () => {
+      markDbAttempt();
+    },
   });
 
   globalForDb.__cwmSql = sql;

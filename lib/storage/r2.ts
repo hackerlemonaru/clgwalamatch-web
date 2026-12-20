@@ -97,9 +97,67 @@ export async function getObject(key: string): Promise<Response | null> {
 
 export async function deleteObject(key: string): Promise<void> {
   const config = storageConfig();
-  if (!config) return;
+  if (!config) throw new Error("R2 is not configured");
 
-  await client(config).fetch(objectUrl(config, key), { method: "DELETE" });
+  const response = await client(config).fetch(objectUrl(config, key), {
+    method: "DELETE",
+  });
+  // S3/R2 DELETE is idempotent: 204 for both an existing and a missing key.
+  if (!response.ok && response.status !== 404) {
+    throw new Error(`R2 delete failed: ${response.status}`);
+  }
+}
+
+/**
+ * Short-lived presigned PUT so the browser uploads bytes straight to R2.
+ * The Next server never buffers the file, which keeps uploads under the
+ * 4.5 MB Hobby request body limit for images up to 8 MB.
+ */
+export async function presignPut(
+  key: string,
+  input: { contentType: string; expiresSeconds?: number },
+): Promise<{ uploadUrl: string; headers: Record<string, string>; expiresAt: string }> {
+  const config = storageConfig();
+  if (!config) throw new Error("R2 is not configured");
+
+  const expiresSeconds = Math.max(30, Math.min(3600, input.expiresSeconds ?? 300));
+  const base = objectUrl(config, key);
+  const url = `${base}?X-Amz-Expires=${expiresSeconds}`;
+  const headers = { "Content-Type": input.contentType };
+
+  const signed = await client(config).sign(url, {
+    method: "PUT",
+    headers,
+    aws: { signQuery: true },
+  });
+
+  return {
+    uploadUrl: signed.url,
+    headers,
+    expiresAt: new Date(Date.now() + expiresSeconds * 1000).toISOString(),
+  };
+}
+
+export type HeadResult = {
+  exists: boolean;
+  status: number;
+  contentLength: number | null;
+  contentType: string | null;
+};
+
+export async function headObject(key: string): Promise<HeadResult> {
+  const config = storageConfig();
+  if (!config) throw new Error("R2 is not configured");
+
+  const response = await client(config).fetch(objectUrl(config, key), { method: "HEAD" });
+  return {
+    exists: response.ok,
+    status: response.status,
+    contentLength: response.headers.get("content-length")
+      ? Number(response.headers.get("content-length"))
+      : null,
+    contentType: response.headers.get("content-type"),
+  };
 }
 
 /** App-relative URL. Always works: the proxy streams from the private bucket. */

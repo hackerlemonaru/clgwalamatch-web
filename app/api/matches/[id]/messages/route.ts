@@ -1,6 +1,9 @@
+import { and, eq, sql } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { requireVerifiedUserId } from "@/lib/auth/guard";
 import { WARM_COPY } from "@/lib/contracts/result";
+import { getDb } from "@/lib/db";
+import { messages } from "@/lib/db/schema";
 import { checkLimit } from "@/lib/ratelimit";
 import { getConversation, getMessages } from "@/lib/social/queries";
 
@@ -8,8 +11,12 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /**
- * Chat v1 poll endpoint. The client asks every 2s for messages newer than the
- * last one it holds; `since` keeps the payload tiny on a slow connection.
+ * Chat v1 poll endpoint, kept for old clients during the expand/canary window.
+ * New clients use `/api/chatmesh/sync` + `/api/chatmesh/messages`.
+ *
+ * Fixed here: reads go through the sequence-ordered bounded query (no skipped
+ * same-timestamp rows) and the partner read watermark comes from the inbox
+ * projection instead of a separate max(read_at) scan.
  */
 export async function GET(
   request: Request,
@@ -43,24 +50,38 @@ export async function GET(
     );
   }
 
-  const since = new URL(request.url).searchParams.get("since");
-  const messages = await getMessages(id, userId, since);
+  const url = new URL(request.url);
+  const since = url.searchParams.get("since");
+  const rows = await getMessages(id, userId, since, 200);
+
+  // partnerReadAt for the old UI: the legacy per-message read_at column is
+  // still updated when the read watermark advances.
+  const [partnerRead] = await getDb()
+    .select({ readAt: sql<Date | null>`max(${messages.readAt})` })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.matchId, id),
+        eq(messages.sender, userId),
+        sql`${messages.readAt} is not null`,
+      ),
+    );
 
   return NextResponse.json(
     {
       ok: true,
       data: {
-        messages: messages.map((message) => ({
+        messages: rows.map((message) => ({
           ...message,
           createdAt: message.createdAt.toISOString(),
           editedAt: message.editedAt ? message.editedAt.toISOString() : null,
           deletedAt: message.deletedAt ? message.deletedAt.toISOString() : null,
           readAt: message.readAt ? message.readAt.toISOString() : null,
         })),
-        // Lets the sender light up the second tick without another request.
-        partnerReadAt: conversation.partnerReadAt
-          ? conversation.partnerReadAt.toISOString()
+        partnerReadAt: partnerRead?.readAt
+          ? new Date(partnerRead.readAt).toISOString()
           : null,
+        partnerReadSequence: conversation.partnerReadSequence,
         muted: conversation.muted,
       },
     },

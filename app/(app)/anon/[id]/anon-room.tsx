@@ -82,17 +82,26 @@ export function AnonRoom({
     });
   }, [messages.length]);
 
-  // Poll while open. Stops the moment either side ends it.
+  // Visible-only, single-flight sync. Stops the moment either side ends it.
   useEffect(() => {
     if (ended) return;
     let cancelled = false;
+    let inFlight = false;
 
     const poll = async () => {
+      if (inFlight || document.visibilityState !== "visible") return;
+      inFlight = true;
       const last = messagesRef.current.at(-1);
       const since = last && !last.pending ? last.createdAt : null;
+      const afterId =
+        last && !last.pending && !last.id.startsWith("temp-") ? last.id : null;
       try {
+        const params = new URLSearchParams();
+        if (since) params.set("since", since);
+        if (afterId) params.set("afterId", afterId);
+        const query = params.toString();
         const response = await fetch(
-          `/api/anon/${threadId}/messages${since ? `?since=${encodeURIComponent(since)}` : ""}`,
+          `/api/anon/${threadId}/messages${query ? `?${query}` : ""}`,
           { cache: "no-store" },
         );
         if (!response.ok || cancelled) return;
@@ -109,18 +118,26 @@ export function AnonRoom({
             const fresh = payload.data!.messages.filter(
               (message) => !known.has(message.id),
             );
-            return fresh.length > 0 ? [...current, ...fresh] : current;
+            return fresh.length > 0 ? [...current, ...fresh].slice(-300) : current;
           });
         }
       } catch {
         // A dropped poll on campus wifi is normal; the next tick catches up.
+      } finally {
+        inFlight = false;
       }
     };
 
-    const timer = window.setInterval(() => void poll(), 2400);
+    const timer = window.setInterval(() => void poll(), 4000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void poll();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    void poll();
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [ended, threadId]);
 

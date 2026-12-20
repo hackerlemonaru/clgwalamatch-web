@@ -36,8 +36,10 @@ export async function GET(
   }
 
   const { id } = await context.params;
-  const since = new URL(request.url).searchParams.get("since");
-  const found = await getAnonMessages(id, userId, since);
+  const search = new URL(request.url).searchParams;
+  const since = search.get("since");
+  const afterId = search.get("afterId");
+  const found = await getAnonMessages(id, userId, since, afterId);
 
   if (!found) {
     return NextResponse.json(

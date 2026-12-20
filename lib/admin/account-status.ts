@@ -3,14 +3,16 @@ import { getDb } from "@/lib/db";
 import { users } from "@/lib/db/schema";
 import { logger } from "@/lib/observability/logger";
 
-export type AccountState = "active" | "frozen" | "banned";
+export type AccountState = "active" | "frozen" | "banned" | "unavailable";
 
 /**
  * Reads the moderation state on every gate.
  *
- * Deliberately tolerant of a database that has not had the admin migration
- * applied yet: a missing column must not lock every student out of the app.
- * The admin console itself still needs the migration; this gate does not.
+ * Fail closed: if the database cannot answer, the answer is `unavailable`,
+ * never `active`. A moderation check that silently passes during an outage
+ * lets a frozen or banned account keep writing. The old "missing column"
+ * tolerance is gone because migration 0010 is part of the required schema
+ * version; a schema mismatch is an outage condition, not a reason to open up.
  */
 export async function accountState(userId: string): Promise<AccountState> {
   try {
@@ -19,11 +21,14 @@ export async function accountState(userId: string): Promise<AccountState> {
       .from(users)
       .where(eq(users.id, userId))
       .limit(1);
-    const value = row?.accountStatus;
-    return value === "frozen" || value === "banned" ? value : "active";
+    if (!row) return "unavailable";
+    const value = row.accountStatus;
+    if (value === "frozen" || value === "banned") return value;
+    if (value === "active") return "active";
+    return "unavailable";
   } catch (error) {
     logger.warn("account_status_unavailable", { error: String(error) });
-    return "active";
+    return "unavailable";
   }
 }
 
@@ -33,19 +38,13 @@ export async function isAccountActive(userId: string): Promise<boolean> {
 
 /**
  * Ids hidden from discovery because an admin froze or banned them.
- *
- * Returns [] if the admin migration has not been applied yet, so the deck keeps
- * working during a staged deploy instead of failing for every student.
+ * Fail closed: a database error propagates instead of returning `[]`, which
+ * would put moderated profiles back into the deck.
  */
 export async function moderatedUserIds(): Promise<string[]> {
-  try {
-    const rows = await getDb()
-      .select({ id: users.id })
-      .from(users)
-      .where(ne(users.accountStatus, "active"));
-    return rows.map((row) => row.id);
-  } catch (error) {
-    logger.warn("moderated_ids_unavailable", { error: String(error) });
-    return [];
-  }
+  const rows = await getDb()
+    .select({ id: users.id })
+    .from(users)
+    .where(ne(users.accountStatus, "active"));
+  return rows.map((row) => row.id);
 }

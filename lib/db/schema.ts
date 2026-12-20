@@ -1,8 +1,10 @@
 import { sql } from "drizzle-orm";
 import {
+  bigint,
   boolean,
   check,
   date,
+  doublePrecision,
   real,
   index,
   integer,
@@ -300,8 +302,199 @@ export const messages = pgTable(
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     readAt: timestamp("read_at", { withTimezone: true }),
+    /** Stable client-generated message id; makes retries return the same row. */
+    clientId: text("client_id"),
+    /** Per-conversation contiguous position in the durable event stream. */
+    sequence: bigint("sequence", { mode: "number" }),
+    /** Bumped on every edit or delete; stale mutations are rejected. */
+    revision: integer("revision").notNull().default(1),
   },
-  (t) => [index("messages_match_created_idx").on(t.matchId, t.createdAt)],
+  (t) => [
+    index("messages_match_created_idx").on(t.matchId, t.createdAt),
+    index("messages_match_sequence_idx").on(t.matchId, t.sequence),
+    uniqueIndex("messages_client_unique")
+      .on(t.matchId, t.sender, t.clientId)
+      .where(sql`${t.clientId} is not null`),
+    uniqueIndex("messages_match_sequence_unique")
+      .on(t.matchId, t.sequence)
+      .where(sql`${t.sequence} is not null`),
+    index("messages_sender_created_idx").on(t.sender, t.createdAt),
+    index("messages_media_key_idx").on(t.mediaKey),
+  ],
+);
+
+/**
+ * ChatMesh ordered event stream. One row per committed change in a
+ * conversation, numbered by the conversation's row-locked sequence counter.
+ * Existing messages are backfilled by migration 0013 with the same ids.
+ */
+export const messageEvents = pgTable(
+  "message_events",
+  {
+    eventId: uuid("event_id").primaryKey().defaultRandom(),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => matches.id, { onDelete: "cascade" }),
+    sequence: bigint("sequence", { mode: "number" }).notNull(),
+    /** message.created | message.edited | message.deleted | message.hidden |
+     *  receipt.delivered | receipt.read | conversation.cleared */
+    type: text("type").notNull(),
+    entityId: uuid("entity_id"),
+    actorId: text("actor_id"),
+    revision: integer("revision").notNull().default(1),
+    /** Minimal, already-authorized event data. Never a partner identity. */
+    payload: jsonb("payload")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("message_events_conversation_sequence_unique").on(
+      t.conversationId,
+      t.sequence,
+    ),
+    index("message_events_conversation_created_idx").on(t.conversationId, t.createdAt),
+  ],
+);
+
+/** Per-conversation contiguous event counter. Locked in the write transaction. */
+export const conversationStreams = pgTable("conversation_streams", {
+  conversationId: uuid("conversation_id")
+    .primaryKey()
+    .references(() => matches.id, { onDelete: "cascade" }),
+  lastSequence: bigint("last_sequence", { mode: "number" }).notNull().default(0),
+  minReplaySequence: bigint("min_replay_sequence", { mode: "number" })
+    .notNull()
+    .default(1),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/**
+ * Bounded inbox projection: one row per member per conversation. Replaces
+ * reading all message rows to build the chat list and unread count.
+ * lastReadSequence / lastDeliveredSequence are monotonic high watermarks.
+ */
+export const conversationInbox = pgTable(
+  "conversation_inbox",
+  {
+    matchId: uuid("match_id")
+      .notNull()
+      .references(() => matches.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    lastActivityAt: timestamp("last_activity_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    lastMessageAt: timestamp("last_message_at", { withTimezone: true }),
+    lastMessageId: uuid("last_message_id"),
+    lastPreview: text("last_preview"),
+    lastFromMe: boolean("last_from_me").notNull().default(false),
+    lastKind: text("last_kind"),
+    unreadCount: integer("unread_count").notNull().default(0),
+    lastReadSequence: bigint("last_read_sequence", { mode: "number" })
+      .notNull()
+      .default(0),
+    lastDeliveredSequence: bigint("last_delivered_sequence", { mode: "number" })
+      .notNull()
+      .default(0),
+    revision: integer("revision").notNull().default(0),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.matchId, t.userId] }),
+    index("conversation_inbox_user_activity_idx").on(
+      t.userId,
+      sql`${t.lastActivityAt} desc`,
+    ),
+  ],
+);
+
+/**
+ * Transactional outbox. Inserted in the same transaction as the mutation;
+ * workers dispatch it at least once. Realtime delivery is never required for
+ * a durable ACK.
+ */
+export const outboxEvents = pgTable(
+  "outbox_events",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    conversationId: uuid("conversation_id"),
+    topic: text("topic").notNull(),
+    payload: jsonb("payload")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    status: text("status").notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    availableAt: timestamp("available_at", { withTimezone: true }).notNull().defaultNow(),
+    leaseUntil: timestamp("lease_until", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    publishedAt: timestamp("published_at", { withTimezone: true }),
+    lastError: text("last_error"),
+  },
+  (t) => [
+    index("outbox_events_status_available_idx").on(t.status, t.availableAt),
+    index("outbox_events_created_idx").on(t.createdAt),
+  ],
+);
+
+/**
+ * Durable deletion manifest. Object keys are never forgotten just because an
+ * R2 delete failed or a row was hard-deleted: the job stays pending and is
+ * retried until storage confirms it is gone.
+ */
+export const deletionJobs = pgTable(
+  "deletion_jobs",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    subjectType: text("subject_type").notNull().default("object"),
+    subjectId: text("subject_id"),
+    objectKey: text("object_key").notNull(),
+    reason: text("reason").notNull(),
+    status: text("status").notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    availableAt: timestamp("available_at", { withTimezone: true }).notNull().defaultNow(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+    lastError: text("last_error"),
+  },
+  (t) => [
+    index("deletion_jobs_status_available_idx").on(t.status, t.availableAt),
+    uniqueIndex("deletion_jobs_pending_key_unique")
+      .on(t.objectKey)
+      .where(sql`${t.status} = 'pending'`),
+  ],
+);
+
+/**
+ * Attachment upload intents: a scoped, single-use key bound to its uploader,
+ * expected type and size. Bytes go browser -> R2 directly; the server verifies
+ * the stored object before any message may reference the key.
+ */
+export const attachmentIntents = pgTable(
+  "attachment_intents",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    objectKey: text("object_key").notNull(),
+    kind: text("kind").notNull(),
+    expectedMime: text("expected_mime").notNull(),
+    expectedSize: integer("expected_size").notNull(),
+    status: text("status").notNull().default("pending"),
+    messageId: uuid("message_id"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+  },
+  (t) => [
+    uniqueIndex("attachment_intents_key_unique").on(t.objectKey),
+    index("attachment_intents_user_idx").on(t.userId, t.createdAt),
+    index("attachment_intents_status_expiry_idx").on(t.status, t.expiresAt),
+  ],
 );
 
 /**
@@ -360,6 +553,13 @@ export const anonThreads = pgTable(
     check("anon_threads_no_self_check", sql`${t.userA} <> ${t.userB}`),
     index("anon_threads_user_a_idx").on(t.userA, t.createdAt),
     index("anon_threads_user_b_idx").on(t.userB, t.createdAt),
+    // One active anonymous pairing per person, enforced by the database.
+    uniqueIndex("anon_threads_one_active_a")
+      .on(t.userA)
+      .where(sql`${t.status} = 'active'`),
+    uniqueIndex("anon_threads_one_active_b")
+      .on(t.userB)
+      .where(sql`${t.status} = 'active'`),
   ],
 );
 
@@ -445,9 +645,20 @@ export const idempotencyKeys = pgTable(
       .references(() => users.id, { onDelete: "cascade" }),
     key: text("key").notNull(),
     scope: text("scope").notNull(),
+    /** Conversation or resource the key applies to; part of the payload check. */
+    scopeId: text("scope_id"),
+    /** Hash of the canonical request payload; a mismatch is a CONFLICT. */
+    payloadHash: text("payload_hash"),
+    /** pending while the mutation runs, done when the canonical result exists. */
+    status: text("status").notNull().default("done"),
+    response: jsonb("response").$type<unknown>(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [primaryKey({ columns: [t.userId, t.key] })],
+  (t) => [
+    primaryKey({ columns: [t.userId, t.key] }),
+    index("idempotency_keys_created_idx").on(t.createdAt),
+  ],
 );
 
 export const reports = pgTable(
@@ -816,6 +1027,103 @@ export const calls = pgTable(
       .on(t.matchId)
       .where(sql`${t.status} in ('ringing','active')`),
   ],
+);
+
+// --- ChatMesh provider registry and quota ledger ------------------------------
+//
+// Registry rows describe infrastructure resources by immutable UUID. They hold
+// secret *references* only; secrets stay in the server environment. Quota
+// samples and reservations are separate append/lease rows so admission can be
+// computed without contacting a provider on every request.
+
+export const providerNodes = pgTable(
+  "provider_nodes",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    /** neon | supabase | ably | cloudflare-worker | cloudflare-do | r2 | livekit |
+     *  vercel | laptop-pg | laptop-gateway */
+    kind: text("kind").notNull(),
+    name: text("name").notNull(),
+    /** e.g. core-pg, chat-store, realtime, gateway, controller, backup, media */
+    roles: jsonb("roles")
+      .$type<string[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    capabilities: jsonb("capabilities")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    priority: integer("priority").notNull().default(100),
+    /** new | verifying | healthy | warning | draining | read_only | quarantined | retired */
+    state: text("state").notNull().default("new"),
+    ownerApproved: boolean("owner_approved").notNull().default(false),
+    /** Environment variable name or secret-store reference; never a secret. */
+    secretRef: text("secret_ref"),
+    quotaScope: text("quota_scope").notNull(),
+    endpoint: text("endpoint"),
+    region: text("region"),
+    schemaVersion: integer("schema_version").notNull().default(1),
+    config: jsonb("config")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    version: integer("version").notNull().default(1),
+    lastHealthyAt: timestamp("last_healthy_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => new Date()),
+  },
+  (t) => [
+    uniqueIndex("provider_nodes_kind_name_unique").on(t.kind, t.name),
+    index("provider_nodes_state_idx").on(t.state),
+    check(
+      "provider_nodes_state_check",
+      sql`${t.state} in ('new','verifying','healthy','warning','draining','read_only','quarantined','retired')`,
+    ),
+  ],
+);
+
+export const providerQuotaSamples = pgTable(
+  "provider_quota_samples",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    nodeId: uuid("node_id")
+      .notNull()
+      .references(() => providerNodes.id, { onDelete: "cascade" }),
+    dimension: text("dimension").notNull(),
+    limitValue: doublePrecision("limit_value").notNull(),
+    usedValue: doublePrecision("used_value").notNull(),
+    reservedValue: doublePrecision("reserved_value").notNull().default(0),
+    /** dashboard | meter | estimate */
+    source: text("source").notNull().default("estimate"),
+    measuredAt: timestamp("measured_at", { withTimezone: true }).notNull().defaultNow(),
+    resetsAt: timestamp("resets_at", { withTimezone: true }),
+  },
+  (t) => [
+    index("provider_quota_samples_node_dimension_idx").on(
+      t.nodeId,
+      t.dimension,
+      t.measuredAt,
+    ),
+  ],
+);
+
+export const budgetReservations = pgTable(
+  "budget_reservations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    nodeId: uuid("node_id")
+      .notNull()
+      .references(() => providerNodes.id, { onDelete: "cascade" }),
+    dimension: text("dimension").notNull(),
+    amount: doublePrecision("amount").notNull(),
+    workload: text("workload").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("budget_reservations_node_expiry_idx").on(t.nodeId, t.expiresAt)],
 );
 
 export type User = typeof users.$inferSelect;

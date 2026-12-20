@@ -1,23 +1,23 @@
 import { NextResponse } from "next/server";
-import { sql } from "drizzle-orm";
+import { and, eq, lte, sql } from "drizzle-orm";
 import { LOGIN_EVENT_TTL_DAYS } from "@/lib/safety/login-events";
 import { sweepCalls } from "@/lib/calls/service";
 import { getDb } from "@/lib/db";
-import { loginEvents, users } from "@/lib/db/schema";
+import { anonQueue, loginEvents, outboxEvents, users } from "@/lib/db/schema";
+import { pruneIdempotencyKeys } from "@/lib/idempotency";
+import {
+  expireAttachmentIntents,
+  pendingDeletionCount,
+  processDeletionJobs,
+} from "@/lib/media/cleanup";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /**
- * The retention job the privacy policy promises.
- *
- * The policy says the sign-in log is deleted 90 days after it is written and
- * that a deleted account is purged; until now both were a documented `psql`
- * command in DEPLOY.md that no scheduler ever ran. Vercel cron calls this once
- * a day (see vercel.json) with `Authorization: Bearer $CRON_SECRET`.
- *
- * Nothing here is a user request: no session, no cookie, no body. The only
- * accepted caller is the scheduler, and the answer is counts, never rows.
+ * The scheduled maintenance job: retention, cleanup and durable queues.
+ * Called once a day by the Vercel cron (or a laptop timer) with
+ * `Authorization: Bearer $CRON_SECRET`. Idempotent; returns counts only.
  */
 export async function GET(request: Request) {
   const secret = process.env.CRON_SECRET;
@@ -37,7 +37,8 @@ export async function GET(request: Request) {
     .returning({ id: loginEvents.id });
 
   // 2. Soft-deleted accounts: after the same window, the row actually goes.
-  //    Sessions, accounts and profile rows cascade off users.
+  //    Deletion jobs have no FK to users, so pending object deletions survive
+  //    the purge and keep retrying until storage confirms them.
   const purgedUsers = await db
     .delete(users)
     .where(
@@ -45,9 +46,34 @@ export async function GET(request: Request) {
     )
     .returning({ id: users.id });
 
-  // 3. Calls: no real call lasts three hours. Close ghosts so the partial
-  //    unique index never blocks a fresh ring.
+  // 3. Calls: close ghosts so the partial unique index never blocks a fresh ring.
   await sweepCalls();
+
+  // 4. Durable object-deletion retries (unmatch, block, erasure, message delete).
+  const deletions = await processDeletionJobs(100);
+
+  // 5. Abandoned upload intents and stale anonymous queue rows.
+  const expiredIntents = await expireAttachmentIntents();
+  const clearedQueue = await db
+    .delete(anonQueue)
+    .where(sql`${anonQueue.joinedAt} < now() - interval '15 minutes'`)
+    .returning({ userId: anonQueue.userId });
+
+  // 6. Idempotency keys older than the 24h window (indexed now, one bounded job).
+  const prunedIdempotency = await pruneIdempotencyKeys(db);
+
+  // 7. Outbox retention: published rows older than 7 days; pending rows untouched.
+  const prunedOutbox = await db
+    .delete(outboxEvents)
+    .where(
+      and(
+        eq(outboxEvents.status, "published"),
+        lte(outboxEvents.publishedAt, new Date(Date.now() - 7 * 86_400_000)),
+      ),
+    )
+    .returning({ id: outboxEvents.id });
+
+  const pendingDeletions = await pendingDeletionCount();
 
   return NextResponse.json(
     {
@@ -55,6 +81,12 @@ export async function GET(request: Request) {
       data: {
         purgedLogins: purgedLogins.length,
         purgedUsers: purgedUsers.length,
+        deletions,
+        expiredIntents,
+        clearedQueue: clearedQueue.length,
+        prunedIdempotency,
+        prunedOutbox: prunedOutbox.length,
+        pendingDeletions,
       },
     },
     { headers: { "Cache-Control": "no-store" } },

@@ -4,7 +4,6 @@ import { blocks, calls, matches, users } from "@/lib/db/schema";
 import {
   callProviders,
   pickProvider,
-  providerHealthy,
   providerReport,
   roomFor,
   roomToken,
@@ -95,13 +94,19 @@ async function partnerOf(userId: string) {
   return row ?? { userId, name: "Someone", photo: null };
 }
 
-/** A ring this person never answered is over; write that down once. */
-async function expireStale(): Promise<void> {
+/**
+ * Expire stale rings for ONE match, used only when that match mutates a call.
+ * The old code ran a global UPDATE on every pending poll and every call read
+ * (hundreds of thousands of writes/day at idle). Cleanup now runs in the
+ * scheduled maintenance job, plus this targeted single-pair check on writes.
+ */
+async function expireStaleForMatch(matchId: string): Promise<void> {
   await getDb()
     .update(calls)
     .set({ status: "missed", endedAt: new Date() })
     .where(
       and(
+        eq(calls.matchId, matchId),
         eq(calls.status, "ringing"),
         sql`${calls.createdAt} < now() - interval '45 seconds'`,
       ),
@@ -180,7 +185,7 @@ export async function startCall(
     };
   }
 
-  await expireStale();
+  await expireStaleForMatch(matchId);
 
   const [open] = await getDb()
     .select()
@@ -275,7 +280,6 @@ export async function readCall(callId: string, userId: string): Promise<CallView
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(callId)) {
     return null;
   }
-  await expireStale();
 
   const [row] = await getDb()
     .select()
@@ -306,10 +310,25 @@ export async function readCall(callId: string, userId: string): Promise<CallView
     return { ...base, url: null, token: null, provider: null };
   }
 
-  // Keep the call where it is while that project still answers; move it (and
-  // record the move) only when it has genuinely stopped responding.
+  // A ring older than 45s is missed. This is a single-row expiry for the call
+  // being read, not a global sweep.
+  if (
+    row.status === "ringing" &&
+    row.createdAt.getTime() < Date.now() - RING_TIMEOUT_MS
+  ) {
+    await getDb()
+      .update(calls)
+      .set({ status: "missed", endedAt: new Date() })
+      .where(and(eq(calls.id, row.id), eq(calls.status, "ringing")));
+    return { ...base, status: "missed", url: null, token: null, provider: null };
+  }
+
+  // Do not probe LiveKit from a user poll (the old readCall called listRooms
+  // with a 60s cache on every 3s call-screen tick). Provider health is checked
+  // when a ring starts and by the scheduled maintenance job. A configured
+  // provider is used as-is; a removed project is detected without network I/O.
   const current = callProviders().find((entry) => entry.id === row.providerId) ?? null;
-  const currentOk = current ? await providerHealthy(current) : false;
+  const currentOk = Boolean(current);
 
   // A ring has no media yet, so it can move to the spare project and both
   // people simply connect elsewhere. A live call cannot: moving it tears down
@@ -373,6 +392,17 @@ export async function answerCall(
 
   if (!row) return { ok: false };
 
+  if (
+    row.status === "ringing" &&
+    row.createdAt.getTime() < Date.now() - RING_TIMEOUT_MS
+  ) {
+    await getDb()
+      .update(calls)
+      .set({ status: "missed", endedAt: new Date() })
+      .where(and(eq(calls.id, row.id), eq(calls.status, "ringing")));
+    return { ok: false, status: "missed" };
+  }
+
   const isCallee = row.calleeId === userId;
 
   if (action === "accept") {
@@ -417,12 +447,10 @@ export async function answerCall(
 
 /** The newest ring waiting for this person, for the in-app incoming banner. */
 export async function pendingCall(userId: string): Promise<CallView | null> {
-  await expireStale();
-  // The app-wide ringer polls this for every signed-in person, which makes it
-  // the natural clock for housekeeping: a ghost `active` row is closed here
-  // rather than by a job nobody scheduled.
-  await sweepCalls();
-
+  // Read-only: no expiry UPDATE and no sweep. The old version wrote to the
+  // calls table on every signed-in user's 4s poll even when nothing happened.
+  // Stale rings expire in the scheduled maintenance job, on accept, and in
+  // the targeted single-match check when someone starts a call.
   const [row] = await getDb()
     .select()
     .from(calls)

@@ -107,17 +107,22 @@ restored is a hope, not a backup.
 
 - `healthchecks.io` pings `https://clgwalamatch.in/api/healthz` every 5 minutes.
 - On failure it notifies you via `ntfy` (free, later self-hostable on your phone).
-- `/api/healthz` returns 503 when Postgres is unreachable, so a green check means
-  the app can actually serve.
+- `/api/healthz` is a process liveness probe: it never touches the database, so
+  a DB blip cannot restart healthy instances or burn compute on probes.
+- `/api/readyz` is passive by default: it reports ready only when this instance
+  handled real database traffic in the last 10 minutes (no scheduled `SELECT 1`
+  that keeps a scale-to-zero database awake). `/api/readyz?probe=1` is an
+  operator-triggered bounded DB probe and returns 503 when Postgres is
+  unreachable; use it for manual checks, never for the every-5-minute pinger.
 
 ## 6. On-call (one human)
 
-| Symptom            | First move                                                                                   |
-| ------------------ | -------------------------------------------------------------------------------------------- |
-| healthz 503        | Check DB provider status page; confirm `DATABASE_URL` still resolves.                        |
-| Signups failing    | `BETTER_AUTH_SECRET` set? `APP_ORIGIN` matches the real domain?                              |
-| Site down, DB fine | `docker compose logs web` / Vercel deploy logs; roll back to last green.                     |
-| Secret leaked      | Rotate first (`BETTER_AUTH_SECRET`, R2 keys), clean history second, tell users what changed. |
+| Symptom            | First move                                                                                       |
+| ------------------ | ------------------------------------------------------------------------------------------------ |
+| readies/DB errors  | Check DB provider status page; confirm `DATABASE_URL` still resolves. Run `/api/readyz?probe=1`. |
+| Signups failing    | `BETTER_AUTH_SECRET` set? `APP_ORIGIN` matches the real domain?                                  |
+| Site down, DB fine | `docker compose logs web` / Vercel deploy logs; roll back to last green.                         |
+| Secret leaked      | Rotate first (`BETTER_AUTH_SECRET`, R2 keys), clean history second, tell users what changed.     |
 
 ## 7. Release gate
 

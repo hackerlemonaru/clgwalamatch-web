@@ -1,0 +1,39 @@
+[Unit]
+Description=ChatMesh NOVA PostgreSQL (loopback staging, not public)
+After=network.target local-fs.target
+Before=chatmesh-api.service chatmesh-agent.service chatmesh-backup-checkpoint.service chatmesh-backup-daily.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=chatmesh
+Group=chatmesh
+Slice=novachatmesh-critical.slice
+RuntimeDirectory=chatmesh-pg
+RuntimeDirectoryMode=0750
+ExecStart=/usr/lib/postgresql/17/bin/postgres -D /var/lib/chatmesh/pgdata
+KillSignal=SIGINT
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=3
+MemoryHigh=288M
+MemoryMax=384M
+MemorySwapMax=64M
+CPUWeight=150
+IOWeight=150
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/chatmesh
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LimitNOFILE=2048
+TasksMax=128
+OOMScoreAdjust=-300
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

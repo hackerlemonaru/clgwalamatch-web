@@ -1,0 +1,32 @@
+[Unit]
+Description=ChatMesh encrypted 15-minute checkpoint
+After=network-online.target chatmesh-pg.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=chatmesh
+Group=chatmesh
+Slice=novachatmesh-background.slice
+EnvironmentFile=/etc/chatmesh/chatmesh.env
+Environment=NODE_ENV=production
+WorkingDirectory=/var/lib/chatmesh
+ExecStart=/usr/bin/node /opt/chatmesh/bin/chatmesh-backup.mjs --kind=checkpoint
+TimeoutStartSec=240
+MemoryHigh=160M
+MemoryMax=256M
+MemorySwapMax=128M
+CPUWeight=25
+IOWeight=25
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/chatmesh
+TasksMax=64
+StandardOutput=journal
+StandardError=journal

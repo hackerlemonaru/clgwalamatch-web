@@ -21,8 +21,14 @@ import { WebSocketServer } from "ws";
 
 const PORT = Number(process.env.GATEWAY_PORT ?? 8787);
 const HOST = process.env.GATEWAY_HOST ?? "127.0.0.1";
+const MAX_CONNECTIONS = Math.max(
+  1,
+  Math.min(5000, Number(process.env.GATEWAY_MAX_CONNECTIONS ?? 750) || 750),
+);
 const TOKEN_SECRET = process.env.CHAT_REALTIME_TOKEN_SECRET ?? process.env.BETTER_AUTH_SECRET ?? "";
 const NODE_SECRET = process.env.CHATMESH_LAPTOP_NODE_SECRET ?? "";
+const startedAt = Date.now();
+const stats = { publishes: 0, delivered: 0, rejected: 0, authFailures: 0, heartbeats: 0 };
 
 if (!TOKEN_SECRET || !NODE_SECRET) {
   console.error("laptop-gateway: CHAT_REALTIME_TOKEN_SECRET and CHATMESH_LAPTOP_NODE_SECRET are required");
@@ -88,8 +94,19 @@ function json(res, status, body) {
 
 const server = http.createServer(async (req, res) => {
   const url = req.url ?? "";
-  if (req.method === "GET" && url === "/healthz") {
-    return json(res, 200, { ok: true, connections: clients.size });
+  if (req.method === "GET" && (url === "/healthz" || url.startsWith("/healthz?"))) {
+    const memory = process.memoryUsage();
+    return json(res, 200, {
+      ok: true,
+      connections: clients.size,
+      maxConnections: MAX_CONNECTIONS,
+      publishes: stats.publishes,
+      delivered: stats.delivered,
+      rejected: stats.rejected,
+      authFailures: stats.authFailures,
+      uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
+      memoryRssMiB: Math.round(memory.rss / 1048576),
+    });
   }
   if (req.method === "POST" && url === "/publish") {
     if (!safeEqual(req.headers.authorization ?? "", `Bearer ${NODE_SECRET}`)) {
@@ -102,17 +119,30 @@ const server = http.createServer(async (req, res) => {
       return json(res, 400, { ok: false, code: "BAD_REQUEST" });
     }
     const { channel, event, payload } = body;
-    if (typeof channel !== "string" || typeof event !== "string") {
+    if (
+      typeof channel !== "string" ||
+      typeof event !== "string" ||
+      channel.length === 0 ||
+      channel.length > 200 ||
+      event.length === 0 ||
+      event.length > 64
+    ) {
       return json(res, 400, { ok: false, code: "BAD_REQUEST" });
     }
+    stats.publishes += 1;
     let delivered = 0;
     const frame = JSON.stringify({ type: "event", channel, event, payload });
     for (const client of clients) {
       if (client.subs.has(channel) && client.ws.readyState === 1) {
-        client.ws.send(frame);
-        delivered += 1;
+        try {
+          client.ws.send(frame);
+          delivered += 1;
+        } catch {
+          // A closing socket is removed on its close event.
+        }
       }
     }
+    stats.delivered += delivered;
     return json(res, 202, { ok: true, delivered });
   }
   return json(res, 404, { ok: false });
@@ -121,6 +151,11 @@ const server = http.createServer(async (req, res) => {
 const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 16 * 1024 });
 
 wss.on("connection", (ws) => {
+  if (clients.size >= MAX_CONNECTIONS) {
+    stats.rejected += 1;
+    ws.close(4029, "capacity");
+    return;
+  }
   /** @type {{ws: import("ws").WebSocket, userId: string, allowed: Set<string>, subs: Set<string>} | null} */
   let client = null;
   const authTimer = setTimeout(() => {
@@ -138,6 +173,7 @@ wss.on("connection", (ws) => {
       if (msg.type !== "auth") return;
       const payload = verifyToken(String(msg.token ?? ""));
       if (!payload) {
+        stats.authFailures += 1;
         ws.send(JSON.stringify({ type: "auth.error" }));
         ws.close(4003, "unauthorized");
         return;
@@ -171,6 +207,7 @@ wss.on("connection", (ws) => {
 });
 
 const heartbeat = setInterval(() => {
+  stats.heartbeats += 1;
   for (const client of clients) {
     if (client.ws.readyState === 1) client.ws.ping();
     else clients.delete(client);

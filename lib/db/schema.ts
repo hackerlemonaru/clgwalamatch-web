@@ -1169,6 +1169,84 @@ export const backupRuns = pgTable(
   (t) => [index("backup_runs_kind_started_idx").on(t.kind, sql`${t.startedAt} desc`)],
 );
 
+/**
+ * Sanitized operational telemetry pushed by a node agent (the NOVA laptop
+ * agent is the first producer). No secrets, file paths or private endpoints
+ * belong in `payload`; the ingest route validates a bounded schema.
+ */
+export const nodeTelemetry = pgTable(
+  "node_telemetry",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    nodeId: uuid("node_id")
+      .notNull()
+      .references(() => providerNodes.id, { onDelete: "cascade" }),
+    capturedAt: timestamp("captured_at", { withTimezone: true }).notNull().defaultNow(),
+    reportedAt: timestamp("reported_at", { withTimezone: true }).notNull().defaultNow(),
+    /** Raw observed recommendation for this sample: healthy | warning | draining. */
+    state: text("state").notNull().default("healthy"),
+    payload: jsonb("payload")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+  },
+  (t) => [
+    index("node_telemetry_node_captured_idx").on(t.nodeId, sql`${t.capturedAt} desc`),
+    index("node_telemetry_captured_idx").on(sql`${t.capturedAt} desc`),
+  ],
+);
+
+/**
+ * Dynamic database placement record. One row per data partition (the default
+ * partition is the whole single-tenant database). Only the operator changes
+ * the active writer; this table records the route epoch, canonical location,
+ * fencing time and migration state so a stale replica can never be promoted
+ * implicitly. No per-request DATABASE_URL switching is permitted.
+ */
+export const databasePlacements = pgTable(
+  "database_placements",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    partitionKey: text("partition_key").notNull().default("default"),
+    canonicalNodeId: uuid("canonical_node_id").references(() => providerNodes.id, {
+      onDelete: "set null",
+    }),
+    writerNodeId: uuid("writer_node_id").references(() => providerNodes.id, {
+      onDelete: "set null",
+    }),
+    migrationTargetNodeId: uuid("migration_target_node_id").references(
+      () => providerNodes.id,
+      { onDelete: "set null" },
+    ),
+    routeEpoch: integer("route_epoch").notNull().default(1),
+    /** unknown | pending | streaming | caught_up | verified | failed */
+    replicationState: text("replication_state").notNull().default("unknown"),
+    /** steady | planning | copying | syncing | verifying | fencing | cutover | rollback */
+    migrationState: text("migration_state").notNull().default("steady"),
+    /** Filled once verification passes; a migration cannot cut over without it. */
+    lastCheckpointAt: timestamp("last_checkpoint_at", { withTimezone: true }),
+    fencedAt: timestamp("fenced_at", { withTimezone: true }),
+    notes: text("notes"),
+    version: integer("version").notNull().default(1),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => new Date()),
+  },
+  (t) => [
+    uniqueIndex("database_placements_partition_unique").on(t.partitionKey),
+    index("database_placements_writer_idx").on(t.writerNodeId),
+    check(
+      "database_placements_replication_check",
+      sql`${t.replicationState} in ('unknown','pending','streaming','caught_up','verified','failed')`,
+    ),
+    check(
+      "database_placements_migration_check",
+      sql`${t.migrationState} in ('steady','planning','copying','syncing','verifying','fencing','cutover','rollback')`,
+    ),
+  ],
+);
+
 export type User = typeof users.$inferSelect;
 export type Event = typeof events.$inferSelect;
 export type EventMember = typeof eventMembers.$inferSelect;

@@ -1,0 +1,32 @@
+[Unit]
+Description=ChatMesh provider quota sample collector
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=chatmesh
+Group=chatmesh
+Slice=novachatmesh-background.slice
+EnvironmentFile=/etc/chatmesh/chatmesh.env
+Environment=NODE_ENV=production
+WorkingDirectory=/var/lib/chatmesh
+ExecStart=/usr/bin/node /opt/chatmesh/bin/chatmesh-quota.mjs
+TimeoutStartSec=180
+MemoryHigh=96M
+MemoryMax=160M
+MemorySwapMax=64M
+CPUWeight=25
+IOWeight=25
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/chatmesh
+TasksMax=32
+StandardOutput=journal
+StandardError=journal

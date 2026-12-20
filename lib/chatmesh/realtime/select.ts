@@ -1,6 +1,6 @@
-import { eq, sql } from "drizzle-orm";
+import { desc, eq, inArray, sql } from "drizzle-orm";
 import { getDb } from "@/lib/db";
-import { providerNodes } from "@/lib/db/schema";
+import { nodeTelemetry, providerNodes } from "@/lib/db/schema";
 import { combineAdmission } from "@/lib/chatmesh/quota/engine";
 import { latestQuotaAssessments } from "@/lib/chatmesh/registry";
 import { channelsFor } from "./channels";
@@ -123,10 +123,37 @@ export async function buildRealtimeClientConfig(input: {
       return disabled;
     }
 
+    const realtimeIds = realtimeNodes.map((node) => node.id);
+    const telemetryByNode = new Map<
+      string,
+      { capturedAt: Date; payload: Record<string, unknown> }
+    >();
+    if (realtimeIds.length > 0) {
+      const recent = await db
+        .select({
+          nodeId: nodeTelemetry.nodeId,
+          capturedAt: nodeTelemetry.capturedAt,
+          payload: nodeTelemetry.payload,
+        })
+        .from(nodeTelemetry)
+        .where(inArray(nodeTelemetry.nodeId, realtimeIds))
+        .orderBy(desc(nodeTelemetry.capturedAt))
+        .limit(Math.max(20, realtimeIds.length * 4));
+      for (const row of recent) {
+        if (!telemetryByNode.has(row.nodeId)) {
+          telemetryByNode.set(row.nodeId, {
+            capturedAt: row.capturedAt,
+            payload: row.payload,
+          });
+        }
+      }
+    }
+
     const scored: {
       node: (typeof nodes)[number];
       level: string;
       worstUsage: number;
+      stateRank: number;
     }[] = [];
     for (const node of realtimeNodes) {
       if (!node.ownerApproved) continue;
@@ -134,15 +161,36 @@ export async function buildRealtimeClientConfig(input: {
       const assessments = await latestQuotaAssessments(db, node.id);
       const level = combineAdmission(assessments);
       if (level === "decline" || level === "drain" || level === "stop") continue;
+
+      // NOVA telemetry can pre-empt registry state lag. Under memory pressure
+      // new realtime work is not assigned to the laptop; a deferred job flag
+      // deprioritizes it behind healthy cloud providers without dropping it.
+      const telemetry = telemetryByNode.get(node.id);
+      const freshTelemetry =
+        telemetry && Date.now() - new Date(telemetry.capturedAt).getTime() <= 5 * 60_000
+          ? telemetry.payload
+          : null;
+      const nova = freshTelemetry?.nova as Record<string, unknown> | undefined;
+      const network = freshTelemetry?.network as Record<string, unknown> | undefined;
+      if (
+        freshTelemetry &&
+        (nova?.reduceNewWorkloads === true || network?.gatewayReachable === false)
+      ) {
+        continue;
+      }
+      const constrained = freshTelemetry && nova?.deferOptionalJobs === true;
+      const stateRank = (node.state === "healthy" ? 0 : 1) + (constrained ? 1 : 0);
+
       const worstUsage = assessments.reduce(
         (max, item) => Math.max(max, item.usageRatio),
         0,
       );
-      scored.push({ node, level, worstUsage });
+      scored.push({ node, level, worstUsage, stateRank });
     }
 
     scored.sort(
       (a, b) =>
+        a.stateRank - b.stateRank ||
         b.node.priority - a.node.priority ||
         admissionRank(a.level) - admissionRank(b.level) ||
         a.worstUsage - b.worstUsage ||

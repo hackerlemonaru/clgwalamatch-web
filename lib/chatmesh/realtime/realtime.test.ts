@@ -158,7 +158,13 @@ describe.skipIf(!hasDb)("realtime dispatch + dynamic selection (local Postgres)"
     expect(targets).toContain(conversationChannel(matchId));
     expect(targets).toContain(userChannel(b));
     expect(publisher.sent.every((entry) => entry.event === "hint")).toBe(true);
-    const payload = JSON.stringify(publisher.sent[0]?.payload);
+    // Other suites share the test database and may add outbox rows while this
+    // test runs, so assert on this conversation's channel rather than index 0.
+    const ownHint = publisher.sent.find(
+      (entry) => entry.channel === conversationChannel(matchId),
+    );
+    expect(ownHint).toBeDefined();
+    const payload = JSON.stringify(ownHint?.payload);
     expect(payload).toContain('"kind":"sync"');
     expect(payload).toContain(matchId);
     expect(payload).not.toContain("secret body");

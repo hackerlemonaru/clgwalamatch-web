@@ -1,0 +1,102 @@
+{
+  "generatedAt": "2026-12-20T19:50:25.474Z",
+  "runId": "mxw9fjsr",
+  "levels": [
+    {
+      "concurrentUsers": 50,
+      "operations": 50,
+      "ok": 50,
+      "failed": 0,
+      "durationMs": 888,
+      "throughputOpsPerSec": 56.31,
+      "sendLatencyMs": {
+        "count": 50,
+        "p50": 484.06,
+        "p95": 798.8,
+        "p99": 871.25,
+        "max": 871.25,
+        "avg": 479.77
+      },
+      "syncLatencyMs": {
+        "count": 50,
+        "p50": 366.74,
+        "p95": 715.18,
+        "p99": 738.63,
+        "max": 738.63,
+        "avg": 393.69
+      }
+    },
+    {
+      "concurrentUsers": 100,
+      "operations": 100,
+      "ok": 100,
+      "failed": 0,
+      "durationMs": 1476,
+      "throughputOpsPerSec": 67.75,
+      "sendLatencyMs": {
+        "count": 100,
+        "p50": 373.4,
+        "p95": 664.7,
+        "p99": 713.32,
+        "max": 713.49,
+        "avg": 371.04
+      },
+      "syncLatencyMs": {
+        "count": 100,
+        "p50": 335.33,
+        "p95": 650.03,
+        "p99": 675.05,
+        "max": 675.3,
+        "avg": 354.39
+      }
+    },
+    {
+      "concurrentUsers": 250,
+      "operations": 250,
+      "ok": 250,
+      "failed": 0,
+      "durationMs": 3522,
+      "throughputOpsPerSec": 70.98,
+      "sendLatencyMs": {
+        "count": 250,
+        "p50": 274.85,
+        "p95": 586.27,
+        "p99": 657.41,
+        "max": 658.63,
+        "avg": 313.3
+      },
+      "syncLatencyMs": {
+        "count": 250,
+        "p50": 389.46,
+        "p95": 630.49,
+        "p99": 685.89,
+        "max": 686.44,
+        "avg": 370.9
+      }
+    },
+    {
+      "concurrentUsers": 500,
+      "operations": 500,
+      "ok": 500,
+      "failed": 0,
+      "durationMs": 6218,
+      "throughputOpsPerSec": 80.41,
+      "sendLatencyMs": {
+        "count": 500,
+        "p50": 308.05,
+        "p95": 515.01,
+        "p99": 569.87,
+        "max": 616.55,
+        "avg": 291
+      },
+      "syncLatencyMs": {
+        "count": 500,
+        "p50": 291.44,
+        "p95": 560.99,
+        "p99": 612.83,
+        "max": 664.99,
+        "avg": 319.73
+      }
+    }
+  ]
+}

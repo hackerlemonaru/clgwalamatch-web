@@ -106,7 +106,11 @@ async function collectSupabase(
     typeof config.projectRef === "string"
       ? config.projectRef
       : process.env.CHAT_SUPABASE_PROJECT_REF;
-  const managementKey = process.env.CHAT_SUPABASE_MANAGEMENT_KEY;
+  const managementKeyEnv =
+    typeof config.managementKeyEnv === "string"
+      ? config.managementKeyEnv
+      : "CHAT_SUPABASE_MANAGEMENT_KEY";
+  const managementKey = process.env[managementKeyEnv];
   let maxConnections = freeLimits.concurrent_connections ?? 200;
   const measured = false;
   if (managementKey && projectRef) {
@@ -153,14 +157,35 @@ async function collectNeon(
 ): Promise<{ samples: SampleInput[]; measured: boolean }> {
   const freeLimits = (config.freeLimits ?? {}) as Record<string, number>;
   const projectId = typeof config.projectId === "string" ? config.projectId : "";
-  const apiKey = process.env.CHAT_NEON_API_KEY;
+  const apiKeyEnv =
+    typeof config.apiKeyEnv === "string" ? config.apiKeyEnv : "CHAT_NEON_API_KEY";
+  const apiKey = process.env[apiKeyEnv];
+  const orgId = typeof config.orgId === "string" ? config.orgId : "";
   let measured = false;
   let computeHoursUsed = 0;
   let storageUsed = 0;
+  if (!projectId) {
+    // Account candidate without a project: record only the plan limits.
+    return {
+      samples: [
+        {
+          dimension: "compute_hours_month",
+          limit: freeLimits.compute_hours_month ?? 100,
+          used: 0,
+          reserved: 0,
+          source: "estimate",
+          resetsAt: monthEnd(),
+        },
+      ],
+      measured: false,
+    };
+  }
   if (apiKey && projectId) {
-    // Neon consumption history API (if the plan exposes it); 404/400 is normal.
+    // The free plan does not expose consumption history (404 on this API).
+    // Probe it with org_id when available; otherwise keep usage as an estimate.
+    const query = orgId ? `org_id=${encodeURIComponent(orgId)}&` : "";
     const history = (await fetchJson(
-      `https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}/consumption_history?from=${encodeURIComponent(new Date(Date.now() - 30 * 86_400_000).toISOString())}&granularity=monthly`,
+      `https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}/consumption_history?${query}from=${encodeURIComponent(new Date(Date.now() - 30 * 86_400_000).toISOString())}&granularity=monthly`,
       { authorization: `Bearer ${apiKey}` },
     )) as {
       periods?: Array<{ consumption?: Array<{ metrics?: Record<string, number> }> }>;

@@ -11,6 +11,7 @@
  * written to the source database. Daily retention: 7 daily + 4 weekly.
  * Checkpoints: rolling 48 hours.
  */
+import { existsSync, readFileSync } from "node:fs";
 import postgres from "postgres";
 import { loadChatmeshEnv } from "./env";
 
@@ -62,6 +63,28 @@ async function main() {
   const kind = (arg("kind") ?? "daily") as "checkpoint" | "daily";
   if (kind !== "checkpoint" && kind !== "daily") {
     throw new Error("--kind must be checkpoint or daily");
+  }
+  // Respect the NOVA adaptive memory controller: optional 15-minute
+  // checkpoints are skipped while it asks for deferred background work. Daily
+  // encrypted dumps still run because they are the durability copy.
+  if (kind === "checkpoint" && arg("ignore-nova") !== "true") {
+    const statusPath = process.env.NOVA_STATUS_PATH ?? "/run/nova-memory/status.json";
+    if (existsSync(statusPath)) {
+      try {
+        const status = JSON.parse(readFileSync(statusPath, "utf8")) as {
+          defer_optional_jobs?: boolean;
+          reduce_new_workloads?: boolean;
+        };
+        if (status.defer_optional_jobs === true || status.reduce_new_workloads === true) {
+          console.log(
+            "checkpoint deferred: NOVA memory controller requested defer_optional_jobs/reduce_new_workloads",
+          );
+          process.exit(0);
+        }
+      } catch {
+        // An unreadable status file must not block durability backups.
+      }
+    }
   }
   const localDir = arg("local-dir");
   const prune = arg("prune", "true") !== "false";

@@ -24,6 +24,9 @@ function allowedOrigins(): string[] | undefined {
 }
 
 const nextConfig: NextConfig = {
+  // Build a self-contained server for the NOVA laptop staging deployment when
+  // explicitly requested. Normal Vercel/local builds keep the default output.
+  ...(process.env.NEXT_STANDALONE === "1" ? { output: "standalone" as const } : {}),
   reactStrictMode: true,
   poweredByHeader: false,
   /**

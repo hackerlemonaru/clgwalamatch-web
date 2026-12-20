@@ -1,0 +1,32 @@
+[Unit]
+Description=ChatMesh encrypted daily backup
+After=network-online.target chatmesh-pg.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=chatmesh
+Group=chatmesh
+Slice=novachatmesh-background.slice
+EnvironmentFile=/etc/chatmesh/chatmesh.env
+Environment=NODE_ENV=production
+WorkingDirectory=/var/lib/chatmesh
+ExecStart=/usr/bin/node /opt/chatmesh/bin/chatmesh-backup.mjs --kind=daily
+TimeoutStartSec=900
+MemoryHigh=192M
+MemoryMax=320M
+MemorySwapMax=192M
+CPUWeight=25
+IOWeight=25
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/chatmesh
+TasksMax=64
+StandardOutput=journal
+StandardError=journal

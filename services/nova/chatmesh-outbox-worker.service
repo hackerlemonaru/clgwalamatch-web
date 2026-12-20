@@ -1,0 +1,38 @@
+[Unit]
+Description=ChatMesh NOVA persistent outbox dispatch worker (staging DB)
+After=network.target chatmesh-pg.service chatmesh-api.service
+Wants=chatmesh-pg.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=chatmesh
+Group=chatmesh
+Slice=novachatmesh-background.slice
+EnvironmentFile=/etc/chatmesh/chatmesh.env
+Environment=NODE_ENV=production
+Environment=OUTBOX_POLL_MS=2000
+WorkingDirectory=/var/lib/chatmesh
+ExecStart=/usr/bin/node /opt/chatmesh/bin/chatmesh-outbox-worker.mjs
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+MemoryHigh=96M
+MemoryMax=160M
+MemorySwapMax=128M
+CPUWeight=25
+IOWeight=25
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/chatmesh
+TasksMax=64
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

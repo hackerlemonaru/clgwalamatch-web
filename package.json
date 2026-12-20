@@ -29,6 +29,8 @@
     "chatmesh:restore-test": "tsx scripts/chatmesh/restore-test.ts",
     "chatmesh:verify-realtime": "tsx scripts/chatmesh/verify-realtime.ts",
     "chatmesh:compat": "node scripts/chatmesh/compat-run.mjs",
+    "chatmesh:outbox-worker": "tsx scripts/chatmesh/outbox-worker.ts",
+    "chatmesh:db-placement": "tsx scripts/chatmesh/db-placement.ts",
     "prepare": "husky"
   },
   "dependencies": {

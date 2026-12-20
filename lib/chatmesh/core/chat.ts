@@ -1209,7 +1209,14 @@ export async function claimOutboxBatch(
     const rows = await tx
       .select()
       .from(outboxEvents)
-      .where(and(eq(outboxEvents.status, "pending"), lte(outboxEvents.availableAt, now)))
+      .where(
+        and(
+          inArray(outboxEvents.status, ["pending", "leased"]),
+          lte(outboxEvents.availableAt, now),
+          // Reclaim rows whose worker died or stalled past the 60s lease.
+          or(eq(outboxEvents.status, "pending"), lte(outboxEvents.leaseUntil, now)),
+        ),
+      )
       .orderBy(asc(outboxEvents.createdAt))
       .limit(limit)
       .for("update", { skipLocked: true });

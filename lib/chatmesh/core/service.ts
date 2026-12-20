@@ -97,7 +97,7 @@ export async function sendChatMessage(
   ChatResult<{ message: SentChatMessage; recipientId: string; duplicate: boolean }>
 > {
   const requestId = newRequestId();
-  if (!checkLimit("message", userId)) return chatFail("RATE_LIMITED");
+  if (!(await checkLimit("message", userId))) return chatFail("RATE_LIMITED");
 
   const parsed = sendSchema.safeParse({
     ...input,

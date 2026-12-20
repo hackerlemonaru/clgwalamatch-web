@@ -38,7 +38,7 @@ export async function POST(request: Request) {
       "Image uploads aren't configured on this server yet (R2 keys missing).",
     );
   }
-  if (!checkLimit("upload", userId)) return error("RATE_LIMITED", 429);
+  if (!(await checkLimit("upload", userId))) return error("RATE_LIMITED", 429);
 
   if (declaredBodyTooLarge(request, MAX_BYTES)) {
     return error("VALIDATION_FAILED", 413, "That poster is over the 5 MB limit.");

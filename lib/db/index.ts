@@ -1,6 +1,7 @@
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { markDbAttempt } from "./health";
+import { poolSettings } from "./pool-config";
 import * as schema from "./schema";
 
 /**
@@ -23,20 +24,25 @@ function createDb() {
     );
   }
 
+  const pool = poolSettings();
   const sql = postgres(url, {
-    // Small pool: managed Postgres (Neon pooled/session) and a ₹0 plan do not
-    // want ten sockets per serverless instance, and a burst of connections is
-    // exactly how a campus-WiFi user ends up with a 500.
-    max: Number(process.env.DATABASE_POOL_MAX ?? 10),
+    // Small pool (default 5, env-tunable): serverless fan-out multiplies
+    // connections, and a ₹0 managed plan does not want ten sockets per
+    // instance. Statement and idle-in-transaction timeouts bound stuck work.
+    max: pool.max,
     /**
      * Keep sockets warm. A Neon pooler handshake from India to ap-southeast-1
      * measured 1.5s here, versus 150ms for a warm query — so an idle socket is
      * far cheaper than a fresh one. 4 minutes sits just under Neon's own idle
      * cutoff, so we never hand back a connection the pooler already dropped.
      */
-    idle_timeout: 240,
-    connect_timeout: 15,
-    max_lifetime: 60 * 30,
+    idle_timeout: pool.idleTimeoutSeconds,
+    connect_timeout: pool.connectTimeoutSeconds,
+    max_lifetime: pool.maxLifetimeSeconds,
+    connection: {
+      statement_timeout: pool.statementTimeoutMs,
+      idle_in_transaction_session_timeout: pool.idleInTransactionTimeoutMs,
+    },
     /**
      * Skip the type-introspection round trip postgres.js fires on every new
      * connection (110ms each from here). Safe because no query returns a bare

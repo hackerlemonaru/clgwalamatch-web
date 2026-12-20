@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import type { Database } from "@/lib/db";
 import { getDb } from "@/lib/db";
 import {
@@ -1209,12 +1209,7 @@ export async function claimOutboxBatch(
     const rows = await tx
       .select()
       .from(outboxEvents)
-      .where(
-        and(
-          eq(outboxEvents.status, "pending"),
-          sql`${outboxEvents.availableAt} <= ${now}`,
-        ),
-      )
+      .where(and(eq(outboxEvents.status, "pending"), lte(outboxEvents.availableAt, now)))
       .orderBy(asc(outboxEvents.createdAt))
       .limit(limit)
       .for("update", { skipLocked: true });

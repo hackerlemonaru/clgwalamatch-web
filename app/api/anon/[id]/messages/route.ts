@@ -28,7 +28,7 @@ export async function GET(
   }
 
   // A poll loop is a client that can also be a script; cap the rate per user.
-  if (!checkLimit("poll", userId)) {
+  if (!(await checkLimit("poll", userId))) {
     return NextResponse.json(
       { ok: false, code: "RATE_LIMITED", message: WARM_COPY.RATE_LIMITED },
       { status: 429 },

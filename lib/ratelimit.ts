@@ -1,9 +1,14 @@
+import { sql } from "drizzle-orm";
+import { getDb } from "@/lib/db";
+
 /**
- * In-memory token bucket. One process, one owner, ₹0.
+ * Distributed token buckets backed by Postgres (`rate_limit_buckets`).
  *
- * The interface is the point: swapping this for Upstash Redis later means
- * replacing `check` and nothing else. Keys are always server-derived
- * (userId or IP), never a client-supplied header.
+ * One atomic upsert refills and consumes a token, so limits hold across every
+ * serverless instance instead of only inside one process. If the database is
+ * unreachable, a bounded in-process bucket keeps basic protection without
+ * turning every request into a 500. Keys are always server-derived (userId or
+ * IP), never a client-supplied header.
  */
 type Bucket = { tokens: number; updatedAt: number };
 
@@ -28,7 +33,7 @@ export const LIMITS = {
   media: { points: 1200, windowMs: 60 * 60 * 1000 },
   /** One GPS completion per sign-in; 20/hour is already generous. */
   loginBeacon: { points: 20, windowMs: 60 * 60 * 1000 },
-  /** Chat poll endpoints: a 2.4s loop is ~1500/hour, so 2000 is a ceiling. */
+  /** Chat poll/fallback endpoints: 2000/hour is a ceiling. */
   poll: { points: 2000, windowMs: 60 * 60 * 1000 },
   /** Call invites. A real person starts a handful an hour, never 40. */
   call: { points: 40, windowMs: 60 * 60 * 1000 },
@@ -44,8 +49,8 @@ function sweep(now: number): void {
   }
 }
 
-/** True when the action may proceed. Costs one token. */
-export function checkLimit(scope: keyof typeof LIMITS, subject: string): boolean {
+/** In-process fallback. Exported for tests and for the DB-error path. */
+export function checkLimitMemory(scope: keyof typeof LIMITS, subject: string): boolean {
   const limit = LIMITS[scope];
   const key = `${scope}:${subject}`;
   const now = Date.now();
@@ -68,6 +73,64 @@ export function checkLimit(scope: keyof typeof LIMITS, subject: string): boolean
   bucket.tokens -= 1;
   buckets.set(key, bucket);
   return true;
+}
+
+/**
+ * Atomic across processes: on conflict, the available tokens are recomputed
+ * from the stored row and elapsed time, one token is consumed if available,
+ * and the stored value is clamped so an abusive burst cannot build unlimited
+ * debt. A negative result means the request was refused.
+ */
+export async function checkLimit(
+  scope: keyof typeof LIMITS,
+  subject: string,
+): Promise<boolean> {
+  const limit = LIMITS[scope];
+  try {
+    const rows = await getDb().execute(sql`
+      insert into rate_limit_buckets (scope, subject, tokens, updated_at)
+      values (${scope}, ${subject}, ${limit.points} - 1, now())
+      on conflict (scope, subject) do update set
+        tokens = case
+          when least(
+            ${limit.points}::double precision,
+            rate_limit_buckets.tokens
+              + extract(epoch from (now() - rate_limit_buckets.updated_at))
+                * 1000.0 / ${limit.windowMs}::double precision
+                * ${limit.points}::double precision
+          ) >= 1
+          then least(
+            ${limit.points}::double precision,
+            rate_limit_buckets.tokens
+              + extract(epoch from (now() - rate_limit_buckets.updated_at))
+                * 1000.0 / ${limit.windowMs}::double precision
+                * ${limit.points}::double precision
+          ) - 1
+          else greatest(
+            ${-limit.points}::double precision,
+            least(
+              ${limit.points}::double precision,
+              rate_limit_buckets.tokens
+                + extract(epoch from (now() - rate_limit_buckets.updated_at))
+                  * 1000.0 / ${limit.windowMs}::double precision
+                  * ${limit.points}::double precision
+            ) - 1
+          )
+        end,
+        updated_at = now()
+      returning tokens
+    `);
+    const row = Array.isArray(rows)
+      ? (rows[0] as { tokens?: number } | undefined)
+      : undefined;
+    if (row && typeof row.tokens !== "undefined") {
+      return Number(row.tokens) >= 0;
+    }
+    throw new Error("rate_limit_no_row");
+  } catch {
+    // DB down or table not migrated yet: local bucket still protects.
+    return checkLimitMemory(scope, subject);
+  }
 }
 
 /** Test seam only. */

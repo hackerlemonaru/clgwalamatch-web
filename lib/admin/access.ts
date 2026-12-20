@@ -52,7 +52,9 @@ export async function adminApiGuard(
     return NextResponse.json({ ok: false, code: "NOT_FOUND" }, { status: 404 });
   }
 
-  if (!checkLimit(options.mutation ? "adminMutation" : "adminRead", session.user.id)) {
+  if (
+    !(await checkLimit(options.mutation ? "adminMutation" : "adminRead", session.user.id))
+  ) {
     return NextResponse.json({ ok: false, code: "RATE_LIMITED" }, { status: 429 });
   }
 

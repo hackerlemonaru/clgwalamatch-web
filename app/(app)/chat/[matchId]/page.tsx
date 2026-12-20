@@ -2,6 +2,7 @@ import { notFound } from "next/navigation";
 import type { Metadata } from "next";
 import { requireEligibleUser } from "@/lib/auth/session";
 import { receiptState } from "@/lib/chatmesh/core/chat";
+import { buildRealtimeClientConfig } from "@/lib/chatmesh/realtime/select";
 import { getConversation, getMessages } from "@/lib/social/queries";
 import { Thread } from "./thread";
 
@@ -21,9 +22,10 @@ export default async function ThreadPage({
   const partner = await getConversation(matchId, session.user.id);
   if (!partner) notFound();
 
-  const [messages, receipts] = await Promise.all([
+  const [messages, receipts, realtime] = await Promise.all([
     getMessages(matchId, session.user.id, null, INITIAL_PAGE),
     receiptState(matchId, session.user.id, partner.userId),
+    buildRealtimeClientConfig({ userId: session.user.id, conversationId: matchId }),
   ]);
 
   const lastSequence = messages.reduce(
@@ -59,6 +61,7 @@ export default async function ThreadPage({
       initialReceipts={receipts}
       initialCursor={lastSequence}
       initialMuted={partner.muted}
+      realtime={realtime}
     />
   );
 }

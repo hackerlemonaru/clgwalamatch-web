@@ -136,7 +136,7 @@ export async function POST(request: Request) {
     );
   }
 
-  if (!checkLimit("upload", userId)) return error("RATE_LIMITED", 429);
+  if (!(await checkLimit("upload", userId))) return error("RATE_LIMITED", 429);
 
   const contentType = request.headers.get("content-type") ?? "";
   if (contentType.toLowerCase().includes("application/json")) {

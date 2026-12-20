@@ -52,7 +52,7 @@ export async function createSamacharPost(input: {
   const requestId = newRequestId();
   const userId = await requireVerifiedUserId();
   if (!userId) return fail("AUTH_UNAUTHENTICATED");
-  if (!checkLimit("samacharPost", userId)) return fail("RATE_LIMITED");
+  if (!(await checkLimit("samacharPost", userId))) return fail("RATE_LIMITED");
 
   const parsed = composeSchema.safeParse(input);
   if (!parsed.success) return fail("VALIDATION_FAILED");
@@ -107,7 +107,7 @@ export async function toggleSamacharUpvote(input: {
 }): Promise<ActionResult<{ upvoted: boolean; upvotes: number }>> {
   const userId = await requireVerifiedUserId();
   if (!userId) return fail("AUTH_UNAUTHENTICATED");
-  if (!checkLimit("samacharUpvote", userId)) return fail("RATE_LIMITED");
+  if (!(await checkLimit("samacharUpvote", userId))) return fail("RATE_LIMITED");
 
   const parsed = z.object({ postId: z.string().uuid() }).safeParse(input);
   if (!parsed.success) return fail("VALIDATION_FAILED");
@@ -183,7 +183,7 @@ export async function reactToSamacharPost(input: {
 }): Promise<ActionResult<{ emoji: Reaction }>> {
   const userId = await requireVerifiedUserId();
   if (!userId) return fail("AUTH_UNAUTHENTICATED");
-  if (!checkLimit("samacharReact", userId)) return fail("RATE_LIMITED");
+  if (!(await checkLimit("samacharReact", userId))) return fail("RATE_LIMITED");
 
   const parsed = z
     .object({ postId: z.string().uuid(), emoji: z.enum(REACTIONS) })
@@ -250,7 +250,7 @@ export async function addSamacharComment(input: {
 }): Promise<ActionResult<SamacharCommentView>> {
   const userId = await requireVerifiedUserId();
   if (!userId) return fail("AUTH_UNAUTHENTICATED");
-  if (!checkLimit("samacharComment", userId)) return fail("RATE_LIMITED");
+  if (!(await checkLimit("samacharComment", userId))) return fail("RATE_LIMITED");
 
   const parsed = z
     .object({ postId: z.string().uuid(), body: z.string().trim().min(1).max(280) })
@@ -306,7 +306,7 @@ export async function reportSamacharPost(input: {
 }): Promise<ActionResult<null>> {
   const userId = await requireVerifiedUserId();
   if (!userId) return fail("AUTH_UNAUTHENTICATED");
-  if (!checkLimit("report", userId)) return fail("RATE_LIMITED");
+  if (!(await checkLimit("report", userId))) return fail("RATE_LIMITED");
 
   const parsed = z
     .object({ postId: z.string().uuid(), reason: z.enum(REPORT_REASONS) })

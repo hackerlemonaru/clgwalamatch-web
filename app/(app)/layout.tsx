@@ -3,13 +3,15 @@ import { DesktopSidebar } from "@/components/app/desktop-sidebar";
 import { SafetyBeacon } from "@/components/app/safety-beacon";
 import { TabBar } from "@/components/app/tab-bar";
 import { requireEligibleUser } from "@/lib/auth/session";
+import { buildRealtimeClientConfig } from "@/lib/chatmesh/realtime/select";
 
 // Everything behind the 18+ gate is per-session; never prerender it.
 export const dynamic = "force-dynamic";
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
   // Layout and page share this read: requireEligibleUser is request-cached.
-  await requireEligibleUser();
+  const session = await requireEligibleUser();
+  const realtime = await buildRealtimeClientConfig({ userId: session.user.id });
 
   return (
     <>
@@ -24,7 +26,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
       <TabBar />
       <SafetyBeacon />
       {/* A call must reach you anywhere in the app, not only inside its chat. */}
-      <CallRinger />
+      <CallRinger realtime={realtime} />
     </>
   );
 }

@@ -1,5 +1,7 @@
+import { after } from "next/server";
 import { jsonError, jsonResult, readJson, requireChatUser } from "@/lib/chatmesh/http";
 import { sendChatMessage } from "@/lib/chatmesh/core/service";
+import { dispatchOutbox } from "@/lib/chatmesh/realtime/dispatch";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -28,5 +30,13 @@ export async function POST(request: Request) {
     durationMs: typeof input.durationMs === "number" ? input.durationMs : undefined,
   });
 
-  return jsonResult(result);
+  const response = jsonResult(result);
+  if (result.ok) {
+    // Fan out the realtime hint after the response is committed; the durable
+    // outbox row is retried by the maintenance job if this invocation is cut.
+    after(async () => {
+      await dispatchOutbox({ limit: 20 }).catch(() => undefined);
+    });
+  }
+  return response;
 }

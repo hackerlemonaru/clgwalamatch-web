@@ -30,7 +30,7 @@ export async function GET(
   if (!KEY_SHAPE.test(key)) return notFound();
 
   const ip = clientIp(request);
-  if (!checkLimit("media", ip)) {
+  if (!(await checkLimit("media", ip))) {
     return new NextResponse("Slow down", { status: 429 });
   }
 

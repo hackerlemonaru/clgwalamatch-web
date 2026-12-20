@@ -1,0 +1,194 @@
+/**
+ * ChatMesh encrypted backups.
+ *
+ *   pnpm tsx scripts/chatmesh/backup.ts --kind=checkpoint   # 15-min manifest
+ *   pnpm tsx scripts/chatmesh/backup.ts --kind=daily        # full encrypted dump
+ *   pnpm tsx scripts/chatmesh/backup.ts --kind=daily --local-dir=.secrets/backups
+ *
+ * DATABASE_URL must be set or present in .env.local; override it explicitly
+ * (DATABASE_URL=postgres://...) to target a non-default database. Artifacts go
+ * to R2 (CHAT_BACKUP_PREFIX) unless --local-dir is given. A backup_runs row is
+ * written to the source database. Daily retention: 7 daily + 4 weekly.
+ * Checkpoints: rolling 48 hours.
+ */
+import postgres from "postgres";
+import { loadChatmeshEnv } from "./env";
+
+loadChatmeshEnv();
+
+import {
+  backupEncryptionKey,
+  encryptBackup,
+  sha256Hex,
+} from "@/lib/chatmesh/backup/crypto";
+import {
+  backupDateFromKey,
+  selectCheckpointDeletions,
+  selectDailyDeletions,
+} from "@/lib/chatmesh/backup/retention";
+import {
+  LocalDirTarget,
+  R2Target,
+  buildCheckpointManifest,
+  buildDailyDump,
+  r2ConfigFromEnv,
+  type BackupTarget,
+  type DumpManifest,
+} from "./backup-lib";
+
+function arg(name: string, fallback: string | null = null): string | null {
+  const prefix = `--${name}=`;
+  const hit = process.argv.find((value) => value.startsWith(prefix));
+  if (hit) return hit.slice(prefix.length);
+  const index = process.argv.indexOf(`--${name}`);
+  if (index >= 0) {
+    const next = process.argv[index + 1];
+    if (next && !next.startsWith("--")) return next;
+    return "true";
+  }
+  return fallback;
+}
+
+function compactStamp(date: Date): string {
+  return date
+    .toISOString()
+    .replace(/[-:]/g, "")
+    .replace(/\.\d{3}Z$/, "Z");
+}
+
+async function main() {
+  const databaseUrl = arg("database-url") ?? process.env.DATABASE_URL;
+  if (!databaseUrl) throw new Error("DATABASE_URL is required");
+  const kind = (arg("kind") ?? "daily") as "checkpoint" | "daily";
+  if (kind !== "checkpoint" && kind !== "daily") {
+    throw new Error("--kind must be checkpoint or daily");
+  }
+  const localDir = arg("local-dir");
+  const prune = arg("prune", "true") !== "false";
+  const key = backupEncryptionKey();
+  const prefix = (process.env.CHAT_BACKUP_PREFIX ?? "backups/chatmesh").replace(
+    /\/$/,
+    "",
+  );
+
+  let target: BackupTarget;
+  if (localDir) {
+    target = new LocalDirTarget(localDir);
+  } else {
+    const config = r2ConfigFromEnv();
+    if (!config) throw new Error("R2 is not configured and --local-dir was not given");
+    target = new R2Target(config);
+  }
+
+  const sql = postgres(databaseUrl, { max: 1, connect_timeout: 15, idle_timeout: 5 });
+  const startedAt = new Date();
+  const day = startedAt.toISOString().slice(0, 10);
+  const stamp = compactStamp(startedAt);
+  const objectKey =
+    kind === "daily"
+      ? `${prefix}/daily/${day}/cwm-daily-${stamp}.cwm.enc`
+      : `${prefix}/checkpoints/${day}/checkpoint-${stamp}.cwm.enc`;
+
+  const [run] = await sql<{ id: string }[]>`
+    insert into backup_runs (kind, status, started_at, object_key, manifest)
+    values (${kind}, 'running', now(), ${objectKey}, '{}'::jsonb)
+    returning id
+  `;
+
+  try {
+    let manifest: DumpManifest;
+    let plainSize: number;
+    if (kind === "daily") {
+      const dump = await buildDailyDump(sql, startedAt);
+      manifest = dump.manifest;
+      plainSize = dump.gzipped.byteLength;
+      const encrypted = encryptBackup(dump.gzipped, key);
+      const gzipHash = sha256Hex(dump.gzipped);
+      await target.put(objectKey, encrypted, "application/octet-stream");
+      manifest = {
+        ...manifest,
+        watermarks: { ...(manifest.watermarks ?? {}), gzipSha256: gzipHash },
+      };
+      await sql`
+        update backup_runs
+        set status = 'ok', finished_at = now(), size_bytes = ${encrypted.byteLength},
+            manifest = ${sql.json(manifest as unknown as postgres.JSONValue)}
+        where id = ${run!.id}
+      `;
+      console.log(
+        `${kind} ok: ${manifest.totalRows} rows, ${manifest.tables.length} tables, ` +
+          `${encrypted.byteLength} bytes encrypted (gzip ${plainSize}), ${target.describe(objectKey)}`,
+      );
+    } else {
+      manifest = await buildCheckpointManifest(sql, startedAt);
+      const payload = Buffer.from(JSON.stringify(manifest), "utf8");
+      const encrypted = encryptBackup(payload, key);
+      await target.put(objectKey, encrypted, "application/octet-stream");
+      await sql`
+        update backup_runs
+        set status = 'ok', finished_at = now(), size_bytes = ${encrypted.byteLength},
+            manifest = ${sql.json(manifest as unknown as postgres.JSONValue)}
+        where id = ${run!.id}
+      `;
+      console.log(
+        `${kind} ok: ${manifest.totalRows} rows, ${Object.keys(manifest.checksums).length} critical checksums, ` +
+          `${encrypted.byteLength} bytes encrypted, ${target.describe(objectKey)}`,
+      );
+    }
+
+    if (prune) {
+      if (kind === "daily") {
+        const objects = await target.list(`${prefix}/daily/`);
+        const artifacts = objects
+          .map((item) => ({ key: item.key, date: backupDateFromKey(item.key) ?? "" }))
+          .filter((item) => item.date.length === 10);
+        const deletions = selectDailyDeletions(artifacts, {
+          dailyKeep: 7,
+          weeklyKeep: 4,
+        });
+        for (const keyToDelete of deletions) {
+          await target.delete(keyToDelete);
+        }
+        console.log(
+          `daily retention: kept ${artifacts.length - deletions.length}, pruned ${deletions.length}`,
+        );
+      } else {
+        const objects = await target.list(`${prefix}/checkpoints/`);
+        const deletions = selectCheckpointDeletions(
+          objects.map((item) => ({
+            key: item.key,
+            date: "",
+            uploadedAt: item.lastModified,
+          })),
+          startedAt,
+          48,
+        );
+        for (const keyToDelete of deletions) {
+          await target.delete(keyToDelete);
+        }
+        console.log(
+          `checkpoint retention: kept ${objects.length - deletions.length}, pruned ${deletions.length}`,
+        );
+      }
+    }
+    await sql.end();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    try {
+      await sql`
+        update backup_runs
+        set status = 'failed', finished_at = now(), error = ${message.slice(0, 500)}
+        where id = ${run!.id}
+      `;
+    } catch {
+      // source DB may be the failing component
+    }
+    await sql.end({ timeout: 3 }).catch(() => undefined);
+    throw error;
+  }
+}
+
+main().catch((error) => {
+  console.error("backup failed:", error instanceof Error ? error.message : error);
+  process.exit(1);
+});

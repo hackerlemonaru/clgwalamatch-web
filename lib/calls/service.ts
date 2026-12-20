@@ -1,6 +1,7 @@
 import { and, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { getDb } from "@/lib/db";
 import { blocks, calls, matches, users } from "@/lib/db/schema";
+import { publishUserHint } from "@/lib/chatmesh/realtime/dispatch";
 import {
   callProviders,
   pickProvider,
@@ -253,6 +254,12 @@ export async function startCall(
   }
 
   const token = await roomToken(provider, room, userId, "You");
+
+  // Instant ring hint on the callee's realtime channel (best effort; the
+  // ringer's fallback poll still delivers the call if every provider fails).
+  void publishUserHint(parties.otherId, { kind: "call", callId: row.id }).catch(
+    () => undefined,
+  );
 
   return {
     ok: true,

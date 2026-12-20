@@ -73,7 +73,7 @@ export async function likeUser(input: {
   if (!parsed.success) return fail("VALIDATION_FAILED");
   const { targetId } = parsed.data;
   if (targetId === userId) return fail("VALIDATION_FAILED");
-  if (!checkLimit("like", userId)) return fail("RATE_LIMITED");
+  if (!(await checkLimit("like", userId))) return fail("RATE_LIMITED");
 
   const db = getDb();
   const hash = payloadHash({ targetId, note: parsed.data.note ?? null });
@@ -214,7 +214,7 @@ export async function passUser(input: {
     .safeParse(input);
   if (!parsed.success) return fail("VALIDATION_FAILED");
   if (parsed.data.targetId === userId) return fail("VALIDATION_FAILED");
-  if (!checkLimit("pass", userId)) return fail("RATE_LIMITED");
+  if (!(await checkLimit("pass", userId))) return fail("RATE_LIMITED");
 
   const db = getDb();
   const hash = payloadHash({ targetId: parsed.data.targetId });
@@ -360,7 +360,7 @@ export async function reportUser(input: {
     .safeParse(input);
   if (!parsed.success) return fail("VALIDATION_FAILED");
   if (parsed.data.targetId === userId) return fail("VALIDATION_FAILED");
-  if (!checkLimit("report", userId)) return fail("RATE_LIMITED");
+  if (!(await checkLimit("report", userId))) return fail("RATE_LIMITED");
 
   await getDb()
     .insert(reports)

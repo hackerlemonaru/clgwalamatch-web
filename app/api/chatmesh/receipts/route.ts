@@ -1,5 +1,7 @@
+import { after } from "next/server";
 import { jsonError, jsonResult, readJson, requireChatUser } from "@/lib/chatmesh/http";
 import { getChatReceipts, updateChatReceipt } from "@/lib/chatmesh/core/service";
+import { dispatchOutbox } from "@/lib/chatmesh/realtime/dispatch";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -37,5 +39,10 @@ export async function POST(request: Request) {
           : "delivered",
     sequence: typeof input.sequence === "number" ? input.sequence : undefined,
   });
+  if (result.ok && result.data.advanced) {
+    after(async () => {
+      await dispatchOutbox({ limit: 20 }).catch(() => undefined);
+    });
+  }
   return jsonResult(result);
 }

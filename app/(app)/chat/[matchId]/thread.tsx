@@ -33,6 +33,21 @@ import { CallScreen, type CallViewData } from "@/components/app/call-screen";
 import { MessageInfo, MessageMenu, type MenuItem } from "@/components/app/message-menu";
 import { SafetySheet } from "@/components/app/safety-sheet";
 import { Sheet } from "@/components/ui/sheet";
+import {
+  cacheMessages,
+  deleteCachedMessage,
+  enqueueOutbox,
+  flushOutbox,
+  getCachedMessages,
+  listOutbox,
+  patchCachedMessage,
+  replaceConversationMessages,
+  type CachedMessage,
+  type OutboxItem,
+  type OutboxPayload,
+} from "@/lib/chatmesh/client/store";
+import { useRealtimeHint } from "@/lib/chatmesh/realtime/client";
+import type { RealtimeClientConfig } from "@/lib/chatmesh/realtime/client-types";
 import { firstName } from "@/lib/text";
 import { setConversationMuted, unmatch } from "@/server/actions/chat";
 
@@ -120,6 +135,46 @@ function mmss(ms: number) {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
 }
 
+/** Normalizes a canonical API/event row into the thread's message shape. */
+function normalizeMessage(raw: Record<string, unknown>): Message {
+  const senderRaw = raw.sender ?? raw.senderId;
+  return {
+    id: String(raw.id),
+    body: String(raw.body ?? ""),
+    sender: String(senderRaw ?? ""),
+    createdAt: String(raw.createdAt ?? new Date().toISOString()),
+    readAt: (raw.readAt as string | null | undefined) ?? null,
+    kind: String(raw.kind ?? "text"),
+    mediaKey: (raw.mediaKey as string | null | undefined) ?? null,
+    mediaMime: (raw.mediaMime as string | null | undefined) ?? null,
+    durationMs: (raw.durationMs as number | null | undefined) ?? null,
+    editedAt: (raw.editedAt as string | null | undefined) ?? null,
+    deletedAt: (raw.deletedAt as string | null | undefined) ?? null,
+    sequence: Number(raw.sequence ?? 0),
+    revision: Number(raw.revision ?? 1),
+    clientId: (raw.clientId as string | undefined) ?? undefined,
+  };
+}
+
+/** Maps a queued offline operation to its optimistic bubble. */
+function outboxToMessage(item: OutboxItem, meId: string): Message {
+  return {
+    id: `temp-${item.clientId}`,
+    clientId: item.clientId,
+    sequence: 0,
+    revision: 0,
+    body: item.payload.body,
+    sender: meId,
+    createdAt: new Date(item.createdAt).toISOString(),
+    kind: item.payload.kind,
+    mediaKey: item.payload.mediaKey ?? null,
+    mediaMime: item.payload.mediaMime ?? null,
+    durationMs: item.payload.durationMs ?? null,
+    pending: item.state === "pending",
+    failed: item.state === "failed",
+  };
+}
+
 const RECORDING_WAVE = [9, 15, 21, 12, 18, 24, 13, 10, 17, 11];
 
 export function Thread({
@@ -130,6 +185,7 @@ export function Thread({
   initialReceipts,
   initialCursor,
   initialMuted,
+  realtime,
 }: {
   matchId: string;
   meId: string;
@@ -138,6 +194,7 @@ export function Thread({
   initialReceipts: Receipts;
   initialCursor: number;
   initialMuted: boolean;
+  realtime: RealtimeClientConfig;
 }) {
   const router = useRouter();
   const [messages, setMessages] = useState<Message[]>(initialMessages);
@@ -312,21 +369,14 @@ export function Thread({
         const raw = event.payload.message as
           (Partial<Message> & { senderId?: string; id?: string }) | undefined;
         if (!raw?.id) return;
-        mergeMessage({
+        const created = normalizeMessage({
+          ...raw,
           id: raw.id,
-          body: raw.body ?? "",
-          sender: raw.senderId ?? raw.sender ?? "",
           createdAt: raw.createdAt ?? event.occurredAt,
-          kind: raw.kind ?? "text",
-          mediaKey: raw.mediaKey ?? null,
-          mediaMime: raw.mediaMime ?? null,
-          durationMs: raw.durationMs ?? null,
-          editedAt: raw.editedAt ?? null,
-          deletedAt: raw.deletedAt ?? null,
           sequence: raw.sequence ?? event.seq,
-          revision: raw.revision ?? 1,
-          clientId: raw.clientId,
         });
+        mergeMessage(created);
+        void cacheMessages(meId, matchId, [created]).catch(() => undefined);
         return;
       }
       if (event.type === "message.edited") {
@@ -344,6 +394,14 @@ export function Thread({
                 }
               : message,
           ),
+        );
+        const editPatch: Partial<CachedMessage> = { revision: event.revision };
+        if (typeof event.payload.body === "string") editPatch.body = event.payload.body;
+        if (typeof event.payload.editedAt === "string") {
+          editPatch.editedAt = event.payload.editedAt;
+        }
+        void patchCachedMessage(meId, matchId, messageId, editPatch).catch(
+          () => undefined,
         );
         return;
       }
@@ -365,12 +423,23 @@ export function Thread({
               : message,
           ),
         );
+        void patchCachedMessage(meId, matchId, messageId, {
+          body: "",
+          mediaKey: null,
+          mediaMime: null,
+          durationMs: null,
+          deletedAt: (event.payload.deletedAt as string) ?? event.occurredAt,
+          revision: event.revision,
+        }).catch(() => undefined);
         return;
       }
       if (event.type === "message.hidden") {
         if (event.actorId === meId && typeof event.payload.messageId === "string") {
           setMessages((current) =>
             current.filter((message) => message.id !== event.payload.messageId),
+          );
+          void deleteCachedMessage(meId, matchId, event.payload.messageId).catch(
+            () => undefined,
           );
         }
         return;
@@ -393,7 +462,7 @@ export function Thread({
         }
       }
     },
-    [meId, mergeMessage],
+    [matchId, meId, mergeMessage],
   );
 
   const loadSnapshot = useCallback(async () => {
@@ -410,25 +479,17 @@ export function Thread({
           data?: { messages: Array<Record<string, unknown>> };
         };
         if (payload.ok && payload.data) {
-          const restored: Message[] = payload.data.messages.map((row) => ({
-            id: String(row.id),
-            body: String(row.body ?? ""),
-            sender: String(row.sender),
-            createdAt: String(row.createdAt),
-            readAt: (row.readAt as string | null) ?? null,
-            kind: String(row.kind ?? "text"),
-            mediaKey: (row.mediaKey as string | null) ?? null,
-            mediaMime: (row.mediaMime as string | null) ?? null,
-            durationMs: (row.durationMs as number | null) ?? null,
-            editedAt: (row.editedAt as string | null) ?? null,
-            deletedAt: (row.deletedAt as string | null) ?? null,
-            sequence: Number(row.sequence ?? 0),
-            revision: Number(row.revision ?? 1),
-            clientId: (row.clientId as string | undefined) ?? undefined,
-          }));
+          const restored: Message[] = payload.data.messages.map((row) =>
+            normalizeMessage(row),
+          );
           setMessages(restored);
           messagesRef.current = restored;
           cursorRef.current = restored.reduce((max, m) => Math.max(max, m.sequence), 0);
+          void replaceConversationMessages(
+            meId,
+            matchId,
+            restored.filter((m) => m.sequence > 0),
+          ).catch(() => undefined);
         }
       }
       if (receiptRes.ok) {
@@ -448,12 +509,13 @@ export function Thread({
     } catch {
       // The next sync tick tries again.
     }
-  }, [matchId]);
+  }, [matchId, meId]);
 
   /**
-   * Contiguous event replay on one shared transport. Phase 1 uses a bounded
-   * visible-only poll (single-flight, 5s) until the realtime SDK lands in
-   * Phase 2. Hidden tabs make zero requests; a send triggers an immediate sync.
+   * Contiguous event replay on one shared transport. Phase 2 subscribes to the
+   * dynamic realtime providers; hints only trigger this canonical sync. When a
+   * provider is connected the safety poll is 60 s; without realtime it is 15 s.
+   * Hidden tabs make zero requests; a send triggers an immediate sync.
    */
   const syncNow = useCallback(async () => {
     if (syncingRef.current || cancelledRef.current) return;
@@ -517,37 +579,161 @@ export function Thread({
     scheduleReadReceipt,
   ]);
 
+  const realtimeStatus = useRealtimeHint(
+    realtime,
+    useCallback(() => {
+      void syncNow();
+      scheduleReadReceipt();
+    }, [scheduleReadReceipt, syncNow]),
+  );
+
+  /**
+   * Replays the persistent outbox in creation order. The server deduplicates
+   * by (matchId, sender, clientId), so a retry after reconnect or reload can
+   * never create a second message.
+   */
+  const flushQueue = useCallback(async () => {
+    if (typeof indexedDB === "undefined") return;
+    await flushOutbox(
+      meId,
+      async (item) => {
+        try {
+          const response = await fetch("/api/chatmesh/messages", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              matchId: item.conversationId,
+              clientId: item.clientId,
+              ...item.payload,
+            }),
+          });
+          const result = (await response.json().catch(() => ({}))) as {
+            ok?: boolean;
+            message?: string;
+            data?: { message?: Record<string, unknown> };
+          };
+          if (response.ok && result.ok && result.data?.message) {
+            return { ok: true, message: normalizeMessage(result.data.message) };
+          }
+          if (response.status >= 500 || response.status === 429) {
+            return {
+              ok: false,
+              retryable: true,
+              error: result.message ?? "Service is busy. It will retry.",
+            };
+          }
+          return {
+            ok: false,
+            retryable: false,
+            error: result.message ?? "Couldn't send.",
+          };
+        } catch {
+          return { ok: false, retryable: true, error: "network" };
+        }
+      },
+      (item, message) => {
+        if (message) {
+          // Replace the optimistic row with the canonical durable ACK. The sync
+          // cursor is NOT moved by our own ACK; replay pulls peer events in order.
+          mergeMessage({ ...message, sender: message.sender || meId });
+          void cacheMessages(meId, matchId, [message]).catch(() => undefined);
+        }
+        setNotice(null);
+        void syncNow();
+        scheduleReadReceipt();
+      },
+      (item) => {
+        setMessages((current) =>
+          current.map((message) =>
+            message.clientId === item.clientId
+              ? { ...message, pending: false, failed: true }
+              : message,
+          ),
+        );
+        setNotice(
+          item.error && item.error !== "network"
+            ? item.error
+            : "Couldn't send. Check your connection and try again.",
+        );
+      },
+    );
+  }, [matchId, meId, mergeMessage, scheduleReadReceipt, syncNow]);
+
   useEffect(() => {
     cancelledRef.current = false;
     const onForeground = () => {
       if (document.visibilityState === "visible") {
         void syncNow();
+        void flushQueue();
         scheduleReadReceipt();
       }
     };
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void syncNow();
-    }, 5000);
+    const onOnline = () => {
+      void syncNow();
+      void flushQueue();
+    };
+    const timer = window.setInterval(
+      () => {
+        if (document.visibilityState === "visible") void syncNow();
+      },
+      realtimeStatus === "connected" ? 60_000 : 15_000,
+    );
     document.addEventListener("visibilitychange", onForeground);
     window.addEventListener("focus", onForeground);
+    window.addEventListener("online", onOnline);
     void syncNow();
     return () => {
       cancelledRef.current = true;
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onForeground);
       window.removeEventListener("focus", onForeground);
+      window.removeEventListener("online", onOnline);
       if (readTimerRef.current) window.clearTimeout(readTimerRef.current);
     };
-  }, [scheduleReadReceipt, syncNow]);
+  }, [flushQueue, realtimeStatus, scheduleReadReceipt, syncNow]);
+
+  // A newly connected realtime provider means missed hints may exist: sync once.
+  useEffect(() => {
+    if (realtimeStatus === "connected") void syncNow();
+  }, [realtimeStatus, syncNow]);
+
+  /**
+   * Hydrate from the bounded IndexedDB cache, restore any queued offline
+   * operations, then replay the queue. This is what makes a reload while
+   * offline show the last 50 messages and keep unsent messages pending.
+   */
+  useEffect(() => {
+    if (typeof indexedDB === "undefined") return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const cached = await getCachedMessages(meId, matchId);
+        if (!cancelled && cached.length > 0) {
+          for (const message of cached) mergeMessage(normalizeMessage(message));
+        }
+        const queued = await listOutbox(meId);
+        if (!cancelled) {
+          for (const item of queued.filter((entry) => entry.conversationId === matchId)) {
+            setMessages((current) => {
+              if (current.some((message) => message.clientId === item.clientId)) {
+                return current;
+              }
+              return [...current, outboxToMessage(item, meId)];
+            });
+          }
+        }
+        await flushQueue();
+      } catch {
+        // IndexedDB unavailable (private mode): online path still works.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [flushQueue, matchId, meId, mergeMessage]);
 
   const deliver = useCallback(
-    async (payload: {
-      body: string;
-      kind: "text" | "image" | "audio";
-      mediaKey?: string;
-      mediaMime?: string;
-      durationMs?: number;
-    }) => {
+    async (payload: OutboxPayload) => {
       const clientId = crypto.randomUUID();
       const tempId = `temp-${clientId}`;
       const temp: Message = {
@@ -567,6 +753,37 @@ export function Thread({
 
       setMessages((current) => [...current, temp]);
 
+      if (typeof indexedDB !== "undefined") {
+        try {
+          const queued = await enqueueOutbox(meId, {
+            clientId,
+            conversationId: matchId,
+            payload,
+            createdAt: Date.now(),
+            state: "pending",
+            attempts: 0,
+          });
+          if (!queued) {
+            setMessages((current) =>
+              current.map((message) =>
+                message.id === tempId
+                  ? { ...message, pending: false, failed: true }
+                  : message,
+              ),
+            );
+            setNotice(
+              "Too many messages are waiting to send. Wait for the connection, then try again.",
+            );
+            return;
+          }
+          await flushQueue();
+          return;
+        } catch {
+          // IndexedDB write failed: fall through to a direct send.
+        }
+      }
+
+      // Direct send fallback when IndexedDB is unavailable.
       try {
         const response = await fetch("/api/chatmesh/messages", {
           method: "POST",
@@ -576,7 +793,7 @@ export function Thread({
         const result = (await response.json()) as {
           ok: boolean;
           message?: string;
-          data?: { message: Message };
+          data?: { message: Record<string, unknown> };
         };
         if (!response.ok || !result.ok || !result.data?.message) {
           setMessages((current) =>
@@ -591,13 +808,7 @@ export function Thread({
           );
           return;
         }
-
-        // Replace the optimistic row with the canonical durable ACK. The sync
-        // cursor is NOT moved by our own ACK; replay pulls peer events in order.
-        mergeMessage({
-          ...result.data.message,
-          sender: result.data.message.sender ?? meId,
-        });
+        mergeMessage(normalizeMessage(result.data.message));
         setNotice(null);
         void syncNow();
         scheduleReadReceipt();
@@ -612,7 +823,7 @@ export function Thread({
         setNotice("Couldn't send. Check your connection and try again.");
       }
     },
-    [matchId, meId, mergeMessage, scheduleReadReceipt, syncNow],
+    [flushQueue, matchId, meId, mergeMessage, scheduleReadReceipt, syncNow],
   );
 
   const submit = useCallback(

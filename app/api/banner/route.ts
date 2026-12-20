@@ -43,7 +43,7 @@ export async function POST(request: Request) {
     );
   }
 
-  if (!checkLimit("upload", userId)) return error("RATE_LIMITED", 429);
+  if (!(await checkLimit("upload", userId))) return error("RATE_LIMITED", 429);
 
   if (declaredBodyTooLarge(request, MAX_BYTES)) {
     return error("VALIDATION_FAILED", 413, "That banner is over the 8 MB limit.");

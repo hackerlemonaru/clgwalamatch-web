@@ -47,7 +47,7 @@ export async function startAnonymousChat(input: {
   const requestId = newRequestId();
   const userId = await requireVerifiedUserId();
   if (!userId) return fail("AUTH_UNAUTHENTICATED");
-  if (!checkLimit("anon", userId)) return fail("RATE_LIMITED");
+  if (!(await checkLimit("anon", userId))) return fail("RATE_LIMITED");
 
   const parsed = z
     .object({ topic: z.enum(ANON_TOPIC_VALUES).default("anything") })
@@ -217,7 +217,7 @@ export async function sendAnonMessage(input: { threadId: string; body: string })
 > {
   const userId = await requireVerifiedUserId();
   if (!userId) return fail("AUTH_UNAUTHENTICATED");
-  if (!checkLimit("message", userId)) return fail("RATE_LIMITED");
+  if (!(await checkLimit("message", userId))) return fail("RATE_LIMITED");
 
   const parsed = z
     .object({ threadId: z.string().uuid(), body: z.string().trim().min(1).max(1000) })
@@ -313,7 +313,7 @@ export async function reportAnonymousChat(input: {
 }): Promise<ActionResult<null>> {
   const userId = await requireVerifiedUserId();
   if (!userId) return fail("AUTH_UNAUTHENTICATED");
-  if (!checkLimit("report", userId)) return fail("RATE_LIMITED");
+  if (!(await checkLimit("report", userId))) return fail("RATE_LIMITED");
 
   const parsed = z
     .object({

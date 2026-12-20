@@ -1126,6 +1126,49 @@ export const budgetReservations = pgTable(
   (t) => [index("budget_reservations_node_expiry_idx").on(t.nodeId, t.expiresAt)],
 );
 
+/**
+ * Distributed token buckets shared by every app instance. Atomic upsert keeps
+ * rate limits correct behind serverless fan-out instead of per-process memory.
+ */
+export const rateLimitBuckets = pgTable(
+  "rate_limit_buckets",
+  {
+    scope: text("scope").notNull(),
+    subject: text("subject").notNull(),
+    tokens: doublePrecision("tokens").notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.scope, t.subject] }),
+    index("rate_limit_buckets_updated_idx").on(t.updatedAt),
+  ],
+);
+
+/**
+ * Backup audit trail: one row per logical checkpoint, daily encrypted dump or
+ * restore drill. The encrypted artifact lives in R2 (or a local backup dir).
+ */
+export const backupRuns = pgTable(
+  "backup_runs",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    /** checkpoint | daily | restore_test */
+    kind: text("kind").notNull(),
+    /** running | ok | failed */
+    status: text("status").notNull().default("running"),
+    startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
+    finishedAt: timestamp("finished_at", { withTimezone: true }),
+    sizeBytes: bigint("size_bytes", { mode: "number" }),
+    objectKey: text("object_key"),
+    manifest: jsonb("manifest")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    error: text("error"),
+  },
+  (t) => [index("backup_runs_kind_started_idx").on(t.kind, sql`${t.startedAt} desc`)],
+);
+
 export type User = typeof users.$inferSelect;
 export type Event = typeof events.$inferSelect;
 export type EventMember = typeof eventMembers.$inferSelect;

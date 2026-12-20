@@ -34,7 +34,7 @@ export async function GET(
     );
   }
 
-  if (!checkLimit("poll", userId)) {
+  if (!(await checkLimit("poll", userId))) {
     return NextResponse.json(
       { ok: false, code: "RATE_LIMITED", message: WARM_COPY.RATE_LIMITED },
       { status: 429 },

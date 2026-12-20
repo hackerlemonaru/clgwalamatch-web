@@ -3,13 +3,20 @@ import { and, eq, lte, sql } from "drizzle-orm";
 import { LOGIN_EVENT_TTL_DAYS } from "@/lib/safety/login-events";
 import { sweepCalls } from "@/lib/calls/service";
 import { getDb } from "@/lib/db";
-import { anonQueue, loginEvents, outboxEvents, users } from "@/lib/db/schema";
+import {
+  anonQueue,
+  loginEvents,
+  outboxEvents,
+  rateLimitBuckets,
+  users,
+} from "@/lib/db/schema";
 import { pruneIdempotencyKeys } from "@/lib/idempotency";
 import {
   expireAttachmentIntents,
   pendingDeletionCount,
   processDeletionJobs,
 } from "@/lib/media/cleanup";
+import { dispatchOutbox } from "@/lib/chatmesh/realtime/dispatch";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -18,6 +25,8 @@ export const dynamic = "force-dynamic";
  * The scheduled maintenance job: retention, cleanup and durable queues.
  * Called once a day by the Vercel cron (or a laptop timer) with
  * `Authorization: Bearer $CRON_SECRET`. Idempotent; returns counts only.
+ * Outbox fan-out also runs via after() hooks on message/receipt mutations, so
+ * realtime hints do not wait for this daily job.
  */
 export async function GET(request: Request) {
   const secret = process.env.CRON_SECRET;
@@ -73,6 +82,20 @@ export async function GET(request: Request) {
     )
     .returning({ id: outboxEvents.id });
 
+  // 8. Realtime fan-out retry for any pending outbox rows.
+  const dispatched = await dispatchOutbox({ limit: 100 }).catch(() => ({
+    claimed: 0,
+    published: 0,
+    failed: 0,
+    adapters: 0,
+  }));
+
+  // 9. Stale distributed rate-limit buckets.
+  const prunedRateBuckets = await db
+    .delete(rateLimitBuckets)
+    .where(sql`${rateLimitBuckets.updatedAt} < now() - interval '24 hours'`)
+    .returning({ subject: rateLimitBuckets.subject });
+
   const pendingDeletions = await pendingDeletionCount();
 
   return NextResponse.json(
@@ -86,6 +109,8 @@ export async function GET(request: Request) {
         clearedQueue: clearedQueue.length,
         prunedIdempotency,
         prunedOutbox: prunedOutbox.length,
+        dispatched,
+        prunedRateBuckets: prunedRateBuckets.length,
         pendingDeletions,
       },
     },

@@ -48,7 +48,7 @@ export async function createEvent(
   const requestId = newRequestId();
   const userId = await requireVerifiedUserId();
   if (!userId) return fail("AUTH_UNAUTHENTICATED");
-  if (!checkLimit("event", userId)) return fail("RATE_LIMITED");
+  if (!(await checkLimit("event", userId))) return fail("RATE_LIMITED");
 
   const parsed = createSchema.safeParse(input);
   if (!parsed.success) {
@@ -129,7 +129,7 @@ export async function joinEvent(input: {
 }): Promise<ActionResult<{ going: number }>> {
   const userId = await requireVerifiedUserId();
   if (!userId) return fail("AUTH_UNAUTHENTICATED");
-  if (!checkLimit("eventJoin", userId)) return fail("RATE_LIMITED");
+  if (!(await checkLimit("eventJoin", userId))) return fail("RATE_LIMITED");
 
   const parsed = z
     .object({ eventId: z.string().uuid(), note: z.string().trim().max(200).optional() })

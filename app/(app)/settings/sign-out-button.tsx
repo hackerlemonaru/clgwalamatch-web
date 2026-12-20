@@ -4,6 +4,7 @@ import { LogOut } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { authClient } from "@/lib/auth/client";
+import { clearAllChatmeshCaches } from "@/lib/chatmesh/client/store";
 
 export function SignOutButton() {
   const router = useRouter();
@@ -15,6 +16,8 @@ export function SignOutButton() {
       disabled={pending}
       onClick={async () => {
         setPending(true);
+        // Account-isolated local chat cache: wipe before the session ends.
+        await clearAllChatmeshCaches().catch(() => undefined);
         await authClient.signOut();
         router.replace("/");
         router.refresh();

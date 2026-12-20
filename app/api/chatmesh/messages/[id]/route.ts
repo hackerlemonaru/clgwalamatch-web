@@ -1,9 +1,11 @@
+import { after } from "next/server";
 import { jsonError, jsonResult, readJson, requireChatUser } from "@/lib/chatmesh/http";
 import {
   deleteChatMessage,
   editChatMessage,
   hideChatMessage,
 } from "@/lib/chatmesh/core/service";
+import { dispatchOutbox } from "@/lib/chatmesh/realtime/dispatch";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -27,6 +29,11 @@ export async function PATCH(
     expectedRevision:
       typeof input.expectedRevision === "number" ? input.expectedRevision : undefined,
   });
+  if (result.ok) {
+    after(async () => {
+      await dispatchOutbox({ limit: 20 }).catch(() => undefined);
+    });
+  }
   return jsonResult(result);
 }
 
@@ -56,5 +63,8 @@ export async function DELETE(
       : await deleteChatMessage(auth.userId, { messageId: id });
 
   if (!result.ok) return jsonResult(result);
+  after(async () => {
+    await dispatchOutbox({ limit: 20 }).catch(() => undefined);
+  });
   return jsonResult({ ok: true as const, data: { messageId: id, scope } });
 }

@@ -29,7 +29,7 @@ export async function POST(request: Request) {
     );
   }
 
-  if (!checkLimit("call", userId)) {
+  if (!(await checkLimit("call", userId))) {
     return NextResponse.json(
       { ok: false, code: "RATE_LIMITED", message: WARM_COPY.RATE_LIMITED },
       { status: 429 },

@@ -25,6 +25,27 @@ export const DEFAULT_CAPACITY_ASSUMPTIONS: CapacityAssumptions = {
   laptopMiBPerThousandConnections: 55,
 };
 
+export type DatabaseActiveWindow = {
+  /** Stable database node identifier. Each window is independent. */
+  nodeId: string;
+  /** Role in the mesh; standby replicas can still have their own active window. */
+  role?: "writer" | "standby" | "shared";
+  activeCu: number;
+  activeHoursPerDay: number;
+  computeHoursPerProjectMonth?: number;
+};
+
+export type DatabaseComputeForecast = {
+  nodeId: string;
+  role: string;
+  activeCu: number;
+  activeHoursPerDay: number;
+  computeHoursPerMonth: number;
+  budgetHoursPerMonth: number;
+  utilization: number;
+  exhaustionDay: number | null;
+};
+
 export type CapacityLimits = {
   neonProjects: number;
   neonComputeHoursPerProjectMonth: number;
@@ -41,6 +62,12 @@ export type CapacityLimits = {
   laptopMaxConnections: number;
   averageActiveCu: number;
   averageDbActiveHoursPerDay: number;
+  /**
+   * Independent active windows per database. When omitted, each Neon project
+   * gets its own copy of averageActiveCu * averageDbActiveHoursPerDay (they
+   * are NOT merged into one shared activity window).
+   */
+  databaseWindows?: DatabaseActiveWindow[];
 };
 
 export const DEFAULT_CAPACITY_LIMITS: CapacityLimits = {
@@ -71,6 +98,10 @@ export type CapacityScenario = {
   monthsUntilDbStorageFull: number;
   neonComputeHoursPerMonth: number;
   computeExhaustionDay: number | null;
+  /** Sum of each independent database window, not a shared active window. */
+  databaseCompute: DatabaseComputeForecast[];
+  /** Day (1-30) to migrate proactively at 80% projected compute use, or null. */
+  proactiveMigrationDay: number | null;
   cloudflareRequestsPerDay: number;
   backupStorageGb: number;
   laptopRamMiB: number;
@@ -105,20 +136,64 @@ export function estimateCapacityScenario(
 
   const realtimeMessageLimit =
     limits.ablyApps * limits.ablyMessageLimitMonth + limits.supabaseMessageLimitMonth;
-  const computePerProjectMonth = Math.min(
-    limits.neonComputeHoursPerProjectMonth,
-    limits.averageActiveCu * limits.averageDbActiveHoursPerDay * 30,
+
+  // Model each database's active window independently. Two continuously active
+  // databases consume two full compute-hour budgets even when each has the
+  // same CU size; a standby that serves failover reads is still billable.
+  const windows: DatabaseActiveWindow[] =
+    limits.databaseWindows && limits.databaseWindows.length > 0
+      ? limits.databaseWindows
+      : Array.from({ length: Math.max(1, limits.neonProjects) }, (_, index) => ({
+          nodeId: `neon-project-${index + 1}`,
+          role: index === 0 ? ("writer" as const) : ("standby" as const),
+          activeCu: limits.averageActiveCu,
+          activeHoursPerDay: limits.averageDbActiveHoursPerDay,
+        }));
+  const databaseCompute: DatabaseComputeForecast[] = windows.map((w) => {
+    const budgetHoursPerMonth =
+      w.computeHoursPerProjectMonth ?? limits.neonComputeHoursPerProjectMonth;
+    const computeHoursPerMonth = w.activeCu * w.activeHoursPerDay * 30;
+    return {
+      nodeId: w.nodeId,
+      role: w.role ?? "shared",
+      activeCu: w.activeCu,
+      activeHoursPerDay: w.activeHoursPerDay,
+      computeHoursPerMonth: round(computeHoursPerMonth, 2),
+      budgetHoursPerMonth,
+      utilization: round(
+        budgetHoursPerMonth > 0 ? computeHoursPerMonth / budgetHoursPerMonth : 0,
+        3,
+      ),
+      exhaustionDay:
+        computeHoursPerMonth > 0
+          ? Math.max(
+              0,
+              Math.min(30, Math.floor((budgetHoursPerMonth / computeHoursPerMonth) * 30)),
+            )
+          : null,
+    };
+  });
+  const neonComputeHoursPerMonth = databaseCompute.reduce(
+    (sum, row) => sum + row.computeHoursPerMonth,
+    0,
   );
-  const neonComputeHoursPerMonth = computePerProjectMonth * limits.neonProjects;
-  const projectedCompute =
-    limits.averageActiveCu * limits.averageDbActiveHoursPerDay * 30;
+  const exhaustionDays = databaseCompute
+    .map((row) => row.exhaustionDay)
+    .filter((day): day is number => day !== null);
   const computeExhaustionDay =
-    projectedCompute > 0
-      ? Math.min(
-          30,
-          Math.floor((limits.neonComputeHoursPerProjectMonth / projectedCompute) * 30),
-        )
-      : null;
+    exhaustionDays.length > 0 ? Math.min(...exhaustionDays) : null;
+  const proactiveDays = databaseCompute
+    .filter((row) => row.computeHoursPerMonth > 0)
+    .map((row) => {
+      // Day when projected utilization crosses 80% of this database's budget.
+      const safeHours = row.budgetHoursPerMonth * 0.8;
+      return Math.max(
+        0,
+        Math.min(30, Math.floor((safeHours / row.computeHoursPerMonth) * 30)),
+      );
+    });
+  const proactiveMigrationDay =
+    proactiveDays.length > 0 ? Math.min(...proactiveDays) : null;
 
   const cloudflareRequestsPerDay = dau * assumptions.cloudflareRequestsPerDauDay;
   const backupStorageGb = dbStorageGbMonth * 3 * assumptions.backupCompressionRatio * 3;
@@ -162,6 +237,8 @@ export function estimateCapacityScenario(
     monthsUntilDbStorageFull: round(monthsUntilDbStorageFull, 1),
     neonComputeHoursPerMonth: round(neonComputeHoursPerMonth, 1),
     computeExhaustionDay,
+    databaseCompute,
+    proactiveMigrationDay,
     cloudflareRequestsPerDay,
     backupStorageGb: round(backupStorageGb, 3),
     laptopRamMiB: round(laptopRamMiB, 1),

@@ -5,7 +5,12 @@ import {
   shouldApplyState,
   type NovaHealthInput,
 } from "./nova";
-import { capacityPlan, estimateCapacityScenario } from "./capacity";
+import {
+  capacityPlan,
+  DEFAULT_CAPACITY_ASSUMPTIONS,
+  DEFAULT_CAPACITY_LIMITS,
+  estimateCapacityScenario,
+} from "./capacity";
 import {
   canAdvanceMigration,
   isSafeReplacementTarget,
@@ -142,6 +147,40 @@ describe("zero-cost capacity model", () => {
     expect(small.bottlenecks).not.toContain("realtime_message_quota");
     const large = estimateCapacityScenario(1000);
     expect(large.bottlenecks.length).toBeGreaterThan(0);
+  });
+
+  it("models independent active windows and a proactive migration forecast", () => {
+    // Two always-active 0.25 CU databases consume 2 x 180 = 360 CU-h/month,
+    // not one shared 14h/day window (105 CU-h).
+    const active = estimateCapacityScenario(100, DEFAULT_CAPACITY_ASSUMPTIONS, {
+      ...DEFAULT_CAPACITY_LIMITS,
+      databaseWindows: [
+        { nodeId: "neon-a", role: "writer", activeCu: 0.25, activeHoursPerDay: 24 },
+        { nodeId: "neon-b", role: "standby", activeCu: 0.25, activeHoursPerDay: 24 },
+      ],
+    });
+    expect(active.neonComputeHoursPerMonth).toBe(360);
+    expect(active.databaseCompute).toHaveLength(2);
+    expect(active.databaseCompute[0]?.computeHoursPerMonth).toBe(180);
+    expect(active.databaseCompute[1]?.computeHoursPerMonth).toBe(180);
+    // Each database exhausts its 100 CU-h budget on day 16 (100/180 * 30).
+    expect(active.computeExhaustionDay).toBe(16);
+    expect(active.proactiveMigrationDay).toBeLessThan(active.computeExhaustionDay!);
+    expect(active.proactiveMigrationDay).toBe(13);
+
+    // Optimizing one window to 8h/day halves that database's consumption while
+    // the other independent window remains unchanged.
+    const optimized = estimateCapacityScenario(100, DEFAULT_CAPACITY_ASSUMPTIONS, {
+      ...DEFAULT_CAPACITY_LIMITS,
+      databaseWindows: [
+        { nodeId: "neon-a", role: "writer", activeCu: 0.25, activeHoursPerDay: 8 },
+        { nodeId: "neon-b", role: "standby", activeCu: 0.25, activeHoursPerDay: 24 },
+      ],
+    });
+    expect(optimized.neonComputeHoursPerMonth).toBe(240);
+    expect(optimized.databaseCompute[0]?.computeHoursPerMonth).toBe(60);
+    expect(optimized.databaseCompute[1]?.computeHoursPerMonth).toBe(180);
+    expect(optimized.proactiveMigrationDay).toBe(13);
   });
 });
 

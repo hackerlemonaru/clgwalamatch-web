@@ -377,8 +377,22 @@ export async function failoverUnavailablePartition(input: {
   }
   const target = ctx.adapters.get(targetId);
   if (!target) throw new Error(`failover_unknown_target:${targetId}`);
+  // The new epoch must exceed every fence recorded on the target (a previous
+  // transfer can post-fence a former writer with a higher epoch than the
+  // placement's ownershipEpoch) and any readable source fence.
+  const targetFence = await target.readFenceEpoch(input.partitionKey).catch(() => null);
+  const sourceAdapter = ctx.adapters.get(sourceId);
+  const sourceFence =
+    sourceAdapter && drained
+      ? await sourceAdapter.readFenceEpoch(input.partitionKey).catch(() => null)
+      : null;
   const newEpoch =
-    Math.max(Number(placement.ownershipEpoch), placement.routeEpoch ?? 0) + 1;
+    Math.max(
+      Number(placement.ownershipEpoch),
+      placement.routeEpoch ?? 0,
+      targetFence ?? 0,
+      sourceFence ?? 0,
+    ) + 1;
   // Fence target first, then CAS the placement from source to target. If the
   // CAS loses, the target is fenced at a future epoch and is never routed to.
   await target.setFenceEpoch(input.partitionKey, newEpoch, `${input.actor}:failover`);

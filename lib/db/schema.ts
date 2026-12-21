@@ -1512,10 +1512,25 @@ export const partitionReplicationState = pgTable(
     writerNodeId: uuid("writer_node_id").notNull(),
     writerEpoch: bigint("writer_epoch", { mode: "number" }).notNull(),
     lastChangeId: bigint("last_change_id", { mode: "number" }).notNull().default(0),
+    lastChangeXid: bigint("last_change_xid", { mode: "number" }).notNull().default(0),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [primaryKey({ columns: [t.partitionKey, t.targetNodeId] })],
 );
+
+/** B91 explicit per-partition recovery policy (one designated target by default). */
+export const partitionRecoveryPolicies = pgTable("partition_recovery_policies", {
+  partitionKey: text("partition_key").primaryKey(),
+  primaryTargetNodeId: uuid("primary_target_node_id").references(() => providerNodes.id, {
+    onDelete: "set null",
+  }),
+  recoveryMode: text("recovery_mode").notNull().default("standby"),
+  recoveryTargetCount: integer("recovery_target_count").notNull().default(1),
+  novaAssisted: boolean("nova_assisted").notNull().default(false),
+  offsiteBackup: boolean("offsite_backup").notNull().default(true),
+  notes: text("notes"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
 
 /** B74/B88 per-target replication policy. Defaults apply only to chat-store nodes. */
 export const replicationTargetPolicies = pgTable("replication_target_policies", {

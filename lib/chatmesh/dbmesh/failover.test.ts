@@ -26,6 +26,7 @@ import {
 } from "@/lib/chatmesh/dbmesh";
 import {
   getAppMeshContext,
+  prepareWriterAuthority,
   resetAppMeshForTests,
 } from "@/lib/chatmesh/dbmesh/app-router";
 import { withWriterContext } from "@/lib/chatmesh/dbmesh/context";
@@ -642,6 +643,81 @@ describe.skipIf(!hasDb)(
       expect(paused?.writerNodeId).toBe(nodeAId);
       expect(paused?.migrationState).toBe("rollback");
       // Restore env so afterAll cleanup context is normal.
+      process.env.CHATMESH_DB_NODE_1_URL = aUrl;
+      await resetAppMeshForTests();
+      await useContext();
+    }, 60_000);
+
+    it("B90: expired transaction cannot commit after lease expiry and failover uses the latest renewed expiry", async () => {
+      const late = await seed("latelease", 1);
+      expect(
+        (await replicatePartition(late.partitionKey, { force: true })).caughtUp,
+      ).toBe(true);
+      const lateToken = `fo-token-latelease-${suffix}`;
+      const validUntil = Date.now() + 500;
+      await expect(
+        adapterA.sql.begin(async (tx) => {
+          await tx`select set_config('chatmesh.partition_key', ${late.partitionKey}, true),
+                        set_config('chatmesh.writer_epoch', '1', true),
+                        set_config('chatmesh.writer_fencing_token', ${lateToken}, true),
+                        set_config('chatmesh.authority_valid_until_ms', ${String(validUntil)}, true)`;
+          await tx`select chatmesh_assert_writer_authority(${late.partitionKey}, 1::bigint, ${lateToken}, to_timestamp(${validUntil} / 1000.0))`;
+          await tx`insert into mutes (match_id, user_id) values (${late.matchId}::uuid, ${late.userA})`;
+          await new Promise((resolve) => setTimeout(resolve, 900));
+        }),
+      ).rejects.toThrow(/authority_expired_commit/);
+      const committedMutes = await adapterA.sql<{ count: string }[]>`
+        select count(*)::text as count from mutes where match_id = ${late.matchId}::uuid
+      `;
+      expect(Number(committedMutes[0]!.count)).toBe(0);
+
+      // Renewal bumps placement version and fails once a failover claim pauses writes.
+      const p = await seed("renewrace", 1);
+      expect((await replicatePartition(p.partitionKey, { force: true })).caughtUp).toBe(
+        true,
+      );
+      await establishReplicationBaseline({
+        partitionKey: p.partitionKey,
+        targetNodeId: nodeBId,
+      });
+      const control = getDb();
+      await control
+        .update(databasePlacements)
+        .set({ authorityValidUntil: new Date(Date.now() - 5000) })
+        .where(eq(databasePlacements.partitionKey, p.partitionKey));
+      const ctx = await getAppMeshContext();
+      const expiredPlacement = (await mesh.getPlacement(p.partitionKey))!;
+      const renewed = await prepareWriterAuthority(ctx, expiredPlacement);
+      expect(renewed.version).toBe(expiredPlacement.version + 1);
+      expect(renewed.authorityValidUntil!.getTime()).toBeGreaterThan(Date.now() + 1500);
+
+      // Source becomes unreachable; failover must wait for the renewed expiry
+      // captured atomically by the claim, not the older expired timestamp.
+      process.env.CHATMESH_DB_NODE_1_URL =
+        "postgres://cwm@127.0.0.1:1/cwm_fo_unreachable";
+      await resetAppMeshForTests();
+      await useContext();
+      const started = Date.now();
+      const failoverPromise = failoverUnavailablePartition({
+        partitionKey: p.partitionKey,
+        toNodeId: nodeBId,
+        actor: "promoter",
+        reason: "network partition after renewal",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const fencedPlacement = await mesh.getPlacement(p.partitionKey);
+      expect(fencedPlacement?.migrationState).toBe("fencing");
+      const ctxDuring = await getAppMeshContext();
+      await expect(
+        prepareWriterAuthority(ctxDuring, {
+          ...fencedPlacement!,
+          migrationState: "fencing",
+        }),
+      ).rejects.toThrow(/paused/i);
+      const result = await failoverPromise;
+      const elapsed = Date.now() - started;
+      expect(result.placement.writerNodeId).toBe(nodeBId);
+      expect(elapsed).toBeGreaterThanOrEqual(1800);
       process.env.CHATMESH_DB_NODE_1_URL = aUrl;
       await resetAppMeshForTests();
       await useContext();

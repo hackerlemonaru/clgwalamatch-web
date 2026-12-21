@@ -217,6 +217,8 @@ export type PartitionSnapshot = {
   partitionKey: string;
   sourceEpoch: number;
   maxChangeId: number;
+  /** B89: highest finished transaction xid in the snapshot (xmin - 1). */
+  maxChangeXid: number;
   context: PartitionScopeContext;
   digests: Record<string, PartitionDigest>;
   rows: number;
@@ -332,6 +334,7 @@ export async function stagePartitionSnapshot(input: {
   await cleanupPartitionStaging(input.target, input.partitionKey);
   let context: PartitionScopeContext | null = null;
   let maxChangeId = 0;
+  let maxChangeXid = 0;
   let rowCount = 0;
   const digests: Record<string, PartitionDigest> = {};
 
@@ -350,6 +353,10 @@ export async function stagePartitionSnapshot(input: {
       where partition_key = ${input.partitionKey}
     `.catch(() => [{ max_id: "0" }]);
       maxChangeId = Number(changeRows[0]?.max_id ?? 0);
+      const xminRows = await stx<{ max_xid: string }[]>`
+        select greatest(0, pg_snapshot_xmin(pg_current_snapshot())::text::bigint - 1)::text as max_xid
+      `.catch(() => [{ max_xid: "0" }]);
+      maxChangeXid = Number(xminRows[0]?.max_xid ?? 0);
 
       for (const table of INSERT_ORDER) {
         const scope = scopeFor(table);
@@ -411,6 +418,7 @@ export async function stagePartitionSnapshot(input: {
     partitionKey: input.partitionKey,
     sourceEpoch: input.sourceEpoch,
     maxChangeId,
+    maxChangeXid,
     context,
     digests,
     rows: rowCount,
@@ -543,13 +551,21 @@ export async function promoteStagedPartition(input: {
       `;
       await tx`
         insert into replication_target_checkpoints
-          (partition_key, source_node_id, source_epoch, last_change_id, updated_at)
+          (partition_key, source_node_id, source_epoch, last_change_xid, last_change_id, updated_at)
         values (
           ${partitionKey}, ${input.recordBaselineFromNodeId}::uuid,
-          ${snapshot.sourceEpoch}::bigint, ${snapshot.maxChangeId}::bigint, now()
+          ${snapshot.sourceEpoch}::bigint, ${snapshot.maxChangeXid ?? 0}::bigint,
+          ${snapshot.maxChangeId}::bigint, now()
         )
         on conflict (partition_key, source_node_id) do update set
           source_epoch = greatest(replication_target_checkpoints.source_epoch, excluded.source_epoch),
+          last_change_xid = case
+            when excluded.source_epoch > replication_target_checkpoints.source_epoch
+              then excluded.last_change_xid
+            when excluded.source_epoch = replication_target_checkpoints.source_epoch
+              then greatest(replication_target_checkpoints.last_change_xid, excluded.last_change_xid)
+            else replication_target_checkpoints.last_change_xid
+          end,
           last_change_id = case
             when excluded.source_epoch > replication_target_checkpoints.source_epoch
               then excluded.last_change_id

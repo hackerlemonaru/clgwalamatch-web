@@ -178,6 +178,14 @@ export function applyOperation(state, controllerId, op, now, policyInput = {}) {
     if (target !== controllerId) return fail("FAILOVER_TARGET_MISMATCH");
     if (nextEpoch <= Number(authority.epoch)) return fail("EPOCH_NOT_ADVANCED");
     if (authorityEpoch < Number(authority.epoch)) return fail("STALE_EPOCH");
+    // B92: a secondary/observer staging controller pauses automatic authority
+    // changes. Only an explicitly signed forceFence recovery may change
+    // ownership; there is no unverified consensus or automatic promotion.
+    if (policy.operatorFencedOnly && !forceFence) {
+      return fail("AUTHORITY_CHANGES_PAUSED_REQUIRES_FENCED_RECOVERY", 409, {
+        authority: { ...authority },
+      });
+    }
     if (!forceFence && now <= Number(authority.expiresAt) + policy.clockSkewMs) {
       return fail("OLD_AUTHORITY_LEASE_ACTIVE", 409, {
         authority: { ...authority },

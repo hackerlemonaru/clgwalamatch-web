@@ -490,8 +490,9 @@ export async function resolvePlacementForConversation(
  */
 export async function prepareWriterAuthority(
   ctx: AppMeshContext,
-  placement: Placement,
+  currentPlacement: Placement,
 ): Promise<Placement> {
+  let placement = currentPlacement;
   if (placement.migrationState !== "steady") {
     throw new MeshRouteError(
       "PAUSED",
@@ -503,38 +504,66 @@ export async function prepareWriterAuthority(
   if (placement.fencingToken === token && validUntil > Date.now() + 1000) {
     return placement;
   }
-  const updated = await ctx.control
-    .update(databasePlacements)
-    .set({
-      authorityValidUntil: sql`now() + (${AUTHORITY_LEASE_MS} * interval '1 millisecond')`,
-      authorityHolder: `app:${process.pid}`,
-      fencingToken: token,
-    })
-    .where(
-      and(
-        eq(databasePlacements.partitionKey, placement.partitionKey),
-        eq(databasePlacements.writerNodeId, placement.writerNodeId),
-        eq(databasePlacements.ownershipEpoch, placement.ownershipEpoch),
-        eq(databasePlacements.version, placement.version),
-        eq(databasePlacements.migrationState, "steady"),
-      ),
-    )
-    .returning({
-      authorityValidUntil: databasePlacements.authorityValidUntil,
-      fencingToken: databasePlacements.fencingToken,
-    });
-  const row = updated[0];
-  if (!row || !row.authorityValidUntil) {
-    throw new MeshRouteError(
-      "PAUSED",
-      `Partition ${placement.partitionKey} authority changed during write`,
-    );
+  // B90: renewal bumps the placement version, so it and a failover claim CAS
+  // are mutually exclusive. A concurrent renewal conflict re-reads the fresh
+  // placement instead of using stale authority data.
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const updated = await ctx.control
+      .update(databasePlacements)
+      .set({
+        authorityValidUntil: sql`now() + (${AUTHORITY_LEASE_MS} * interval '1 millisecond')`,
+        authorityHolder: `app:${process.pid}`,
+        fencingToken: token,
+        version: sql`${databasePlacements.version} + 1`,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(databasePlacements.partitionKey, placement.partitionKey),
+          eq(databasePlacements.writerNodeId, placement.writerNodeId),
+          eq(databasePlacements.ownershipEpoch, placement.ownershipEpoch),
+          eq(databasePlacements.version, placement.version),
+          eq(databasePlacements.migrationState, "steady"),
+        ),
+      )
+      .returning({
+        version: databasePlacements.version,
+        authorityValidUntil: databasePlacements.authorityValidUntil,
+        fencingToken: databasePlacements.fencingToken,
+      });
+    const row = updated[0];
+    if (row && row.authorityValidUntil) {
+      return {
+        ...placement,
+        version: row.version,
+        fencingToken: row.fencingToken ?? token,
+        authorityValidUntil: new Date(row.authorityValidUntil),
+      };
+    }
+    const fresh = await ctx.mesh.getPlacement(placement.partitionKey);
+    if (
+      !fresh ||
+      fresh.migrationState !== "steady" ||
+      fresh.writerNodeId !== placement.writerNodeId ||
+      fresh.ownershipEpoch !== placement.ownershipEpoch
+    ) {
+      throw new MeshRouteError(
+        "PAUSED",
+        `Partition ${placement.partitionKey} authority changed during write`,
+      );
+    }
+    if (
+      fresh.fencingToken === token &&
+      (fresh.authorityValidUntil?.getTime() ?? 0) > Date.now() + 1000
+    ) {
+      return fresh;
+    }
+    placement = fresh;
   }
-  return {
-    ...placement,
-    fencingToken: row.fencingToken ?? token,
-    authorityValidUntil: new Date(row.authorityValidUntil),
-  };
+  throw new MeshRouteError(
+    "PAUSED",
+    `Partition ${placement.partitionKey} authority could not be renewed`,
+  );
 }
 
 async function ensureFence(

@@ -407,6 +407,165 @@ describe.skipIf(!hasDb)(
       );
     }, 60_000);
 
+    it("B89: never skips changes when an earlier xid owns a later change id and a later xid owns an earlier uncommitted id", async () => {
+      const p = await seed("xid-order", 1);
+      expect((await replicatePartition(p.partitionKey, { force: true })).caughtUp).toBe(
+        true,
+      );
+
+      let releaseY!: () => void;
+      const gateY = new Promise<void>((resolve) => {
+        releaseY = resolve;
+      });
+      let markXStarted!: () => void;
+      const xStarted = new Promise<void>((resolve) => {
+        markXStarted = resolve;
+      });
+      let markYInserted!: () => void;
+      const yInserted = new Promise<void>((resolve) => {
+        markYInserted = resolve;
+      });
+      let xidX = 0;
+      let xidY = 0;
+      let changeYId = 0;
+
+      // Tx X gets the earlier xid and stays open until Tx Y has allocated an
+      // earlier change id.
+      const txX = adapterA.db.transaction(async (tx) => {
+        await tx.execute(sql`
+          select set_config('chatmesh.partition_key', ${p.partitionKey}, true),
+                 set_config('chatmesh.writer_epoch', '1', true)
+        `);
+        const xidRows = await tx.execute(
+          sql`select pg_current_xact_id()::text::bigint as xid`,
+        );
+        xidX = Number(
+          (xidRows as unknown as { xid: string | number }[])[0]?.xid ??
+            (xidRows as unknown as { rows?: { xid: string | number }[] }).rows?.[0]?.xid,
+        );
+        markXStarted();
+        await yInserted;
+        await tx.execute(
+          sql`insert into mutes (match_id, user_id) values (${p.matchId}::uuid, ${p.userB})`,
+        );
+      });
+      await xStarted;
+
+      // Tx Y gets the later xid but allocates the earlier change id, then
+      // remains uncommitted while Tx X (earlier xid, later change id) commits.
+      const txY = adapterA.db.transaction(async (tx) => {
+        await tx.execute(sql`
+          select set_config('chatmesh.partition_key', ${p.partitionKey}, true),
+                 set_config('chatmesh.writer_epoch', '1', true)
+        `);
+        const xidRows = await tx.execute(
+          sql`select pg_current_xact_id()::text::bigint as xid`,
+        );
+        xidY = Number(
+          (xidRows as unknown as { xid: string | number }[])[0]?.xid ??
+            (xidRows as unknown as { rows?: { xid: string | number }[] }).rows?.[0]?.xid,
+        );
+        await tx.execute(
+          sql`insert into mutes (match_id, user_id) values (${p.matchId}::uuid, ${p.userA})`,
+        );
+        const myChange = await tx.execute(sql`
+          select max(id)::text as id from replication_changes
+           where partition_key = ${p.partitionKey} and table_name = 'mutes'
+        `);
+        changeYId = Number(
+          (myChange as unknown as { id: string }[])[0]?.id ??
+            (myChange as unknown as { rows?: { id: string }[] }).rows?.[0]?.id,
+        );
+        markYInserted();
+        await gateY;
+      });
+      await yInserted;
+      await txX;
+
+      // Only X's committed change is externally visible while Y is open.
+      const rowsBeforeY = await adapterA.sql<
+        { id: string; xact_id: string; user_id: string }[]
+      >`
+        select id::text as id, coalesce(xact_id::text::bigint, 0)::text as xact_id,
+               row_data->>'user_id' as user_id
+          from replication_changes
+         where partition_key = ${p.partitionKey} and table_name = 'mutes'
+         order by id
+      `;
+      const changeX = rowsBeforeY.find((row) => row.user_id === p.userB)!;
+      expect(xidX).toBeGreaterThan(0);
+      expect(xidY).toBeGreaterThan(xidX);
+      expect(changeX).toBeDefined();
+      expect(Number(changeX.xact_id)).toBe(xidX);
+      // Earlier xid owns the later change id; later xid owns earlier uncommitted id.
+      expect(changeYId).toBeGreaterThan(0);
+      expect(changeYId).toBeLessThan(Number(changeX.id));
+
+      // Replication while Y is uncommitted applies X only and advances the xid
+      // cursor to X's xid, not past Y's earlier change id. Y is not applied.
+      const before = await replicatePartition(p.partitionKey, { force: true });
+      expect(before.targets[0]!.error).toBeUndefined();
+      expect(await countOn(adapterB, "mutes", p.matchId)).toBe(1);
+      const targetMutesBefore = await adapterB.sql<{ user_id: string }[]>`
+        select user_id from mutes where match_id = ${p.matchId}::uuid
+      `;
+      expect(targetMutesBefore.map((row) => row.user_id)).toEqual([p.userB]);
+      const cpBefore = await adapterB.sql<
+        { last_change_xid: string; last_change_id: string }[]
+      >`
+        select last_change_xid::text as last_change_xid, last_change_id::text as last_change_id
+          from replication_target_checkpoints
+         where partition_key = ${p.partitionKey} and source_node_id = ${nodeAId}::uuid
+      `;
+      expect(Number(cpBefore[0]!.last_change_xid)).toBe(xidX);
+
+      // Replay of the same pass is idempotent and still leaves Y pending.
+      const replay = await replicatePartition(p.partitionKey, { force: true });
+      expect(replay.targets[0]!.applied).toBe(0);
+      expect(await countOn(adapterB, "mutes", p.matchId)).toBe(1);
+
+      releaseY();
+      await txY;
+      const rowsAfterY = await adapterA.sql<
+        { id: string; xact_id: string; user_id: string }[]
+      >`
+        select id::text as id, coalesce(xact_id::text::bigint, 0)::text as xact_id,
+               row_data->>'user_id' as user_id
+          from replication_changes
+         where partition_key = ${p.partitionKey} and table_name = 'mutes'
+         order by id
+      `;
+      const changeY = rowsAfterY.find((row) => row.user_id === p.userA)!;
+      expect(Number(changeY.id)).toBe(changeYId);
+      expect(Number(changeY.xact_id)).toBe(xidY);
+      const after = await replicatePartition(p.partitionKey, { force: true });
+      expect(after.caughtUp).toBe(true);
+      expect(await countOn(adapterB, "mutes", p.matchId)).toBe(2);
+      const targetUsers = await adapterB.sql<{ user_id: string }[]>`
+        select user_id from mutes where match_id = ${p.matchId}::uuid order by user_id
+      `;
+      expect(targetUsers.map((row) => row.user_id)).toEqual([p.userA, p.userB].sort());
+      const cpAfter = await adapterB.sql<
+        { last_change_xid: string; last_change_id: string }[]
+      >`
+        select last_change_xid::text as last_change_xid, last_change_id::text as last_change_id
+          from replication_target_checkpoints
+         where partition_key = ${p.partitionKey} and source_node_id = ${nodeAId}::uuid
+      `;
+      expect(Number(cpAfter[0]!.last_change_xid)).toBe(xidY);
+      expect(Number(cpAfter[0]!.last_change_id)).toBe(Number(changeY.id));
+
+      // Retention deletes only acknowledged composite ranges.
+      const pruned = await pruneReplicationLog({ partitionKey: p.partitionKey });
+      expect(pruned.skipped).toHaveLength(0);
+      expect(pruned.pruned[0]?.deleted).toBeGreaterThan(0);
+      const remaining = await adapterA.sql<{ count: string }[]>`
+        select count(*)::text as count from replication_changes
+         where partition_key = ${p.partitionKey} and table_name = 'mutes'
+      `;
+      expect(Number(remaining[0]!.count)).toBe(0);
+    }, 60_000);
+
     it("rejects stale epochs and stale batches, replays idempotently, blocks competing replicators, and rolls back failed batch checkpoints", async () => {
       const p = await seed("checkpoint", 1);
       const seedRep = await replicatePartition(p.partitionKey, { force: true });
@@ -421,19 +580,22 @@ describe.skipIf(!hasDb)(
       const rawChanges = await adapterA.sql<
         {
           id: string;
+          xact_id: string;
           table_name: string;
           op: string;
           row_data: Record<string, unknown> | null;
           old_data: Record<string, unknown> | null;
         }[]
       >`
-      select id::text as id, table_name, op, row_data, old_data
+      select id::text as id, coalesce(xact_id::text::bigint, 0)::text as xact_id,
+             table_name, op, row_data, old_data
         from replication_changes
        where partition_key = ${p.partitionKey} and table_name = 'mutes'
        order by id
     `;
       const batch: ReplicationChange[] = rawChanges.map((row) => ({
         id: Number(row.id),
+        xid: Number(row.xact_id),
         tableName: row.table_name,
         op: row.op,
         rowData: row.row_data,
@@ -486,13 +648,15 @@ describe.skipIf(!hasDb)(
       const messageChange = await adapterA.sql<
         {
           id: string;
+          xact_id: string;
           table_name: string;
           op: string;
           row_data: Record<string, unknown> | null;
           old_data: Record<string, unknown> | null;
         }[]
       >`
-      select id::text as id, table_name, op, row_data, old_data
+      select id::text as id, coalesce(xact_id::text::bigint, 0)::text as xact_id,
+             table_name, op, row_data, old_data
         from replication_changes
        where partition_key = ${p.partitionKey}
          and table_name = 'messages' and op = 'U'
@@ -500,6 +664,7 @@ describe.skipIf(!hasDb)(
     `;
       const validChange: ReplicationChange = {
         id: Number(messageChange[0]!.id),
+        xid: Number(messageChange[0]!.xact_id),
         tableName: messageChange[0]!.table_name,
         op: messageChange[0]!.op,
         rowData: messageChange[0]!.row_data,
@@ -507,6 +672,7 @@ describe.skipIf(!hasDb)(
       };
       const badChange: ReplicationChange = {
         id: validChange.id + 1,
+        xid: validChange.xid,
         tableName: "messages",
         op: "I",
         rowData: { id: "not-a-uuid" },

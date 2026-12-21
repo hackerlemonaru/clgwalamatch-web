@@ -34,7 +34,7 @@ type CoreModule = {
     controllerId: string,
     op: Record<string, unknown>,
     now: number,
-    policy?: Record<string, number>,
+    policy?: Record<string, number | boolean>,
   ) => { status: number; body: OpBody };
 };
 
@@ -379,5 +379,76 @@ describe("Cloudflare control-plane Worker authority core (B85, tested state mach
         policy,
       ).body.code,
     ).toBe("AUTHORITY_LEASE_EXPIRED");
+  });
+
+  it("B92: observer controller pauses automatic authority changes and allows only explicit fenced recovery", () => {
+    const now = 40_000_000;
+    const policy = {
+      leaseMs: 10_000,
+      maxLeaseMs: 40_000,
+      clockSkewMs: 1000,
+      opMaxSkewMs: 5000,
+      operatorFencedOnly: true,
+    };
+    const state = core.createInitialState(now, "controller-a");
+    // Even after the old lease expires, a normal failover is paused.
+    const paused = core.applyOperation(
+      state,
+      "controller-b",
+      op(
+        "authority.failover",
+        1,
+        { toController: "controller-b", epoch: 2 },
+        now + 30_000,
+      ),
+      now + 30_000,
+      policy,
+    );
+    expect(paused.status).toBe(409);
+    expect(paused.body.code).toBe("AUTHORITY_CHANGES_PAUSED_REQUIRES_FENCED_RECOVERY");
+    // A non-authority controller still cannot mutate.
+    expect(
+      core.applyOperation(
+        state,
+        "controller-c",
+        op(
+          "placement.assign",
+          1,
+          { partitionKey: "conv-o", writerNodeId: "node-c", ownershipEpoch: 1 },
+          now + 200,
+        ),
+        now + 200,
+        policy,
+      ).body.code,
+    ).toBe("NOT_AUTHORITY");
+    // Explicitly signed forceFence recovery is the only authority change.
+    const recovered = core.applyOperation(
+      state,
+      "controller-b",
+      op(
+        "authority.failover",
+        1,
+        { toController: "controller-b", epoch: 2, forceFence: true },
+        now + 30_001,
+      ),
+      now + 30_001,
+      policy,
+    );
+    expect(recovered.status).toBe(200);
+    expect(recovered.body.authority?.epoch).toBe(2);
+    expect(
+      core.applyOperation(
+        state,
+        "controller-a",
+        op(
+          "placement.assign",
+          2,
+          { partitionKey: "conv-o", writerNodeId: "node-a", ownershipEpoch: 2 },
+          now + 30_002,
+        ),
+        now + 30_002,
+        policy,
+      ).body.code,
+    ).toBe("NOT_AUTHORITY");
   });
 });

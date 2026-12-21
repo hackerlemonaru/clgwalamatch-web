@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { getDb } from "@/lib/db";
 import {
   databasePlacements,
+  partitionRecoveryPolicies,
   partitionReplicationState,
   partitionTransfers,
   providerNodes,
@@ -68,11 +69,26 @@ function pgLiteral(column: string): string {
 
 export type ReplicationChange = {
   id: number;
+  /** Transaction xid8 as integer. Changes apply in (xid, id) order (B89). */
+  xid?: number;
   tableName: string;
   op: string;
   rowData: Record<string, unknown> | null;
   oldData: Record<string, unknown> | null;
 };
+
+/** Composite transactional cursor: xid first, change id inside the transaction. */
+type ReplicationCursor = { xid: number; id: number };
+
+function changeXid(change: { xid?: number }): number {
+  return Number.isFinite(change.xid) ? Number(change.xid) : 0;
+}
+
+function compareCursor(a: ReplicationCursor, b: ReplicationCursor): number {
+  if (a.xid !== b.xid) return a.xid < b.xid ? -1 : 1;
+  if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+  return 0;
+}
 
 export type ApplyReplicationOptions = {
   partitionKey: string;
@@ -84,6 +100,7 @@ export type ApplyReplicationOptions = {
 export type ApplyReplicationResult = {
   applied: number;
   checkpoint: number;
+  checkpointXid?: number;
   staleBatch: boolean;
 };
 
@@ -116,8 +133,12 @@ export async function applyReplicationChanges(
       );
     }
 
-    const checkpointRows = await tx<{ source_epoch: string; last_change_id: string }[]>`
-      select source_epoch::text as source_epoch, last_change_id::text as last_change_id
+    const checkpointRows = await tx<
+      { source_epoch: string; last_change_id: string; last_change_xid: string }[]
+    >`
+      select source_epoch::text as source_epoch,
+             last_change_id::text as last_change_id,
+             last_change_xid::text as last_change_xid
         from replication_target_checkpoints
        where partition_key = ${options.partitionKey}
          and source_node_id = ${options.sourceNodeId}::uuid
@@ -125,26 +146,50 @@ export async function applyReplicationChanges(
     `;
     const existing = checkpointRows[0];
     const storedEpoch = existing ? Number(existing.source_epoch) : 0;
-    const storedCursor = existing ? Number(existing.last_change_id) : 0;
+    const storedCursor: ReplicationCursor = existing
+      ? {
+          xid: Number(existing.last_change_xid ?? 0),
+          id: Number(existing.last_change_id ?? 0),
+        }
+      : { xid: 0, id: 0 };
     if (storedEpoch > options.sourceEpoch) {
       throw new Error(
         `replication_stale_epoch: partition=${options.partitionKey} stored=${storedEpoch} batch=${options.sourceEpoch}`,
       );
     }
     const sameEpoch = storedEpoch === options.sourceEpoch;
-    let cursor = sameEpoch ? storedCursor : 0;
-    const sorted = [...changes].sort((a, b) => a.id - b.id);
-    const batchMax = sorted.length > 0 ? sorted[sorted.length - 1]!.id : cursor;
-    if (sameEpoch && sorted.length > 0 && batchMax <= cursor) {
-      return { applied: 0, checkpoint: cursor, staleBatch: true };
+    let cursor: ReplicationCursor = sameEpoch ? { ...storedCursor } : { xid: 0, id: 0 };
+    // B89: order by transaction id first, then change id inside the transaction.
+    const sorted = [...changes].sort(
+      (a, b) => changeXid(a) - changeXid(b) || a.id - b.id,
+    );
+    const batchMax: ReplicationCursor =
+      sorted.length > 0
+        ? {
+            xid: changeXid(sorted[sorted.length - 1]!),
+            id: sorted[sorted.length - 1]!.id,
+          }
+        : { ...cursor };
+    if (sameEpoch && sorted.length > 0 && compareCursor(batchMax, cursor) <= 0) {
+      return {
+        applied: 0,
+        checkpoint: cursor.id,
+        checkpointXid: cursor.xid,
+        staleBatch: true,
+      };
     }
+    const isAhead = (change: ReplicationChange): boolean =>
+      !sameEpoch || compareCursor({ xid: changeXid(change), id: change.id }, cursor) > 0;
     let applied = 0;
     const skipped: string[] = [];
     for (const change of sorted) {
-      if (sameEpoch && change.id <= cursor) continue;
+      if (!isAhead(change)) continue;
       const pk = PK_COLUMNS[change.tableName];
       if (!pk) {
         skipped.push(change.tableName);
+        if (compareCursor({ xid: changeXid(change), id: change.id }, cursor) > 0) {
+          cursor = { xid: changeXid(change), id: change.id };
+        }
         continue;
       }
       const table = quoteIdent(change.tableName);
@@ -161,6 +206,7 @@ export async function applyReplicationChanges(
           values as (string | number | null)[],
         );
         applied += 1;
+        cursor = { xid: changeXid(change), id: change.id };
         continue;
       }
       const data = change.rowData;
@@ -185,36 +231,41 @@ export async function applyReplicationChanges(
         );
       }
       applied += 1;
-      cursor = Math.max(cursor, change.id);
+      cursor = { xid: changeXid(change), id: change.id };
     }
-    // Skip-only batches still advance past the batch max when all rows were
-    // intentionally unknown-table skips; otherwise cursor follows applied ids.
-    if (applied === 0 && sorted.length > 0) {
-      cursor = Math.max(cursor, batchMax);
-    } else if (applied > 0 && cursor < batchMax && skipped.length === 0) {
-      cursor = Math.max(cursor, batchMax);
-    } else if (applied > 0 && cursor < batchMax) {
+    // A batch can only advance to its last (xid, id) pair after every earlier
+    // pair in the batch was either applied or intentionally skipped. Because
+    // eligibility is restricted to finished transactions below snapshot xmin,
+    // no uncommitted transaction can hold an earlier xid than this cursor.
+    if (sorted.length > 0 && compareCursor(batchMax, cursor) > 0) {
       cursor = batchMax;
     }
     const nextEpoch = Math.max(storedEpoch, options.sourceEpoch);
     await tx`
       insert into replication_target_checkpoints
-        (partition_key, source_node_id, source_epoch, last_change_id, updated_at)
+        (partition_key, source_node_id, source_epoch, last_change_xid, last_change_id, updated_at)
       values (
         ${options.partitionKey}, ${options.sourceNodeId}::uuid,
-        ${nextEpoch}::bigint, ${cursor}::bigint, now()
+        ${nextEpoch}::bigint, ${cursor.xid}::bigint, ${cursor.id}::bigint, now()
       )
       on conflict (partition_key, source_node_id) do update set
         source_epoch = excluded.source_epoch,
+        last_change_xid = excluded.last_change_xid,
         last_change_id = excluded.last_change_id,
         updated_at = now()
     `;
-    return { applied, checkpoint: cursor, staleBatch: false };
+    return {
+      applied,
+      checkpoint: cursor.id,
+      checkpointXid: cursor.xid,
+      staleBatch: false,
+    };
   });
 }
 
 type EligibleChangeRow = {
   id: string;
+  xact_id: string;
   table_name: string;
   op: string;
   row_data: Record<string, unknown> | null;
@@ -225,22 +276,29 @@ async function readEligibleChanges(
   writer: DatabaseNodeAdapter,
   partitionKey: string,
   epoch: number,
-  cursor: number,
+  cursor: ReplicationCursor,
   limit: number,
 ): Promise<ReplicationChange[]> {
   const rows = await writer.sql<EligibleChangeRow[]>`
     with snap as (select pg_snapshot_xmin(pg_current_snapshot()) as xmin)
-    select rc.id::text as id, rc.table_name, rc.op, rc.row_data, rc.old_data
+    select rc.id::text as id,
+           coalesce(rc.xact_id::text::bigint, 0)::text as xact_id,
+           rc.table_name, rc.op, rc.row_data, rc.old_data
       from replication_changes rc, snap
      where rc.partition_key = ${partitionKey}
        and rc.epoch = ${epoch}::bigint
-       and rc.id > ${cursor}::bigint
+       and (
+         coalesce(rc.xact_id::text::bigint, 0) > ${cursor.xid}::bigint
+         or (coalesce(rc.xact_id::text::bigint, 0) = ${cursor.xid}::bigint
+             and rc.id > ${cursor.id}::bigint)
+       )
        and (rc.xact_id is null or rc.xact_id < snap.xmin)
-     order by rc.id asc
+     order by coalesce(rc.xact_id::text::bigint, 0) asc, rc.id asc
      limit ${limit}
   `;
   return rows.map((c) => ({
     id: Number(c.id),
+    xid: Number(c.xact_id ?? 0),
     tableName: c.table_name,
     op: c.op,
     rowData: c.row_data,
@@ -252,7 +310,7 @@ async function pendingChangeStats(
   writer: DatabaseNodeAdapter,
   partitionKey: string,
   epoch: number,
-  cursor: number,
+  cursor: ReplicationCursor,
 ): Promise<{
   totalPending: number;
   eligiblePending: number;
@@ -276,7 +334,11 @@ async function pendingChangeStats(
       from replication_changes rc, snap
      where rc.partition_key = ${partitionKey}
        and rc.epoch = ${epoch}::bigint
-       and rc.id > ${cursor}::bigint
+       and (
+         coalesce(rc.xact_id::text::bigint, 0) > ${cursor.xid}::bigint
+         or (coalesce(rc.xact_id::text::bigint, 0) = ${cursor.xid}::bigint
+             and rc.id > ${cursor.id}::bigint)
+       )
   `;
   const row = rows[0];
   const oldest = row?.oldest ? new Date(row.oldest).getTime() : null;
@@ -298,33 +360,149 @@ type TargetPolicy = {
 
 const MODE_ROW_STANDBY = "standby";
 
-async function loadTargetPolicies(
-  control: ReturnType<typeof getDb>,
-  targets: string[],
-): Promise<Map<string, TargetPolicy>> {
+export type RecoveryCandidate = {
+  nodeId: string;
+  kind?: string;
+  priority?: number;
+  weight?: number;
+  eligible?: boolean;
+};
+
+export type PartitionRecoveryPolicyRow = {
+  primaryTargetNodeId?: string | null;
+  recoveryMode?: string;
+  recoveryTargetCount?: number;
+};
+
+/**
+ * B91: explicit recovery target designation. By default at most ONE
+ * designated recovery target is required per partition. An authoritative cloud
+ * database (Neon) stays the normal writer and is not the preferred recovery
+ * target. NOVA-assisted recovery and offsite recovery are separate modes and
+ * never required for normal cloud operation. Explicit per-node policy rows can
+ * override any node.
+ */
+export function designateRecoveryTargets(input: {
+  candidates: RecoveryCandidate[];
+  partitionPolicy?: PartitionRecoveryPolicyRow | null;
+  nodePolicies?: Map<string, TargetPolicy>;
+}): Map<string, TargetPolicy> {
   const map = new Map<string, TargetPolicy>();
-  for (const nodeId of targets) {
-    // Documented default: every active DatabaseMesh chat-store node in the
-    // placement pool is a required recovery target. Other provider kinds are
-    // not row-replication targets. A row in replication_target_policies can
-    // disable a node or assign offsite-backup/nova-recovery/none modes.
-    map.set(nodeId, {
-      nodeId,
-      enabled: true,
-      required: true,
-      mode: MODE_ROW_STANDBY,
+  for (const candidate of input.candidates) {
+    map.set(candidate.nodeId, {
+      nodeId: candidate.nodeId,
+      enabled: false,
+      required: false,
+      mode: "none",
       maxLagMs: 300_000,
       priority: 100,
     });
   }
-  if (targets.length === 0) return map;
+  const policy = input.partitionPolicy ?? {};
+  const mode = policy.recoveryMode ?? MODE_ROW_STANDBY;
+  const count = Math.max(0, Math.min(2, Number(policy.recoveryTargetCount ?? 1) || 0));
+  if (mode === MODE_ROW_STANDBY && count > 0) {
+    const eligible = input.candidates
+      .filter((candidate) => candidate.eligible !== false)
+      .sort((a, b) => {
+        const aNeon = (a.kind ?? "").toLowerCase().includes("neon") ? 1 : 0;
+        const bNeon = (b.kind ?? "").toLowerCase().includes("neon") ? 1 : 0;
+        if (aNeon !== bNeon) return aNeon - bNeon;
+        const priorityDiff = (b.priority ?? 0) - (a.priority ?? 0);
+        if (priorityDiff !== 0) return priorityDiff;
+        return a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0;
+      });
+    const selected: RecoveryCandidate[] = [];
+    const explicitPrimary = policy.primaryTargetNodeId;
+    if (explicitPrimary) {
+      const found = eligible.find((candidate) => candidate.nodeId === explicitPrimary);
+      if (found) selected.push(found);
+    }
+    for (const candidate of eligible) {
+      if (selected.length >= count) break;
+      if (selected.some((item) => item.nodeId === candidate.nodeId)) continue;
+      selected.push(candidate);
+    }
+    for (const candidate of selected) {
+      map.set(candidate.nodeId, {
+        nodeId: candidate.nodeId,
+        enabled: true,
+        required: true,
+        mode: MODE_ROW_STANDBY,
+        maxLagMs: 300_000,
+        priority: 100,
+      });
+    }
+  }
+  for (const override of input.nodePolicies?.values() ?? []) {
+    if (map.has(override.nodeId)) map.set(override.nodeId, override);
+  }
+  return map;
+}
+
+async function loadTargetPolicies(
+  control: ReturnType<typeof getDb>,
+  partitionKey: string,
+  targets: string[],
+): Promise<Map<string, TargetPolicy>> {
+  if (targets.length === 0) return new Map();
+  const candidates: RecoveryCandidate[] = targets.map((nodeId) => ({
+    nodeId,
+    eligible: true,
+    priority: 100,
+  }));
+  let partitionPolicy: PartitionRecoveryPolicyRow | null = null;
+  const nodePolicies = new Map<string, TargetPolicy>();
+  try {
+    const nodes = await control
+      .select()
+      .from(providerNodes)
+      .where(inArray(providerNodes.id, targets));
+    const byId = new Map(nodes.map((node) => [node.id, node]));
+    for (const candidate of candidates) {
+      const node = byId.get(candidate.nodeId);
+      if (!node) {
+        candidate.eligible = false;
+        continue;
+      }
+      const config = (node.config ?? {}) as Record<string, unknown>;
+      candidate.kind = node.kind;
+      candidate.priority = node.priority ?? 100;
+      candidate.weight = Number(config.weight ?? config.placementWeight ?? 1);
+      candidate.eligible =
+        node.ownerApproved === true &&
+        ["healthy", "warning"].includes(node.state) &&
+        Array.isArray(node.roles) &&
+        node.roles.includes("chat-store") &&
+        config.placementEligible !== false &&
+        config.quotaExhausted !== true;
+    }
+  } catch {
+    // Registry metadata unavailable: keep deterministic id-based selection.
+  }
+  try {
+    const rows = await control
+      .select()
+      .from(partitionRecoveryPolicies)
+      .where(eq(partitionRecoveryPolicies.partitionKey, partitionKey))
+      .limit(1);
+    if (rows[0]) {
+      partitionPolicy = {
+        primaryTargetNodeId: rows[0].primaryTargetNodeId,
+        recoveryMode: rows[0].recoveryMode,
+        recoveryTargetCount: rows[0].recoveryTargetCount,
+      };
+    }
+  } catch {
+    // Policy table may not exist during migration rollout.
+  }
   try {
     const rows = await control
       .select()
       .from(replicationTargetPolicies)
       .where(inArray(replicationTargetPolicies.nodeId, targets));
     for (const row of rows) {
-      map.set(row.nodeId, {
+      nodePolicies.set(row.nodeId, {
         nodeId: row.nodeId,
         enabled: row.enabled,
         required: row.required,
@@ -336,7 +514,7 @@ async function loadTargetPolicies(
   } catch {
     // Policy table may not exist during migration rollout; defaults apply.
   }
-  return map;
+  return designateRecoveryTargets({ candidates, partitionPolicy, nodePolicies });
 }
 
 const BACKOFF_BASE_MS = Math.max(
@@ -476,13 +654,20 @@ async function readTargetCheckpoint(
 ): Promise<{
   sourceEpoch: number;
   lastChangeId: number;
+  lastChangeXid: number;
   updatedAt: Date;
 } | null> {
   const rows = await target.sql<
-    { source_epoch: string; last_change_id: string; updated_at: Date | string }[]
+    {
+      source_epoch: string;
+      last_change_id: string;
+      last_change_xid: string;
+      updated_at: Date | string;
+    }[]
   >`
     select source_epoch::text as source_epoch,
            last_change_id::text as last_change_id,
+           last_change_xid::text as last_change_xid,
            updated_at
       from replication_target_checkpoints
      where partition_key = ${partitionKey}
@@ -493,8 +678,18 @@ async function readTargetCheckpoint(
   return {
     sourceEpoch: Number(row.source_epoch),
     lastChangeId: Number(row.last_change_id),
+    lastChangeXid: Number(row.last_change_xid ?? 0),
     updatedAt: new Date(row.updated_at),
   };
+}
+
+/** Lexicographic minimum of required-target acknowledgement cursors. */
+function minCursor(
+  current: ReplicationCursor | null,
+  next: ReplicationCursor,
+): ReplicationCursor {
+  if (!current) return next;
+  return compareCursor(next, current) < 0 ? next : current;
 }
 
 export type PartitionReplicationResult = {
@@ -571,13 +766,13 @@ async function replicatePartitionInner(
   const epoch = Number(placement.ownershipEpoch);
 
   const candidateTargets = [...ctx.adapters.keys()].filter((id) => id !== writer.id);
-  const policies = await loadTargetPolicies(control, candidateTargets);
+  const policies = await loadTargetPolicies(control, partitionKey, candidateTargets);
   const targets: PartitionReplicationResult["targets"] = [];
   let allRequiredCaughtUp = true;
   let anyRequired = false;
   let maxPending = 0;
-  let minAckChangeId = Number.MAX_SAFE_INTEGER;
-  const ackByTarget = new Map<string, number>();
+  let minAckCursor: ReplicationCursor | null = null;
+  const ackByTarget = new Map<string, ReplicationCursor>();
 
   for (const [targetNodeId, target] of ctx.adapters) {
     if (targetNodeId === writer.id) continue;
@@ -598,8 +793,10 @@ async function replicatePartitionInner(
     try {
       // Reset cursor whenever the authoritative writer or epoch changes.
       let checkpoint = await readTargetCheckpoint(target, partitionKey, writer.id);
-      let cursor =
-        checkpoint && checkpoint.sourceEpoch === epoch ? checkpoint.lastChangeId : 0;
+      let cursor: ReplicationCursor =
+        checkpoint && checkpoint.sourceEpoch === epoch
+          ? { xid: checkpoint.lastChangeXid, id: checkpoint.lastChangeId }
+          : { xid: 0, id: 0 };
       let appliedTotal = 0;
       const maxBatches = Math.max(1, Math.min(50, options.maxBatches ?? 10));
       for (let batchNo = 0; batchNo < maxBatches; batchNo += 1) {
@@ -618,19 +815,23 @@ async function replicatePartitionInner(
           lockKey: partitionKey,
         });
         appliedTotal += result.applied;
-        cursor = Math.max(cursor, result.checkpoint);
-        if (result.staleBatch && changes.every((c) => c.id <= cursor)) break;
+        cursor = {
+          xid: result.checkpointXid ?? cursor.xid,
+          id: Math.max(cursor.id, result.checkpoint),
+        };
+        if (result.staleBatch) break;
         if (changes.length < 500) break;
       }
       checkpoint = await readTargetCheckpoint(target, partitionKey, writer.id);
-      cursor =
-        checkpoint && checkpoint.sourceEpoch === epoch ? checkpoint.lastChangeId : cursor;
+      if (checkpoint && checkpoint.sourceEpoch === epoch) {
+        cursor = { xid: checkpoint.lastChangeXid, id: checkpoint.lastChangeId };
+      }
       const stats = await pendingChangeStats(writer, partitionKey, epoch, cursor);
       const targetCaughtUp = stats.totalPending === 0;
       maxPending = Math.max(maxPending, stats.eligiblePending);
       if (!targetCaughtUp) allRequiredCaughtUp = false;
       if (policy.required) {
-        minAckChangeId = Math.min(minAckChangeId, cursor);
+        minAckCursor = minCursor(minAckCursor, cursor);
         ackByTarget.set(targetNodeId, cursor);
       }
       await recordTargetSuccess(control, partitionKey, targetNodeId);
@@ -641,7 +842,8 @@ async function replicatePartitionInner(
           targetNodeId,
           writerNodeId: writer.id,
           writerEpoch: epoch,
-          lastChangeId: cursor,
+          lastChangeXid: cursor.xid,
+          lastChangeId: cursor.id,
           updatedAt: new Date(),
         })
         .onConflictDoUpdate({
@@ -652,7 +854,8 @@ async function replicatePartitionInner(
           set: {
             writerNodeId: writer.id,
             writerEpoch: epoch,
-            lastChangeId: cursor,
+            lastChangeXid: cursor.xid,
+            lastChangeId: cursor.id,
             updatedAt: new Date(),
           },
         })
@@ -660,7 +863,7 @@ async function replicatePartitionInner(
       targets.push({
         targetNodeId,
         applied: appliedTotal,
-        cursor,
+        cursor: cursor.id,
         caughtUp: targetCaughtUp,
         pending: stats.eligiblePending,
       });
@@ -695,7 +898,7 @@ async function replicatePartitionInner(
     writer,
     partitionKey,
     epoch,
-    minAckChangeId === Number.MAX_SAFE_INTEGER ? 0 : minAckChangeId,
+    minAckCursor ?? { xid: 0, id: 0 },
   );
   const caughtUp =
     anyRequired &&
@@ -723,12 +926,19 @@ async function replicatePartitionInner(
     // advanced at or beyond the work row's last change id. Work rows are
     // per committed transaction, so delete only fully acknowledged ones.
     try {
-      const ack = minAckChangeId === Number.MAX_SAFE_INTEGER ? 0 : minAckChangeId;
-      if (ack > 0) {
+      const ack = minAckCursor;
+      if (ack && (ack.xid > 0 || ack.id > 0)) {
         await writer.sql`
           delete from replication_work
            where partition_key = ${partitionKey}
-             and last_change_id <= ${ack}::bigint
+             and epoch <= ${epoch}::bigint
+             and xact_id < pg_snapshot_xmin(pg_current_snapshot())
+             and (
+               epoch < ${epoch}::bigint
+               or coalesce(xact_id::text::bigint, 0) < ${ack.xid}::bigint
+               or (coalesce(xact_id::text::bigint, 0) = ${ack.xid}::bigint
+                   and coalesce(last_change_id, 0) <= ${ack.id}::bigint)
+             )
         `;
       }
     } catch {
@@ -904,7 +1114,11 @@ export async function pruneReplicationLog(
     }
     const epoch = Number(placement.ownershipEpoch);
     const candidateTargets = [...ctx.adapters.keys()].filter((id) => id !== writer.id);
-    const policies = await loadTargetPolicies(control, candidateTargets);
+    const policies = await loadTargetPolicies(
+      control,
+      placement.partitionKey,
+      candidateTargets,
+    );
     const required = [...policies.values()].filter(
       (p) => p.enabled && p.required && p.mode === MODE_ROW_STANDBY,
     );
@@ -915,7 +1129,7 @@ export async function pruneReplicationLog(
       });
       continue;
     }
-    let minAck: number | null = null;
+    let minAck: ReplicationCursor | null = null;
     let missing = false;
     for (const policy of required) {
       const target = ctx.adapters.get(policy.nodeId);
@@ -933,16 +1147,16 @@ export async function pruneReplicationLog(
           missing = true;
           break;
         }
-        minAck =
-          minAck === null
-            ? checkpoint.lastChangeId
-            : Math.min(minAck, checkpoint.lastChangeId);
+        minAck = minCursor(minAck, {
+          xid: checkpoint.lastChangeXid,
+          id: checkpoint.lastChangeId,
+        });
       } catch {
         missing = true;
         break;
       }
     }
-    if (missing || minAck === null || minAck <= 0) {
+    if (missing || minAck === null || (minAck.xid <= 0 && minAck.id <= 0)) {
       skipped.push({
         partitionKey: placement.partitionKey,
         reason: "targets_not_acknowledged",
@@ -959,10 +1173,16 @@ export async function pruneReplicationLog(
         delete from replication_changes rc
          using snap
          where rc.partition_key = ${placement.partitionKey}
-           and rc.id <= ${minAck}::bigint
            and (
              rc.epoch < ${epoch}::bigint
-             or (rc.epoch = ${epoch}::bigint and rc.id <= ${minAck}::bigint)
+             or (
+               rc.epoch = ${epoch}::bigint
+               and (
+                 coalesce(rc.xact_id::text::bigint, 0) < ${minAck.xid}::bigint
+                 or (coalesce(rc.xact_id::text::bigint, 0) = ${minAck.xid}::bigint
+                     and rc.id <= ${minAck.id}::bigint)
+               )
+             )
            )
            and (rc.xact_id is null or rc.xact_id < snap.xmin)
         returning rc.id::text as id
@@ -1102,11 +1322,12 @@ export async function failoverUnavailablePartition(input: {
 }> {
   const ctx = await getAppMeshContext();
   const control = getDb();
-  const [placement] = await control
+  const placementRows = await control
     .select()
     .from(databasePlacements)
     .where(eq(databasePlacements.partitionKey, input.partitionKey))
     .limit(1);
+  const placement = placementRows[0];
   if (!placement || !placement.writerNodeId) {
     throw new Error(`failover_unknown_partition:${input.partitionKey}`);
   }
@@ -1121,46 +1342,86 @@ export async function failoverUnavailablePartition(input: {
   if (!target) throw new Error(`failover_unknown_target:${targetId}`);
   const source = ctx.adapters.get(sourceId);
 
-  // Pre-compute the epoch strictly above every reachable fence/placement.
   const targetFence = await target.readFenceEpoch(input.partitionKey);
   const sourceFence = source
     ? await source.readFenceEpoch(input.partitionKey).catch(() => null)
     : null;
-  const newEpoch =
-    Math.max(
-      Number(placement.ownershipEpoch),
-      placement.routeEpoch ?? 0,
-      targetFence ?? 0,
-      sourceFence ?? 0,
-    ) + 1;
-  const newToken = randomUUID();
-  const claimVersion = placement.version + 1;
+  let newEpoch = 0;
+  let newToken = "";
+  let claimVersion = 0;
+  let claimedAuthorityValidUntil: Date | null = null;
+  let claimed = false;
+  let currentVersion = placement.version;
+  let currentRouteEpoch = placement.routeEpoch ?? 0;
 
-  // 1. Pause writes via exclusive placement CAS. Only one failover/transfer can
-  //    claim this steady version; all application writers now see paused.
-  const claimed = await control
-    .update(databasePlacements)
-    .set({
-      migrationState: "fencing",
-      replicationState: "pending",
-      fencedAt: new Date(),
-      routeEpoch: newEpoch,
-      fencingToken: newToken,
-      authorityValidUntil: null,
-      version: claimVersion,
-      updatedAt: new Date(),
-      notes: `Failover claimed ${sourceId} -> ${targetId} at epoch ${newEpoch}: ${input.reason}`,
-    })
-    .where(
-      and(
-        eq(databasePlacements.partitionKey, input.partitionKey),
-        eq(databasePlacements.version, placement.version),
-        eq(databasePlacements.writerNodeId, sourceId),
-        eq(databasePlacements.migrationState, "steady"),
-      ),
-    )
-    .returning({ id: databasePlacements.id });
-  if (claimed.length === 0) throw new Error("failover_placement_cas_failed");
+  // 1. B90: exclusive pause-of-writes claim. Renewal bumps placement.version,
+  //    so a concurrent renewal makes this CAS fail and we re-read the fresh
+  //    placement. The claim atomically returns the latest authority expiration
+  //    (the column is left untouched so RETURNING sees the committed value)
+  //    under the row lock; renewal after this claim fails because migration
+  //    state is no longer steady.
+  for (let attempt = 0; attempt < 8 && !claimed; attempt += 1) {
+    if (placement.migrationState !== "steady") {
+      throw new Error(`failover_partition_not_steady:${placement.migrationState}`);
+    }
+    const token = randomUUID();
+    const version = currentVersion + 1;
+    const epoch =
+      Math.max(
+        Number(placement.ownershipEpoch),
+        currentRouteEpoch,
+        targetFence ?? 0,
+        sourceFence ?? 0,
+      ) + 1;
+    const updated = await control
+      .update(databasePlacements)
+      .set({
+        migrationState: "fencing",
+        replicationState: "pending",
+        fencedAt: new Date(),
+        routeEpoch: epoch,
+        fencingToken: token,
+        version,
+        updatedAt: new Date(),
+        notes: `Failover claimed ${sourceId} -> ${targetId} at epoch ${epoch}: ${input.reason}`,
+      })
+      .where(
+        and(
+          eq(databasePlacements.partitionKey, input.partitionKey),
+          eq(databasePlacements.version, currentVersion),
+          eq(databasePlacements.writerNodeId, sourceId),
+          eq(databasePlacements.migrationState, "steady"),
+        ),
+      )
+      .returning({
+        id: databasePlacements.id,
+        authorityValidUntil: databasePlacements.authorityValidUntil,
+      });
+    if (updated.length > 0) {
+      newEpoch = epoch;
+      newToken = token;
+      claimVersion = version;
+      claimedAuthorityValidUntil = updated[0]!.authorityValidUntil
+        ? new Date(updated[0]!.authorityValidUntil!)
+        : null;
+      claimed = true;
+      break;
+    }
+    const fresh = await ctx.mesh.getPlacement(input.partitionKey);
+    if (!fresh) throw new Error(`failover_unknown_partition:${input.partitionKey}`);
+    if (fresh.migrationState !== "steady") {
+      throw new Error(`failover_partition_not_steady:${fresh.migrationState}`);
+    }
+    if (
+      fresh.writerNodeId !== sourceId ||
+      fresh.ownershipEpoch !== Number(placement.ownershipEpoch)
+    ) {
+      throw new Error("failover_placement_cas_failed");
+    }
+    currentVersion = fresh.version;
+    currentRouteEpoch = fresh.routeEpoch;
+  }
+  if (!claimed) throw new Error("failover_placement_cas_failed");
 
   let step = "drain";
   let transferId = "";
@@ -1248,17 +1509,22 @@ export async function failoverUnavailablePartition(input: {
         0,
         Number(process.env.CHATMESH_FAILOVER_CLOCK_SKEW_MS ?? 2_000) || 2_000,
       );
+      // B90: commit-time deferred authority enforcement bounds transaction
+      // lifetime by the lease itself, so the fixed in-flight grace defaults to
+      // zero. It remains an explicit operator override only.
       const graceMs = Math.max(
         0,
-        Number(process.env.CHATMESH_FAILOVER_INFLIGHT_GRACE_MS ?? 5_000) || 5_000,
+        Number(process.env.CHATMESH_FAILOVER_INFLIGHT_GRACE_MS ?? 0) || 0,
       );
-      const oldValidUntil = placement.authorityValidUntil
-        ? new Date(placement.authorityValidUntil).getTime()
+      // Use the expiration captured atomically by the claim CAS, never an
+      // earlier placement read that a concurrent renewal may have extended.
+      const oldValidUntil = claimedAuthorityValidUntil
+        ? claimedAuthorityValidUntil.getTime()
         : 0;
       // Without a bounded authority lease on the old placement we cannot
       // prove the old writer stops accepting writes. Fail closed (writes stay
       // paused) instead of promoting on unreachability alone.
-      if (!placement.authorityValidUntil) {
+      if (!claimedAuthorityValidUntil) {
         throw new Error(
           "source_authority_unbounded:cannot fence unreachable source without authority lease",
         );
@@ -1535,7 +1801,7 @@ export async function replicationLagMs(): Promise<
     if (!writer) continue;
     const epoch = Number(placement.ownershipEpoch);
     const targets = [...ctx.adapters.keys()].filter((id) => id !== writer.id);
-    const policies = await loadTargetPolicies(control, targets);
+    const policies = await loadTargetPolicies(control, placement.partitionKey, targets);
     for (const targetId of targets) {
       const policy = policies.get(targetId);
       if (!policy || !policy.enabled || policy.mode !== MODE_ROW_STANDBY) continue;
@@ -1547,8 +1813,10 @@ export async function replicationLagMs(): Promise<
           placement.partitionKey,
           writer.id,
         );
-        const cursor =
-          checkpoint && checkpoint.sourceEpoch === epoch ? checkpoint.lastChangeId : 0;
+        const cursor: ReplicationCursor =
+          checkpoint && checkpoint.sourceEpoch === epoch
+            ? { xid: checkpoint.lastChangeXid, id: checkpoint.lastChangeId }
+            : { xid: 0, id: 0 };
         const stats = await pendingChangeStats(
           writer,
           placement.partitionKey,

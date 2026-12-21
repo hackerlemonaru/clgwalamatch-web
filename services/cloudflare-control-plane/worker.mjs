@@ -83,6 +83,9 @@ export class ControlPlane extends DurableObject {
       clockSkewMs: Number(this.env.AUTHORITY_CLOCK_SKEW_MS ?? DEFAULTS.clockSkewMs),
       leaseMs: Number(this.env.AUTHORITY_LEASE_MS ?? DEFAULTS.leaseMs),
       maxLeaseMs: Number(this.env.AUTHORITY_MAX_LEASE_MS ?? DEFAULTS.maxLeaseMs),
+      operatorFencedOnly:
+        this.env.AUTHORITY_OPERATOR_FENCED_ONLY === "1" ||
+        this.env.AUTHORITY_OPERATOR_FENCED_ONLY === "true",
     };
   }
 

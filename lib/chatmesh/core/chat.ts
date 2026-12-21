@@ -218,6 +218,8 @@ async function assertWriterAuthority(tx: Tx): Promise<void> {
     await tx.execute(
       sql`select set_config('chatmesh.partition_key', ${context.partitionKey}, true),
                  set_config('chatmesh.writer_epoch', ${String(context.epoch)}, true),
+                 set_config('chatmesh.writer_fencing_token', ${context.fencingToken}, true),
+                 set_config('chatmesh.authority_valid_until_ms', ${String(context.authorityValidUntil)}, true),
                  chatmesh_assert_writer_authority(${context.partitionKey}, ${context.epoch}::bigint, ${context.fencingToken}, to_timestamp(${context.authorityValidUntil} / 1000.0))`,
     );
     return;

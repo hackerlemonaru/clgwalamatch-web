@@ -134,6 +134,13 @@
       "when": 1797850000000,
       "tag": "0018_chatmesh_phase4c",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1797860000000,
+      "tag": "0019_chatmesh_phase4c_fixes",
+      "breakpoints": true
     }
   ]
 }

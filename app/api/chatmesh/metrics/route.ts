@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { resetDbMetrics, snapshotDbMetrics } from "@/lib/db/metrics";
+import { snapshotProviderMetrics } from "@/lib/chatmesh/infra/provider-metrics";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -23,7 +24,12 @@ export async function GET(request: Request) {
   const snapshot = snapshotDbMetrics();
   if (reset) resetDbMetrics();
   return NextResponse.json(
-    { ok: true, capturedAt: new Date().toISOString(), ...snapshot },
+    {
+      ok: true,
+      capturedAt: new Date().toISOString(),
+      ...snapshot,
+      providers: snapshotProviderMetrics(),
+    },
     { headers: { "cache-control": "no-store" } },
   );
 }

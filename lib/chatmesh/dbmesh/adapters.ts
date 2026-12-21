@@ -67,7 +67,10 @@ export class DatabaseNodeAdapter {
     partitionKey: string,
     newEpoch: number,
     actor: string,
+    options: { fencingToken?: string | null; authorityValidUntil?: Date | null } = {},
   ): Promise<{ previousEpoch: number | null; created: boolean }> {
+    const token = options.fencingToken ?? null;
+    const validUntil = options.authorityValidUntil ?? null;
     return this.sql.begin(async (tx) => {
       const updated = await tx<{ previous_epoch: string | null }[]>`
         update writer_fences
@@ -75,6 +78,8 @@ export class DatabaseNodeAdapter {
                active_epoch = ${newEpoch}::bigint,
                fenced_at = now(),
                fenced_by = ${actor},
+               fencing_token = coalesce(${token}::text, fencing_token),
+               authority_valid_until = coalesce(${validUntil}::timestamptz, authority_valid_until),
                updated_at = now()
          where partition_key = ${partitionKey}
            and active_epoch < ${newEpoch}::bigint
@@ -93,11 +98,68 @@ export class DatabaseNodeAdapter {
         );
       }
       await tx`
-        insert into writer_fences (partition_key, active_epoch, fenced_at, fenced_by, updated_at)
-        values (${partitionKey}, ${newEpoch}::bigint, now(), ${actor}, now())
+        insert into writer_fences
+          (partition_key, active_epoch, fenced_at, fenced_by, fencing_token, authority_valid_until, updated_at)
+        values (${partitionKey}, ${newEpoch}::bigint, now(), ${actor}, ${token}, ${validUntil}, now())
       `;
       return { previousEpoch: null, created: true };
     });
+  }
+
+  /** Current fence row details needed by the bounded authority checks. */
+  async readFenceRow(partitionKey: string): Promise<{
+    activeEpoch: number;
+    fencingToken: string | null;
+    authorityValidUntil: Date | null;
+  } | null> {
+    const rows = await this.sql<
+      {
+        active_epoch: string;
+        fencing_token: string | null;
+        authority_valid_until: Date | null;
+      }[]
+    >`
+      select active_epoch::text as active_epoch, fencing_token, authority_valid_until
+      from writer_fences where partition_key = ${partitionKey}
+    `;
+    if (!rows[0]) return null;
+    return {
+      activeEpoch: Number(rows[0].active_epoch),
+      fencingToken: rows[0].fencing_token,
+      authorityValidUntil: rows[0].authority_valid_until
+        ? new Date(rows[0].authority_valid_until)
+        : null,
+    };
+  }
+
+  /**
+   * Binds the placement fencing token to an existing fence epoch when the row
+   * was created by an older version. Refuses to overwrite a different token
+   * at the same epoch (that would hide a split-authority state).
+   */
+  async ensureFenceToken(
+    partitionKey: string,
+    epoch: number,
+    token: string,
+  ): Promise<void> {
+    await this.sql`
+      update writer_fences
+         set fencing_token = ${token}
+       where partition_key = ${partitionKey}
+         and active_epoch = ${epoch}::bigint
+         and (fencing_token is null or fencing_token = ${token})
+    `;
+    const row = await this.readFenceRow(partitionKey);
+    if (row && row.activeEpoch === epoch && row.fencingToken !== token) {
+      throw new Error(
+        `chatmesh_fence_token_mismatch: partition=${partitionKey} epoch=${epoch}`,
+      );
+    }
+  }
+
+  /** Returns the current fence token without exposing other columns. */
+  async readFenceToken(partitionKey: string): Promise<string | null> {
+    return (await this.readFenceRow(partitionKey))?.fencingToken ?? null;
   }
 
   async close(): Promise<void> {

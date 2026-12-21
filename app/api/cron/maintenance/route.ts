@@ -17,6 +17,15 @@ import {
   processDeletionJobs,
 } from "@/lib/media/cleanup";
 import { dispatchOutbox } from "@/lib/chatmesh/realtime/dispatch";
+import {
+  meshAppRoutingEnabled,
+  reconcileAccountErasureRequests,
+  runReconciliationJobs,
+} from "@/lib/chatmesh/dbmesh/app-router";
+import {
+  pruneReplicationLog,
+  sweepReplicationWork,
+} from "@/lib/chatmesh/dbmesh/replication";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -96,12 +105,40 @@ export async function GET(request: Request) {
     .where(sql`${rateLimitBuckets.updatedAt} < now() - interval '24 hours'`)
     .returning({ subject: rateLimitBuckets.subject });
 
+  // 10. Mesh recovery: durable replication work sweep (bounded), security /
+  //     erasure reconciliation jobs, erasure completion check and safe log
+  //     retention after required target acknowledgement. No tight polling.
+  const mesh = meshAppRoutingEnabled();
+  const replicationSweep = mesh
+    ? await sweepReplicationWork(50).catch(() => ({ partitions: [], results: [] }))
+    : { partitions: [], results: [] };
+  const reconciliation = mesh
+    ? await runReconciliationJobs(50).catch(() => ({ processed: 0, done: 0, failed: 0 }))
+    : { processed: 0, done: 0, failed: 0 };
+  const erasureReconcile = mesh
+    ? await reconcileAccountErasureRequests(50).catch(() => ({
+        checked: 0,
+        complete: 0,
+        pending: 0,
+      }))
+    : { checked: 0, complete: 0, pending: 0 };
+  const replicationPrune = mesh
+    ? await pruneReplicationLog().catch(() => ({ pruned: [], skipped: [] }))
+    : { pruned: [], skipped: [] };
+
   const pendingDeletions = await pendingDeletionCount();
 
   return NextResponse.json(
     {
       ok: true,
       data: {
+        replicationSweep: {
+          partitions: replicationSweep.partitions.length,
+          caughtUp: replicationSweep.results.filter((r) => r.caughtUp).length,
+        },
+        reconciliation,
+        erasureReconcile,
+        replicationPruned: replicationPrune.pruned.reduce((n, r) => n + r.deleted, 0),
         purgedLogins: purgedLogins.length,
         purgedUsers: purgedUsers.length,
         deletions,

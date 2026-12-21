@@ -1358,6 +1358,9 @@ export const databasePlacements = pgTable(
     /** Fencing token: a writer must present the active epoch to write. */
     ownershipEpoch: bigint("ownership_epoch", { mode: "number" }).notNull().default(1),
     fencingToken: text("fencing_token"),
+    /** Bounded control-plane authority lease for the current writer. */
+    authorityValidUntil: timestamp("authority_valid_until", { withTimezone: true }),
+    authorityHolder: text("authority_holder"),
     lastValidatedAt: timestamp("last_validated_at", { withTimezone: true }),
     failoverEligible: boolean("failover_eligible").notNull().default(false),
     /** unknown | pending | streaming | caught_up | verified | failed */
@@ -1513,6 +1516,82 @@ export const partitionReplicationState = pgTable(
   },
   (t) => [primaryKey({ columns: [t.partitionKey, t.targetNodeId] })],
 );
+
+/** B74/B88 per-target replication policy. Defaults apply only to chat-store nodes. */
+export const replicationTargetPolicies = pgTable("replication_target_policies", {
+  nodeId: uuid("node_id").primaryKey(),
+  enabled: boolean("enabled").notNull().default(true),
+  required: boolean("required").notNull().default(true),
+  mode: text("mode").notNull().default("standby"),
+  maxLagMs: integer("max_lag_ms").notNull().default(300000),
+  priority: integer("priority").notNull().default(100),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/** B74 quota-aware replication backoff and bounded retries per target. */
+export const replicationSchedule = pgTable(
+  "replication_schedule",
+  {
+    partitionKey: text("partition_key").notNull(),
+    targetNodeId: uuid("target_node_id").notNull(),
+    attempts: integer("attempts").notNull().default(0),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    state: text("state").notNull().default("idle"),
+    lastError: text("last_error"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.partitionKey, t.targetNodeId] })],
+);
+
+/** B86 durable reconciliation jobs for global security and erasure state. */
+export const partitionReconciliationJobs = pgTable("partition_reconciliation_jobs", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  kind: text("kind").notNull(),
+  userId: text("user_id"),
+  partnerId: text("partner_id"),
+  subjectId: text("subject_id"),
+  partitionKey: text("partition_key"),
+  targetNodeId: uuid("target_node_id"),
+  payload: jsonb("payload")
+    .$type<Record<string, unknown>>()
+    .notNull()
+    .default(sql`'{}'::jsonb`),
+  status: text("status").notNull().default("pending"),
+  attempts: integer("attempts").notNull().default(0),
+  nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  lastError: text("last_error"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  completedAt: timestamp("completed_at", { withTimezone: true }),
+});
+
+/** B86 durable erasure request; complete only after all required scopes confirm. */
+export const accountErasureRequests = pgTable("account_erasure_requests", {
+  userId: text("user_id").primaryKey(),
+  status: text("status").notNull().default("pending"),
+  scope: jsonb("scope")
+    .$type<Record<string, unknown>>()
+    .notNull()
+    .default(sql`'{}'::jsonb`),
+  attempts: integer("attempts").notNull().default(0),
+  requestedAt: timestamp("requested_at", { withTimezone: true }).notNull().defaultNow(),
+  completedAt: timestamp("completed_at", { withTimezone: true }),
+  lastError: text("last_error"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/** P1 indexed message -> partition routing record. */
+export const messageRoutes = pgTable("message_routes", {
+  messageId: uuid("message_id").primaryKey(),
+  matchId: uuid("match_id").notNull(),
+  partitionKey: text("partition_key").notNull(),
+  writerNodeId: uuid("writer_node_id"),
+  ownershipEpoch: bigint("ownership_epoch", { mode: "number" }).notNull().default(1),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
 
 export type User = typeof users.$inferSelect;
 export type Event = typeof events.$inferSelect;

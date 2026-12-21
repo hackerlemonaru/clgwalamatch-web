@@ -1,25 +1,46 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
 import { getDb } from "@/lib/db";
 import {
   databasePlacements,
   partitionReplicationState,
   partitionTransfers,
-  replicationChanges,
+  providerNodes,
+  replicationSchedule,
+  replicationTargetPolicies,
 } from "@/lib/db/schema";
 import { getAppMeshContext, meshAppRoutingEnabled } from "./app-router";
 import type { DatabaseNodeAdapter } from "./adapters";
 import { quoteIdent } from "./adapters";
+import {
+  cleanupPartitionStaging,
+  promoteStagedPartition,
+  stagePartitionSnapshot,
+  verifyStagedPartition,
+} from "./partition-transfer";
 
 /**
  * Recoverable asynchronous replication for DatabaseMesh partitions.
  *
- * Every routed writer transaction writes row changes to replication_changes via
- * triggers. A background loop (and the CLI) tails those changes per partition
- * epoch to standby nodes using idempotent upserts/deletes. This preserves message
- * ids, sequences, idempotency keys, receipts, edits/deletes, erasure tombstones,
- * session revocations and placement versions. It is asynchronous: a committed
- * write is synchronous on its authoritative writer, but replication to standby
- * is eventual (bounded by the replication interval; default 5 seconds).
+ * Correctness model (B75):
+ * - Every routed writer transaction writes row changes to replication_changes
+ *   with its transaction xid (`pg_current_xact_id()`).
+ * - A change is eligible only when its xid is below the writer's current
+ *   snapshot xmin. A delayed transaction whose bigserial id was allocated
+ *   earlier stays invisible and blocks later xids; sequence allocation order
+ *   can never skip it.
+ * - Changes apply in id order on the target. The target keeps its own durable
+ *   checkpoint and advances it in the same transaction as the applied rows.
+ *   Stale epochs/batches are rejected; replay is idempotent.
+ *
+ * Quota model (B74/B82/B88):
+ * - The writer capture trigger registers durable work in replication_work in
+ *   the same writer transaction. Idle partitions have no work row.
+ * - Normal wakeups are event-driven after a committed write; no unconditional
+ *   polling interval is started by the app. The daily sweep/CLI is bounded
+ *   recovery.
+ * - Per-target failures use a durable exponential backoff/circuit schedule.
+ * - Per-node policies choose which nodes are row replication targets.
  */
 
 const PK_COLUMNS: Record<string, string[]> = {
@@ -45,32 +66,87 @@ function pgLiteral(column: string): string {
   return quoteIdent(column);
 }
 
-/** Applies a batch of change rows in id order to one target node. */
+export type ReplicationChange = {
+  id: number;
+  tableName: string;
+  op: string;
+  rowData: Record<string, unknown> | null;
+  oldData: Record<string, unknown> | null;
+};
+
+export type ApplyReplicationOptions = {
+  partitionKey: string;
+  sourceNodeId: string;
+  sourceEpoch: number;
+  lockKey?: string;
+};
+
+export type ApplyReplicationResult = {
+  applied: number;
+  checkpoint: number;
+  staleBatch: boolean;
+};
+
+/**
+ * Applies a batch transactionally on the target and advances the target-side
+ * durable checkpoint in the same transaction. Rejects an older epoch and skips
+ * batches already covered by the checkpoint (idempotent replay).
+ */
 export async function applyReplicationChanges(
   target: DatabaseNodeAdapter,
-  changes: {
-    id: number;
-    tableName: string;
-    op: string;
-    rowData: Record<string, unknown> | null;
-    oldData: Record<string, unknown> | null;
-  }[],
-  lockKey?: string,
-): Promise<number> {
-  if (changes.length === 0) return 0;
-  let applied = 0;
-  await target.sql.begin(async (tx) => {
+  changes: ReplicationChange[],
+  options: ApplyReplicationOptions,
+): Promise<ApplyReplicationResult> {
+  const lockKey = options.lockKey ?? options.partitionKey;
+  return target.sql.begin(async (tx) => {
     await tx`select set_config('chatmesh.replication_apply', '1', true)`;
-    if (lockKey) {
-      // Serialize concurrent appliers (background loop, post-write trigger, CLI
-      // or other app instances) on the same partition at the target database.
-      // Without this, two overlapping transactions can race parent/child rows
-      // and unique constraints during a first catch-up.
-      await tx`select pg_advisory_xact_lock(hashtextextended(${`chatmesh_replication:${lockKey}`}, 0))`;
+    await tx`select pg_advisory_xact_lock(hashtextextended(${`chatmesh_replication:${lockKey}`}, 0))`;
+
+    // B77: delayed batches from an old writer are rejected after promotion.
+    // The promoted target owns a higher writer_fences epoch; a batch carrying
+    // an older source epoch can never apply or advance the checkpoint.
+    const fenceRows = await tx<{ active_epoch: string; fencing_token: string | null }[]>`
+      select active_epoch::text as active_epoch, fencing_token
+        from writer_fences
+       where partition_key = ${options.partitionKey}
+    `;
+    if (fenceRows[0] && Number(fenceRows[0].active_epoch) > options.sourceEpoch) {
+      throw new Error(
+        `replication_stale_epoch: partition=${options.partitionKey} fence=${fenceRows[0].active_epoch} batch=${options.sourceEpoch}`,
+      );
     }
-    for (const change of changes) {
+
+    const checkpointRows = await tx<{ source_epoch: string; last_change_id: string }[]>`
+      select source_epoch::text as source_epoch, last_change_id::text as last_change_id
+        from replication_target_checkpoints
+       where partition_key = ${options.partitionKey}
+         and source_node_id = ${options.sourceNodeId}::uuid
+       for update
+    `;
+    const existing = checkpointRows[0];
+    const storedEpoch = existing ? Number(existing.source_epoch) : 0;
+    const storedCursor = existing ? Number(existing.last_change_id) : 0;
+    if (storedEpoch > options.sourceEpoch) {
+      throw new Error(
+        `replication_stale_epoch: partition=${options.partitionKey} stored=${storedEpoch} batch=${options.sourceEpoch}`,
+      );
+    }
+    const sameEpoch = storedEpoch === options.sourceEpoch;
+    let cursor = sameEpoch ? storedCursor : 0;
+    const sorted = [...changes].sort((a, b) => a.id - b.id);
+    const batchMax = sorted.length > 0 ? sorted[sorted.length - 1]!.id : cursor;
+    if (sameEpoch && sorted.length > 0 && batchMax <= cursor) {
+      return { applied: 0, checkpoint: cursor, staleBatch: true };
+    }
+    let applied = 0;
+    const skipped: string[] = [];
+    for (const change of sorted) {
+      if (sameEpoch && change.id <= cursor) continue;
       const pk = PK_COLUMNS[change.tableName];
-      if (!pk) continue;
+      if (!pk) {
+        skipped.push(change.tableName);
+        continue;
+      }
       const table = quoteIdent(change.tableName);
       const pkCols = pk.map(pgLiteral).join(", ");
       if (change.op === "D") {
@@ -97,9 +173,6 @@ export async function applyReplicationChanges(
       const conflict = updates
         ? `on conflict (${pkCols}) do update set ${updates}`
         : `on conflict (${pkCols}) do nothing`;
-      // Bind as text, then cast to jsonb. With prepare:false postgres.js does
-      // not JSON-encode plain objects, and binding text directly as jsonb would
-      // double-encode a stringified value as a jsonb scalar.
       try {
         await tx.unsafe(
           `insert into ${table} select * from jsonb_populate_record(null::${table}, $1::text::jsonb) ${conflict}`,
@@ -112,27 +185,354 @@ export async function applyReplicationChanges(
         );
       }
       applied += 1;
+      cursor = Math.max(cursor, change.id);
     }
+    // Skip-only batches still advance past the batch max when all rows were
+    // intentionally unknown-table skips; otherwise cursor follows applied ids.
+    if (applied === 0 && sorted.length > 0) {
+      cursor = Math.max(cursor, batchMax);
+    } else if (applied > 0 && cursor < batchMax && skipped.length === 0) {
+      cursor = Math.max(cursor, batchMax);
+    } else if (applied > 0 && cursor < batchMax) {
+      cursor = batchMax;
+    }
+    const nextEpoch = Math.max(storedEpoch, options.sourceEpoch);
+    await tx`
+      insert into replication_target_checkpoints
+        (partition_key, source_node_id, source_epoch, last_change_id, updated_at)
+      values (
+        ${options.partitionKey}, ${options.sourceNodeId}::uuid,
+        ${nextEpoch}::bigint, ${cursor}::bigint, now()
+      )
+      on conflict (partition_key, source_node_id) do update set
+        source_epoch = excluded.source_epoch,
+        last_change_id = excluded.last_change_id,
+        updated_at = now()
+    `;
+    return { applied, checkpoint: cursor, staleBatch: false };
   });
-  return applied;
+}
+
+type EligibleChangeRow = {
+  id: string;
+  table_name: string;
+  op: string;
+  row_data: Record<string, unknown> | null;
+  old_data: Record<string, unknown> | null;
+};
+
+async function readEligibleChanges(
+  writer: DatabaseNodeAdapter,
+  partitionKey: string,
+  epoch: number,
+  cursor: number,
+  limit: number,
+): Promise<ReplicationChange[]> {
+  const rows = await writer.sql<EligibleChangeRow[]>`
+    with snap as (select pg_snapshot_xmin(pg_current_snapshot()) as xmin)
+    select rc.id::text as id, rc.table_name, rc.op, rc.row_data, rc.old_data
+      from replication_changes rc, snap
+     where rc.partition_key = ${partitionKey}
+       and rc.epoch = ${epoch}::bigint
+       and rc.id > ${cursor}::bigint
+       and (rc.xact_id is null or rc.xact_id < snap.xmin)
+     order by rc.id asc
+     limit ${limit}
+  `;
+  return rows.map((c) => ({
+    id: Number(c.id),
+    tableName: c.table_name,
+    op: c.op,
+    rowData: c.row_data,
+    oldData: c.old_data,
+  }));
+}
+
+async function pendingChangeStats(
+  writer: DatabaseNodeAdapter,
+  partitionKey: string,
+  epoch: number,
+  cursor: number,
+): Promise<{
+  totalPending: number;
+  eligiblePending: number;
+  oldestEligibleAgeMs: number;
+}> {
+  const rows = await writer.sql<
+    {
+      total: string;
+      eligible: string;
+      oldest: Date | string | null;
+    }[]
+  >`
+    with snap as (select pg_snapshot_xmin(pg_current_snapshot()) as xmin)
+    select count(*)::text as total,
+           count(*) filter (
+             where rc.xact_id is null or rc.xact_id < snap.xmin
+           )::text as eligible,
+           min(rc.created_at) filter (
+             where rc.xact_id is null or rc.xact_id < snap.xmin
+           ) as oldest
+      from replication_changes rc, snap
+     where rc.partition_key = ${partitionKey}
+       and rc.epoch = ${epoch}::bigint
+       and rc.id > ${cursor}::bigint
+  `;
+  const row = rows[0];
+  const oldest = row?.oldest ? new Date(row.oldest).getTime() : null;
+  return {
+    totalPending: Number(row?.total ?? 0),
+    eligiblePending: Number(row?.eligible ?? 0),
+    oldestEligibleAgeMs: oldest ? Math.max(0, Date.now() - oldest) : 0,
+  };
+}
+
+type TargetPolicy = {
+  nodeId: string;
+  enabled: boolean;
+  required: boolean;
+  mode: string;
+  maxLagMs: number;
+  priority: number;
+};
+
+const MODE_ROW_STANDBY = "standby";
+
+async function loadTargetPolicies(
+  control: ReturnType<typeof getDb>,
+  targets: string[],
+): Promise<Map<string, TargetPolicy>> {
+  const map = new Map<string, TargetPolicy>();
+  for (const nodeId of targets) {
+    // Documented default: every active DatabaseMesh chat-store node in the
+    // placement pool is a required recovery target. Other provider kinds are
+    // not row-replication targets. A row in replication_target_policies can
+    // disable a node or assign offsite-backup/nova-recovery/none modes.
+    map.set(nodeId, {
+      nodeId,
+      enabled: true,
+      required: true,
+      mode: MODE_ROW_STANDBY,
+      maxLagMs: 300_000,
+      priority: 100,
+    });
+  }
+  if (targets.length === 0) return map;
+  try {
+    const rows = await control
+      .select()
+      .from(replicationTargetPolicies)
+      .where(inArray(replicationTargetPolicies.nodeId, targets));
+    for (const row of rows) {
+      map.set(row.nodeId, {
+        nodeId: row.nodeId,
+        enabled: row.enabled,
+        required: row.required,
+        mode: row.mode,
+        maxLagMs: row.maxLagMs,
+        priority: row.priority,
+      });
+    }
+  } catch {
+    // Policy table may not exist during migration rollout; defaults apply.
+  }
+  return map;
+}
+
+const BACKOFF_BASE_MS = Math.max(
+  10,
+  Number(process.env.CHATMESH_REPLICATE_BACKOFF_BASE_MS ?? 5_000) || 5_000,
+);
+const BACKOFF_MAX_MS = Math.max(
+  BACKOFF_BASE_MS,
+  Number(process.env.CHATMESH_REPLICATE_BACKOFF_MAX_MS ?? 900_000) || 900_000,
+);
+const BACKOFF_MAX_ATTEMPTS = Math.max(
+  1,
+  Number(process.env.CHATMESH_REPLICATE_MAX_ATTEMPTS ?? 8) || 8,
+);
+
+function backoffDelayMs(attempts: number): number {
+  const raw = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, attempts - 1));
+  const jitter = 0.85 + ((attempts * 37) % 31) / 100;
+  return Math.round(raw * jitter);
+}
+
+async function scheduleDeferred(
+  control: ReturnType<typeof getDb>,
+  partitionKey: string,
+  targetNodeId: string,
+): Promise<boolean> {
+  try {
+    const [row] = await control
+      .select({
+        state: replicationSchedule.state,
+        nextAttemptAt: replicationSchedule.nextAttemptAt,
+      })
+      .from(replicationSchedule)
+      .where(
+        and(
+          eq(replicationSchedule.partitionKey, partitionKey),
+          eq(replicationSchedule.targetNodeId, targetNodeId),
+        ),
+      )
+      .limit(1);
+    if (!row) return false;
+    if (
+      ["backoff", "paused"].includes(row.state) &&
+      new Date(row.nextAttemptAt).getTime() > Date.now()
+    ) {
+      return true;
+    }
+  } catch {
+    // Missing schedule table falls through (no backoff yet).
+  }
+  return false;
+}
+
+async function recordTargetSuccess(
+  control: ReturnType<typeof getDb>,
+  partitionKey: string,
+  targetNodeId: string,
+): Promise<void> {
+  await control
+    .insert(replicationSchedule)
+    .values({
+      partitionKey,
+      targetNodeId,
+      attempts: 0,
+      state: "idle",
+      nextAttemptAt: new Date(),
+      lastError: null,
+      updatedAt: new Date(),
+    })
+    .onConflictDoUpdate({
+      target: [replicationSchedule.partitionKey, replicationSchedule.targetNodeId],
+      set: {
+        attempts: 0,
+        state: "idle",
+        nextAttemptAt: new Date(),
+        lastError: null,
+        updatedAt: new Date(),
+      },
+    })
+    .catch(() => undefined);
+}
+
+async function recordTargetFailure(
+  control: ReturnType<typeof getDb>,
+  partitionKey: string,
+  targetNodeId: string,
+  error: string,
+): Promise<{ attempts: number; state: string; nextAttemptAt: Date }> {
+  let previous = 0;
+  try {
+    const [row] = await control
+      .select({ attempts: replicationSchedule.attempts })
+      .from(replicationSchedule)
+      .where(
+        and(
+          eq(replicationSchedule.partitionKey, partitionKey),
+          eq(replicationSchedule.targetNodeId, targetNodeId),
+        ),
+      )
+      .limit(1);
+    previous = Number(row?.attempts ?? 0);
+  } catch {
+    previous = 0;
+  }
+  const attempts = previous + 1;
+  const state = attempts >= BACKOFF_MAX_ATTEMPTS ? "paused" : "backoff";
+  const nextAttemptAt = new Date(Date.now() + backoffDelayMs(attempts));
+  await control
+    .insert(replicationSchedule)
+    .values({
+      partitionKey,
+      targetNodeId,
+      attempts,
+      state,
+      nextAttemptAt,
+      lastError: error.slice(0, 500),
+      updatedAt: new Date(),
+    })
+    .onConflictDoUpdate({
+      target: [replicationSchedule.partitionKey, replicationSchedule.targetNodeId],
+      set: {
+        attempts,
+        state,
+        nextAttemptAt,
+        lastError: error.slice(0, 500),
+        updatedAt: new Date(),
+      },
+    })
+    .catch(() => undefined);
+  return { attempts, state, nextAttemptAt };
+}
+
+async function readTargetCheckpoint(
+  target: DatabaseNodeAdapter,
+  partitionKey: string,
+  sourceNodeId: string,
+): Promise<{
+  sourceEpoch: number;
+  lastChangeId: number;
+  updatedAt: Date;
+} | null> {
+  const rows = await target.sql<
+    { source_epoch: string; last_change_id: string; updated_at: Date | string }[]
+  >`
+    select source_epoch::text as source_epoch,
+           last_change_id::text as last_change_id,
+           updated_at
+      from replication_target_checkpoints
+     where partition_key = ${partitionKey}
+       and source_node_id = ${sourceNodeId}::uuid
+  `;
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    sourceEpoch: Number(row.source_epoch),
+    lastChangeId: Number(row.last_change_id),
+    updatedAt: new Date(row.updated_at),
+  };
 }
 
 export type PartitionReplicationResult = {
   partitionKey: string;
   writerNodeId: string;
   epoch: number;
-  targets: { targetNodeId: string; applied: number; cursor: number; error?: string }[];
+  targets: {
+    targetNodeId: string;
+    applied: number;
+    cursor: number;
+    caughtUp?: boolean;
+    pending?: number;
+    deferred?: boolean;
+    error?: string;
+    backoff?: { attempts: number; state: string; nextAttemptAt: string };
+  }[];
+  caughtUp?: boolean;
+  pending?: number;
 };
 
 const inFlightReplications = new Map<string, Promise<PartitionReplicationResult>>();
 
-/** Tails changes from the current writer to every other configured node. */
+export type ReplicatePartitionOptions = {
+  trigger?: string;
+  force?: boolean;
+  maxBatches?: number;
+  /** Internal failover drain while placement is claimed as fencing. */
+  allowFenced?: boolean;
+};
+
+/** Tails eligible changes from the current writer to configured standby targets. */
 export function replicatePartition(
   partitionKey: string,
+  options: ReplicatePartitionOptions = {},
 ): Promise<PartitionReplicationResult> {
   const existing = inFlightReplications.get(partitionKey);
-  if (existing) return existing;
-  const promise = replicatePartitionInner(partitionKey).finally(() => {
+  if (existing && !options.force) return existing;
+  const promise = replicatePartitionInner(partitionKey, options).finally(() => {
     inFlightReplications.delete(partitionKey);
   });
   inFlightReplications.set(partitionKey, promise);
@@ -141,9 +541,11 @@ export function replicatePartition(
 
 async function replicatePartitionInner(
   partitionKey: string,
+  options: ReplicatePartitionOptions,
 ): Promise<PartitionReplicationResult> {
   const ctx = await getAppMeshContext();
-  const [placement] = await ctx.control
+  const control = getDb();
+  const [placement] = await control
     .select()
     .from(databasePlacements)
     .where(eq(databasePlacements.partitionKey, partitionKey))
@@ -151,136 +553,198 @@ async function replicatePartitionInner(
   if (!placement || !placement.writerNodeId) {
     throw new Error(`replication_unknown_partition:${partitionKey}`);
   }
-  if (placement.migrationState !== "steady") {
+  if (
+    placement.migrationState !== "steady" &&
+    !(options.allowFenced && placement.migrationState === "fencing")
+  ) {
     return {
       partitionKey,
       writerNodeId: placement.writerNodeId,
       epoch: Number(placement.ownershipEpoch),
       targets: [],
+      caughtUp: false,
+      pending: 0,
     };
   }
   const writer = ctx.adapters.get(placement.writerNodeId);
   if (!writer) throw new Error(`replication_unknown_writer:${placement.writerNodeId}`);
   const epoch = Number(placement.ownershipEpoch);
+
+  const candidateTargets = [...ctx.adapters.keys()].filter((id) => id !== writer.id);
+  const policies = await loadTargetPolicies(control, candidateTargets);
   const targets: PartitionReplicationResult["targets"] = [];
+  let allRequiredCaughtUp = true;
+  let anyRequired = false;
+  let maxPending = 0;
+  let minAckChangeId = Number.MAX_SAFE_INTEGER;
+  const ackByTarget = new Map<string, number>();
+
   for (const [targetNodeId, target] of ctx.adapters) {
     if (targetNodeId === writer.id) continue;
+    const policy = policies.get(targetNodeId);
+    if (!policy || !policy.enabled || policy.mode !== MODE_ROW_STANDBY) continue;
+    if (policy.required) anyRequired = true;
+    if (!options.force && (await scheduleDeferred(control, partitionKey, targetNodeId))) {
+      targets.push({
+        targetNodeId,
+        applied: 0,
+        cursor: -1,
+        deferred: true,
+        error: "backoff_active",
+      });
+      if (policy.required) allRequiredCaughtUp = false;
+      continue;
+    }
     try {
-      // Reset the cursor whenever the authoritative writer or epoch changes;
-      // only changes stamped with the current epoch are authoritative.
-      const [state] = await ctx.control
-        .select()
-        .from(partitionReplicationState)
-        .where(
-          and(
-            eq(partitionReplicationState.partitionKey, partitionKey),
-            eq(partitionReplicationState.targetNodeId, targetNodeId),
-          ),
-        )
-        .limit(1);
-      let cursor = 0;
-      if (
-        state &&
-        state.writerNodeId === writer.id &&
-        Number(state.writerEpoch) === epoch
-      ) {
-        cursor = Number(state.lastChangeId);
+      // Reset cursor whenever the authoritative writer or epoch changes.
+      let checkpoint = await readTargetCheckpoint(target, partitionKey, writer.id);
+      let cursor =
+        checkpoint && checkpoint.sourceEpoch === epoch ? checkpoint.lastChangeId : 0;
+      let appliedTotal = 0;
+      const maxBatches = Math.max(1, Math.min(50, options.maxBatches ?? 10));
+      for (let batchNo = 0; batchNo < maxBatches; batchNo += 1) {
+        const changes = await readEligibleChanges(
+          writer,
+          partitionKey,
+          epoch,
+          cursor,
+          500,
+        );
+        if (changes.length === 0) break;
+        const result = await applyReplicationChanges(target, changes, {
+          partitionKey,
+          sourceNodeId: writer.id,
+          sourceEpoch: epoch,
+          lockKey: partitionKey,
+        });
+        appliedTotal += result.applied;
+        cursor = Math.max(cursor, result.checkpoint);
+        if (result.staleBatch && changes.every((c) => c.id <= cursor)) break;
+        if (changes.length < 500) break;
       }
-      const changes = await writer.sql<
-        {
-          id: string;
-          table_name: string;
-          op: string;
-          row_data: Record<string, unknown> | null;
-          old_data: Record<string, unknown> | null;
-        }[]
-      >`
-        select id::text as id, table_name, op, row_data, old_data
-        from replication_changes
-        where partition_key = ${partitionKey}
-          and epoch = ${epoch}::bigint
-          and id > ${cursor}::bigint
-        order by replication_changes.id asc
-        limit 500
-      `;
-      const applied = await applyReplicationChanges(
-        target,
-        changes.map((c) => ({
-          id: Number(c.id),
-          tableName: c.table_name,
-          op: c.op,
-          rowData: c.row_data,
-          oldData: c.old_data,
-        })),
-        partitionKey,
-      );
-      const nextCursor =
-        changes.length > 0 ? Number(changes[changes.length - 1]!.id) : cursor;
-      if (state) {
-        await ctx.control
-          .update(partitionReplicationState)
-          .set({
+      checkpoint = await readTargetCheckpoint(target, partitionKey, writer.id);
+      cursor =
+        checkpoint && checkpoint.sourceEpoch === epoch ? checkpoint.lastChangeId : cursor;
+      const stats = await pendingChangeStats(writer, partitionKey, epoch, cursor);
+      const targetCaughtUp = stats.totalPending === 0;
+      maxPending = Math.max(maxPending, stats.eligiblePending);
+      if (!targetCaughtUp) allRequiredCaughtUp = false;
+      if (policy.required) {
+        minAckChangeId = Math.min(minAckChangeId, cursor);
+        ackByTarget.set(targetNodeId, cursor);
+      }
+      await recordTargetSuccess(control, partitionKey, targetNodeId);
+      await control
+        .insert(partitionReplicationState)
+        .values({
+          partitionKey,
+          targetNodeId,
+          writerNodeId: writer.id,
+          writerEpoch: epoch,
+          lastChangeId: cursor,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: [
+            partitionReplicationState.partitionKey,
+            partitionReplicationState.targetNodeId,
+          ],
+          set: {
             writerNodeId: writer.id,
             writerEpoch: epoch,
-            lastChangeId: nextCursor,
+            lastChangeId: cursor,
             updatedAt: new Date(),
-          })
-          .where(
-            and(
-              eq(partitionReplicationState.partitionKey, partitionKey),
-              eq(partitionReplicationState.targetNodeId, targetNodeId),
-            ),
-          );
-      } else {
-        await ctx.control
-          .insert(partitionReplicationState)
-          .values({
-            partitionKey,
-            targetNodeId,
-            writerNodeId: writer.id,
-            writerEpoch: epoch,
-            lastChangeId: nextCursor,
-          })
-          .onConflictDoUpdate({
-            target: [
-              partitionReplicationState.partitionKey,
-              partitionReplicationState.targetNodeId,
-            ],
-            set: {
-              writerNodeId: writer.id,
-              writerEpoch: epoch,
-              lastChangeId: nextCursor,
-              updatedAt: new Date(),
-            },
-          });
-      }
-      if (changes.length > 0) {
-        await ctx.control
-          .update(databasePlacements)
-          .set({
-            replicationState: "caught_up",
-            lastCheckpointAt: new Date(),
-            updatedAt: new Date(),
-          })
-          .where(
-            and(
-              eq(databasePlacements.partitionKey, partitionKey),
-              eq(databasePlacements.writerNodeId, writer.id),
-              eq(databasePlacements.ownershipEpoch, epoch),
-            ),
-          );
-      }
-      targets.push({ targetNodeId, applied, cursor: nextCursor });
+          },
+        })
+        .catch(() => undefined);
+      targets.push({
+        targetNodeId,
+        applied: appliedTotal,
+        cursor,
+        caughtUp: targetCaughtUp,
+        pending: stats.eligiblePending,
+      });
     } catch (error) {
       const message =
-        error instanceof Error ? error.message.slice(0, 240) : String(error);
-      targets.push({ targetNodeId, applied: 0, cursor: -1, error: message });
+        error instanceof Error ? error.message.slice(0, 300) : String(error);
+      const backoff = await recordTargetFailure(
+        control,
+        partitionKey,
+        targetNodeId,
+        message,
+      );
+      targets.push({
+        targetNodeId,
+        applied: 0,
+        cursor: -1,
+        error: message,
+        backoff: {
+          attempts: backoff.attempts,
+          state: backoff.state,
+          nextAttemptAt: backoff.nextAttemptAt.toISOString(),
+        },
+      });
+      if (policy.required) allRequiredCaughtUp = false;
     }
   }
-  if (targets.some((t) => t.error)) {
-    await ctx.control
+
+  // Backlog-aware caught-up status: never claim caught_up while any visible
+  // or uncommitted change row for this partition/epoch remains ahead of the
+  // required targets' durable checkpoints.
+  const writerStats = await pendingChangeStats(
+    writer,
+    partitionKey,
+    epoch,
+    minAckChangeId === Number.MAX_SAFE_INTEGER ? 0 : minAckChangeId,
+  );
+  const caughtUp =
+    anyRequired &&
+    allRequiredCaughtUp &&
+    writerStats.totalPending === 0 &&
+    !targets.some((t) => t.error);
+
+  if (caughtUp) {
+    await control
       .update(databasePlacements)
-      .set({ replicationState: "failed", updatedAt: new Date() })
+      .set({
+        replicationState: "caught_up",
+        lastCheckpointAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(databasePlacements.partitionKey, partitionKey),
+          eq(databasePlacements.writerNodeId, writer.id),
+          eq(databasePlacements.ownershipEpoch, epoch),
+        ),
+      )
+      .catch(() => undefined);
+    // Acknowledge durable work only after every required target has durably
+    // advanced at or beyond the work row's last change id. Work rows are
+    // per committed transaction, so delete only fully acknowledged ones.
+    try {
+      const ack = minAckChangeId === Number.MAX_SAFE_INTEGER ? 0 : minAckChangeId;
+      if (ack > 0) {
+        await writer.sql`
+          delete from replication_work
+           where partition_key = ${partitionKey}
+             and last_change_id <= ${ack}::bigint
+        `;
+      }
+    } catch {
+      // Work table may not exist on very old node; ignore.
+    }
+  } else if (
+    targets.some((t) => t.error) ||
+    maxPending > 0 ||
+    writerStats.totalPending > 0
+  ) {
+    await control
+      .update(databasePlacements)
+      .set({
+        replicationState: targets.some((t) => t.error) ? "failed" : "streaming",
+        updatedAt: new Date(),
+      })
       .where(
         and(
           eq(databasePlacements.partitionKey, partitionKey),
@@ -290,7 +754,15 @@ async function replicatePartitionInner(
       )
       .catch(() => undefined);
   }
-  return { partitionKey, writerNodeId: writer.id, epoch, targets };
+
+  return {
+    partitionKey,
+    writerNodeId: writer.id,
+    epoch,
+    targets,
+    caughtUp,
+    pending: Math.max(maxPending, writerStats.eligiblePending),
+  };
 }
 
 export async function replicateAllPartitions(): Promise<PartitionReplicationResult[]> {
@@ -316,6 +788,7 @@ export async function replicateAllPartitions(): Promise<PartitionReplicationResu
             error: error instanceof Error ? error.message : String(error),
           },
         ],
+        caughtUp: false,
       });
     }
   }
@@ -323,28 +796,309 @@ export async function replicateAllPartitions(): Promise<PartitionReplicationResu
 }
 
 /**
- * Promotes the best standby when the source writer is unavailable. This is a
- * fenced failover through the control DB placement CAS and target node fence.
+ * B74 durable recovery sweep. Reads durable work rows on writers (bounded) and
+ * due backoff schedules; does not poll when there is no work. Designed for the
+ * daily maintenance cron or an operator CLI, not a tight in-process timer.
+ */
+export async function sweepReplicationWork(limit = 100): Promise<{
+  partitions: string[];
+  results: PartitionReplicationResult[];
+}> {
+  if (!meshAppRoutingEnabled()) return { partitions: [], results: [] };
+  const control = getDb();
+  const ctx = await getAppMeshContext();
+  const partitions = new Set<string>();
+  for (const adapter of ctx.adapters.values()) {
+    try {
+      const rows = await adapter.sql<{ partition_key: string }[]>`
+        select partition_key from replication_work
+         group by partition_key order by min(updated_at) asc limit ${limit}
+      `;
+      for (const row of rows) partitions.add(row.partition_key);
+    } catch {
+      // Unreachable node: its work rows remain durable for the next sweep.
+    }
+  }
+  try {
+    const due = await control
+      .select({ partitionKey: replicationSchedule.partitionKey })
+      .from(replicationSchedule)
+      .where(
+        and(
+          inArray(replicationSchedule.state, ["backoff", "paused"]),
+          sql`${replicationSchedule.nextAttemptAt} <= now()`,
+        ),
+      )
+      .limit(limit);
+    for (const row of due) partitions.add(row.partitionKey);
+  } catch {
+    // Ignore missing schedule table.
+  }
+  const results: PartitionReplicationResult[] = [];
+  for (const partitionKey of [...partitions].slice(0, limit)) {
+    try {
+      results.push(
+        await replicatePartition(partitionKey, { trigger: "sweep", maxBatches: 20 }),
+      );
+    } catch (error) {
+      results.push({
+        partitionKey,
+        writerNodeId: "unknown",
+        epoch: 0,
+        targets: [
+          {
+            targetNodeId: "sweep",
+            applied: 0,
+            cursor: -1,
+            error: error instanceof Error ? error.message : String(error),
+          },
+        ],
+        caughtUp: false,
+      });
+    }
+  }
+  return { partitions: [...partitions], results };
+}
+
+/**
+ * B75 safe log retention. Deletes only change rows acknowledged by EVERY
+ * required recovery target and only for finished transactions (xid below the
+ * writer snapshot xmin). If any required target lacks a matching checkpoint,
+ * nothing is pruned for that partition.
+ */
+export async function pruneReplicationLog(
+  input: {
+    partitionKey?: string;
+    /** Force deletion even if no required targets are configured (tests only). */
+    dryRun?: boolean;
+  } = {},
+): Promise<{
+  pruned: { partitionKey: string; deleted: number }[];
+  skipped: { partitionKey: string; reason: string }[];
+}> {
+  if (!meshAppRoutingEnabled()) return { pruned: [], skipped: [] };
+  const control = getDb();
+  const ctx = await getAppMeshContext();
+  const placements = await control
+    .select()
+    .from(databasePlacements)
+    .where(
+      input.partitionKey
+        ? eq(databasePlacements.partitionKey, input.partitionKey)
+        : sql`true`,
+    );
+  const pruned: { partitionKey: string; deleted: number }[] = [];
+  const skipped: { partitionKey: string; reason: string }[] = [];
+  for (const placement of placements) {
+    if (!placement.writerNodeId || placement.migrationState !== "steady") {
+      skipped.push({ partitionKey: placement.partitionKey, reason: "not_steady" });
+      continue;
+    }
+    const writer = ctx.adapters.get(placement.writerNodeId);
+    if (!writer) {
+      skipped.push({
+        partitionKey: placement.partitionKey,
+        reason: "writer_unavailable",
+      });
+      continue;
+    }
+    const epoch = Number(placement.ownershipEpoch);
+    const candidateTargets = [...ctx.adapters.keys()].filter((id) => id !== writer.id);
+    const policies = await loadTargetPolicies(control, candidateTargets);
+    const required = [...policies.values()].filter(
+      (p) => p.enabled && p.required && p.mode === MODE_ROW_STANDBY,
+    );
+    if (required.length === 0) {
+      skipped.push({
+        partitionKey: placement.partitionKey,
+        reason: "no_required_target",
+      });
+      continue;
+    }
+    let minAck: number | null = null;
+    let missing = false;
+    for (const policy of required) {
+      const target = ctx.adapters.get(policy.nodeId);
+      if (!target) {
+        missing = true;
+        break;
+      }
+      try {
+        const checkpoint = await readTargetCheckpoint(
+          target,
+          placement.partitionKey,
+          writer.id,
+        );
+        if (!checkpoint || checkpoint.sourceEpoch < epoch) {
+          missing = true;
+          break;
+        }
+        minAck =
+          minAck === null
+            ? checkpoint.lastChangeId
+            : Math.min(minAck, checkpoint.lastChangeId);
+      } catch {
+        missing = true;
+        break;
+      }
+    }
+    if (missing || minAck === null || minAck <= 0) {
+      skipped.push({
+        partitionKey: placement.partitionKey,
+        reason: "targets_not_acknowledged",
+      });
+      continue;
+    }
+    if (input.dryRun) {
+      pruned.push({ partitionKey: placement.partitionKey, deleted: 0 });
+      continue;
+    }
+    try {
+      const deleted = await writer.sql<{ id: string }[]>`
+        with snap as (select pg_snapshot_xmin(pg_current_snapshot()) as xmin)
+        delete from replication_changes rc
+         using snap
+         where rc.partition_key = ${placement.partitionKey}
+           and rc.id <= ${minAck}::bigint
+           and (
+             rc.epoch < ${epoch}::bigint
+             or (rc.epoch = ${epoch}::bigint and rc.id <= ${minAck}::bigint)
+           )
+           and (rc.xact_id is null or rc.xact_id < snap.xmin)
+        returning rc.id::text as id
+      `;
+      pruned.push({ partitionKey: placement.partitionKey, deleted: deleted.length });
+    } catch (error) {
+      skipped.push({
+        partitionKey: placement.partitionKey,
+        reason: error instanceof Error ? error.message.slice(0, 160) : "prune_failed",
+      });
+    }
+  }
+  return { pruned, skipped };
+}
+
+async function findMatchIdForPartition(
+  adapter: DatabaseNodeAdapter,
+  partitionKey: string,
+  hashFn: (conversationId: string) => string,
+): Promise<string> {
+  const rows = await adapter.sql<{ id: string }[]>`
+    select id::text as id from matches
+  `;
+  for (const row of rows) {
+    if (hashFn(row.id) === partitionKey) return row.id;
+  }
+  throw new Error(`replication_partition_match_missing:${partitionKey}`);
+}
+
+/**
+ * B76/B77 baseline establishment. Copies ONLY the partition into the target,
+ * verifies it, records a verified baseline and checkpoint, and leaves the
+ * current writer unchanged. Safe failover requires this baseline.
+ */
+export async function establishReplicationBaseline(input: {
+  partitionKey: string;
+  targetNodeId?: string;
+  sourceEpoch?: number;
+}): Promise<{
+  partitionKey: string;
+  sourceNodeId: string;
+  targetNodeId: string;
+  transferId: string;
+  rows: number;
+  checksums: number;
+  maxChangeId: number;
+}> {
+  const ctx = await getAppMeshContext();
+  const control = getDb();
+  const { DatabaseMesh } = await import("./mesh");
+  const [placement] = await control
+    .select()
+    .from(databasePlacements)
+    .where(eq(databasePlacements.partitionKey, input.partitionKey))
+    .limit(1);
+  if (!placement || !placement.writerNodeId) {
+    throw new Error(`baseline_unknown_partition:${input.partitionKey}`);
+  }
+  if (placement.migrationState !== "steady") {
+    throw new Error(`baseline_partition_not_steady:${placement.migrationState}`);
+  }
+  const source = ctx.adapters.get(placement.writerNodeId);
+  if (!source) throw new Error(`baseline_unknown_writer:${placement.writerNodeId}`);
+  const targetNodeId =
+    input.targetNodeId ?? [...ctx.adapters.keys()].find((id) => id !== source.id) ?? null;
+  if (!targetNodeId || targetNodeId === source.id) {
+    throw new Error("baseline_no_target_node");
+  }
+  const target = ctx.adapters.get(targetNodeId);
+  if (!target) throw new Error(`baseline_unknown_target:${targetNodeId}`);
+  const matchId = await findMatchIdForPartition(
+    source,
+    input.partitionKey,
+    DatabaseMesh.partitionForConversation,
+  );
+  const snapshot = await stagePartitionSnapshot({
+    source,
+    target,
+    partitionKey: input.partitionKey,
+    sourceEpoch: input.sourceEpoch ?? Number(placement.ownershipEpoch),
+    matchId,
+  });
+  const checksums = await verifyStagedPartition(target, snapshot);
+  const imported = await promoteStagedPartition({
+    target,
+    snapshot,
+    recordBaselineFromNodeId: source.id,
+  });
+  await cleanupPartitionStaging(target, input.partitionKey);
+  return {
+    partitionKey: input.partitionKey,
+    sourceNodeId: source.id,
+    targetNodeId,
+    transferId: snapshot.transferId,
+    rows: imported.rows,
+    checksums,
+    maxChangeId: snapshot.maxChangeId,
+  };
+}
+
+/**
+ * B76/B77/B79 safe fenced failover for an unavailable source.
  *
- * Safety: writes are paused before promotion and the new epoch is strictly
- * greater than every recorded epoch. Callers must only use this after confirming
- * the source cannot accept writes (permanently lost / credentials revoked /
- * connection permanently refused). If the source is reachable, use the normal
- * verified transfer instead. Asynchronous replication means the measured RPO is
- * bounded by the last replicated change; it is never claimed to be zero loss.
+ * Readiness gates (all required before promotion):
+ * - target registered healthy/warning, reachable (ping)
+ * - schema compatible (required tables and migration-0019 replication tables)
+ * - target DB capacity below configured bound
+ * - verified baseline snapshot exists on the target from the current source
+ * - target durable replication checkpoint exists for the current writer/epoch
+ * - recovery-point bound: time since last applied checkpoint <= RPO bound
+ *   unless the operator explicitly sets allowDataLoss
+ * - exclusive writer authority: placement CAS to fencing pauses writes first;
+ *   source is fenced when reachable, otherwise failover waits out the bounded
+ *   authority lease + clock skew + in-flight transaction grace before writing
+ *   the target fence and switching the placement CAS.
+ *
+ * Asynchronous replication can still lose acknowledged writes after the last
+ * replicated change. The measured bound is returned; zero loss is never
+ * claimed.
  */
 export async function failoverUnavailablePartition(input: {
   partitionKey: string;
   toNodeId?: string;
   actor: string;
   reason: string;
-  /** Force a last replication attempt before promotion (default true). */
   drain?: boolean;
+  allowDataLoss?: boolean;
+  maxAcceptableRpoMs?: number;
 }): Promise<{
   placement: { writerNodeId: string; ownershipEpoch: number };
   transferId: string;
   drained: boolean;
   rpoBoundMs: number;
+  sourceFenced: boolean;
+  baselineVerified: boolean;
+  readiness: Record<string, unknown>;
 }> {
   const ctx = await getAppMeshContext();
   const control = getDb();
@@ -359,33 +1113,19 @@ export async function failoverUnavailablePartition(input: {
   if (placement.migrationState !== "steady") {
     throw new Error(`failover_partition_not_steady:${placement.migrationState}`);
   }
-  let drained = false;
-  const startedAt = Date.now();
-  if (input.drain !== false) {
-    try {
-      const drainedResult = await replicatePartition(input.partitionKey);
-      drained = !drainedResult.targets.some((t) => t.error);
-    } catch {
-      drained = false;
-    }
-  }
   const sourceId = placement.writerNodeId;
   const targetId =
-    input.toNodeId ?? ctx.nodes.find((node) => node.id !== sourceId)?.id ?? null;
-  if (!targetId || targetId === sourceId) {
-    throw new Error("failover_no_standby_node");
-  }
+    input.toNodeId ?? [...ctx.adapters.keys()].find((id) => id !== sourceId) ?? null;
+  if (!targetId || targetId === sourceId) throw new Error("failover_no_standby_node");
   const target = ctx.adapters.get(targetId);
   if (!target) throw new Error(`failover_unknown_target:${targetId}`);
-  // The new epoch must exceed every fence recorded on the target (a previous
-  // transfer can post-fence a former writer with a higher epoch than the
-  // placement's ownershipEpoch) and any readable source fence.
-  const targetFence = await target.readFenceEpoch(input.partitionKey).catch(() => null);
-  const sourceAdapter = ctx.adapters.get(sourceId);
-  const sourceFence =
-    sourceAdapter && drained
-      ? await sourceAdapter.readFenceEpoch(input.partitionKey).catch(() => null)
-      : null;
+  const source = ctx.adapters.get(sourceId);
+
+  // Pre-compute the epoch strictly above every reachable fence/placement.
+  const targetFence = await target.readFenceEpoch(input.partitionKey);
+  const sourceFence = source
+    ? await source.readFenceEpoch(input.partitionKey).catch(() => null)
+    : null;
   const newEpoch =
     Math.max(
       Number(placement.ownershipEpoch),
@@ -393,26 +1133,23 @@ export async function failoverUnavailablePartition(input: {
       targetFence ?? 0,
       sourceFence ?? 0,
     ) + 1;
-  // Fence target first, then CAS the placement from source to target. If the
-  // CAS loses, the target is fenced at a future epoch and is never routed to.
-  await target.setFenceEpoch(input.partitionKey, newEpoch, `${input.actor}:failover`);
-  const updated = await control
+  const newToken = randomUUID();
+  const claimVersion = placement.version + 1;
+
+  // 1. Pause writes via exclusive placement CAS. Only one failover/transfer can
+  //    claim this steady version; all application writers now see paused.
+  const claimed = await control
     .update(databasePlacements)
     .set({
-      writerNodeId: targetId,
-      canonicalNodeId: targetId,
-      ownershipEpoch: newEpoch,
-      routeEpoch: newEpoch,
-      migrationState: "steady",
-      replicationState: "caught_up",
-      migrationTargetNodeId: null,
-      lastValidatedAt: new Date(),
-      lastCheckpointAt: new Date(),
+      migrationState: "fencing",
+      replicationState: "pending",
       fencedAt: new Date(),
-      fencingToken: crypto.randomUUID(),
-      version: placement.version + 1,
+      routeEpoch: newEpoch,
+      fencingToken: newToken,
+      authorityValidUntil: null,
+      version: claimVersion,
       updatedAt: new Date(),
-      notes: `Unavailable-source failover ${sourceId} -> ${targetId} at epoch ${newEpoch}: ${input.reason}`,
+      notes: `Failover claimed ${sourceId} -> ${targetId} at epoch ${newEpoch}: ${input.reason}`,
     })
     .where(
       and(
@@ -423,91 +1160,343 @@ export async function failoverUnavailablePartition(input: {
       ),
     )
     .returning({ id: databasePlacements.id });
-  if (updated.length === 0) throw new Error("failover_placement_cas_failed");
-  const [transfer] = await control
-    .insert(partitionTransfers)
-    .values({
-      partitionKey: input.partitionKey,
-      fromNodeId: sourceId,
-      toNodeId: targetId,
-      fromEpoch: Number(placement.ownershipEpoch),
-      toEpoch: newEpoch,
-      state: "completed",
-      cutoverAt: new Date(),
-      completedAt: new Date(),
-      details: {
-        forced: true,
-        reason: input.reason,
-        drained,
-        rpoBoundMs: placement.lastCheckpointAt
-          ? startedAt - new Date(placement.lastCheckpointAt).getTime()
-          : -1,
-      },
-    })
-    .returning({ id: partitionTransfers.id });
-  return {
-    placement: { writerNodeId: targetId, ownershipEpoch: newEpoch },
-    transferId: transfer?.id ?? "",
-    drained,
-    rpoBoundMs: placement.lastCheckpointAt
-      ? startedAt - new Date(placement.lastCheckpointAt).getTime()
-      : -1,
+  if (claimed.length === 0) throw new Error("failover_placement_cas_failed");
+
+  let step = "drain";
+  let transferId = "";
+  const startedAt = Date.now();
+  const failed = async (message: string) => {
+    await control
+      .update(databasePlacements)
+      .set({
+        migrationState: "rollback",
+        replicationState: "failed",
+        updatedAt: new Date(),
+        notes: `Failover failed at ${step}: ${message.slice(0, 200)}`,
+      })
+      .where(
+        and(
+          eq(databasePlacements.partitionKey, input.partitionKey),
+          eq(databasePlacements.version, claimVersion),
+        ),
+      )
+      .catch(() => undefined);
+    if (transferId) {
+      await control
+        .update(partitionTransfers)
+        .set({ state: "failed", failedStep: step, lastError: message.slice(0, 500) })
+        .where(eq(partitionTransfers.id, transferId))
+        .catch(() => undefined);
+    }
+    return new Error(`failover_failed:${step}:${message}`);
   };
-}
 
-const globalForReplicator = globalThis as unknown as {
-  __cwmMeshReplicatorTimer?: ReturnType<typeof setInterval>;
-  __cwmMeshReplicatorRunning?: boolean;
-};
+  try {
+    // Create the durable transfer audit row early so failures are recorded.
+    const [transfer] = await control
+      .insert(partitionTransfers)
+      .values({
+        partitionKey: input.partitionKey,
+        fromNodeId: sourceId,
+        toNodeId: targetId,
+        fromEpoch: Number(placement.ownershipEpoch),
+        toEpoch: newEpoch,
+        state: "preparing",
+        details: { forced: true, reason: input.reason, claimedAtEpoch: newEpoch },
+      })
+      .returning({ id: partitionTransfers.id });
+    transferId = transfer?.id ?? "";
 
-/** Starts the background tail loop (default every 5s; no overlap). */
-export function startMeshReplicator(intervalMs?: number): void {
-  if (!meshAppRoutingEnabled()) return;
-  if (globalForReplicator.__cwmMeshReplicatorTimer) return;
-  const every = Math.max(
-    1000,
-    (intervalMs ?? Number(process.env.CHATMESH_REPLICATE_INTERVAL_MS ?? 5000)) || 5000,
-  );
-  const tick = async () => {
-    if (globalForReplicator.__cwmMeshReplicatorRunning) return;
-    globalForReplicator.__cwmMeshReplicatorRunning = true;
-    try {
-      const results = await replicateAllPartitions();
-      const failed = results.flatMap((r) =>
-        r.targets
-          .filter((t) => t.error)
-          .map((t) => ({ partitionKey: r.partitionKey, ...t })),
+    // 2. Last drain attempt while writes are paused; source may be unreachable.
+    let drained = false;
+    if (input.drain !== false && source) {
+      try {
+        const drainedResult = await replicatePartition(input.partitionKey, {
+          force: true,
+          allowFenced: true,
+        });
+        drained = drainedResult.targets.every((t) => !t.error);
+      } catch {
+        drained = false;
+      }
+    }
+
+    // 3. Enforceable fencing of the old writer. When reachable, bumping the
+    //    source fence waits for in-flight transactions (FOR SHARE) and rejects
+    //    all old-epoch/old-token writes. When unreachable, wait out the bounded
+    //    authority lease + clock skew + in-flight grace instead.
+    step = "fence_source";
+    let sourceFenced = false;
+    if (source) {
+      try {
+        // Post-fence the old source strictly above the promoted epoch with a
+        // different token, so even a stale instance holding the new placement
+        // epoch/token can never write to the old writer.
+        await source.setFenceEpoch(
+          input.partitionKey,
+          newEpoch + 1,
+          `${input.actor}:failover_source_fence`,
+          { fencingToken: randomUUID() },
+        );
+        sourceFenced = true;
+      } catch {
+        sourceFenced = false;
+      }
+    }
+    if (!sourceFenced) {
+      const skewMs = Math.max(
+        0,
+        Number(process.env.CHATMESH_FAILOVER_CLOCK_SKEW_MS ?? 2_000) || 2_000,
       );
-      if (failed.length > 0) {
-        console.error(
-          "[chatmesh-replication] tick_failed",
-          JSON.stringify(failed).slice(0, 500),
+      const graceMs = Math.max(
+        0,
+        Number(process.env.CHATMESH_FAILOVER_INFLIGHT_GRACE_MS ?? 5_000) || 5_000,
+      );
+      const oldValidUntil = placement.authorityValidUntil
+        ? new Date(placement.authorityValidUntil).getTime()
+        : 0;
+      // Without a bounded authority lease on the old placement we cannot
+      // prove the old writer stops accepting writes. Fail closed (writes stay
+      // paused) instead of promoting on unreachability alone.
+      if (!placement.authorityValidUntil) {
+        throw new Error(
+          "source_authority_unbounded:cannot fence unreachable source without authority lease",
         );
       }
-    } catch (error) {
-      console.error("[chatmesh-replication] tick_error", String(error).slice(0, 300));
-    } finally {
-      globalForReplicator.__cwmMeshReplicatorRunning = false;
+      const waitUntil = oldValidUntil + skewMs + graceMs;
+      const waitMs = waitUntil - Date.now();
+      if (waitMs > 120_000) {
+        throw new Error(`source_authority_wait_too_long:${waitMs}ms`);
+      }
+      if (waitMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
     }
-  };
-  const timer = setInterval(() => void tick(), every);
-  timer.unref?.();
-  globalForReplicator.__cwmMeshReplicatorTimer = timer;
-  void tick();
+
+    // 4. Readiness gates on the target.
+    step = "verify_target_health";
+    const pingOk = await target.ping().catch(() => false);
+    if (!pingOk) throw new Error("target_unreachable");
+    const [targetRegistry] = await control
+      .select({ state: providerNodes.state, ownerApproved: providerNodes.ownerApproved })
+      .from(providerNodes)
+      .where(eq(providerNodes.id, targetId))
+      .limit(1);
+    if (!targetRegistry || !targetRegistry.ownerApproved) {
+      throw new Error("target_not_registered_or_unapproved");
+    }
+    if (!["healthy", "warning"].includes(targetRegistry.state)) {
+      throw new Error(`target_not_healthy:${targetRegistry.state}`);
+    }
+
+    step = "verify_schema";
+    const schemaRows = await target.sql<{ table_name: string }[]>`
+      select table_name from information_schema.tables
+       where table_schema = 'public'
+         and table_name in (
+           'matches','messages','message_events','conversation_streams',
+           'conversation_inbox','outbox_events','message_hides','deletion_jobs',
+           'attachment_intents','mutes','blocks','users',
+           'replication_baselines','replication_target_checkpoints'
+         )
+    `;
+    const expectedTables = [
+      "matches",
+      "messages",
+      "message_events",
+      "conversation_streams",
+      "conversation_inbox",
+      "outbox_events",
+      "message_hides",
+      "deletion_jobs",
+      "attachment_intents",
+      "mutes",
+      "blocks",
+      "users",
+      "replication_baselines",
+      "replication_target_checkpoints",
+    ];
+    const present = new Set(schemaRows.map((r) => r.table_name));
+    const missingTables = expectedTables.filter((table) => !present.has(table));
+    if (missingTables.length > 0) {
+      throw new Error(`schema_incompatible:missing=${missingTables.join(",")}`);
+    }
+
+    step = "verify_capacity";
+    const capacityRows = await target.sql<{ bytes: string }[]>`
+      select pg_database_size(current_database())::text as bytes
+    `;
+    const dbBytes = Number(capacityRows[0]?.bytes ?? 0);
+    const maxBytes = Math.max(
+      1024 * 1024,
+      Number(process.env.CHATMESH_FAILOVER_MAX_DB_BYTES ?? 512 * 1024 * 1024) ||
+        512 * 1024 * 1024,
+    );
+    if (dbBytes > maxBytes) {
+      throw new Error(`target_capacity_exceeded:${dbBytes}>${maxBytes}`);
+    }
+
+    step = "verify_baseline";
+    const baselineRows = await target.sql<
+      { baseline_epoch: string; verified: boolean; tables: number }[]
+    >`
+      select baseline_epoch::text as baseline_epoch, verified, tables
+        from replication_baselines
+       where partition_key = ${input.partitionKey}
+         and source_node_id = ${sourceId}::uuid
+    `;
+    const baseline = baselineRows[0];
+    if (!baseline || !baseline.verified) {
+      throw new Error("baseline_snapshot_missing_or_unverified");
+    }
+
+    step = "verify_checkpoint";
+    const checkpoint = await readTargetCheckpoint(target, input.partitionKey, sourceId);
+    if (!checkpoint) throw new Error("replication_checkpoint_missing");
+    if (checkpoint.sourceEpoch < Number(placement.ownershipEpoch)) {
+      throw new Error(
+        `replication_checkpoint_stale_epoch:${checkpoint.sourceEpoch}<${placement.ownershipEpoch}`,
+      );
+    }
+    const [mirrorState] = await control
+      .select()
+      .from(partitionReplicationState)
+      .where(
+        and(
+          eq(partitionReplicationState.partitionKey, input.partitionKey),
+          eq(partitionReplicationState.targetNodeId, targetId),
+        ),
+      )
+      .limit(1);
+    if (
+      mirrorState &&
+      mirrorState.writerNodeId === sourceId &&
+      Number(mirrorState.writerEpoch) === Number(placement.ownershipEpoch) &&
+      Number(mirrorState.lastChangeId) > checkpoint.lastChangeId
+    ) {
+      throw new Error(
+        `target_checkpoint_behind_control:${checkpoint.lastChangeId}<${mirrorState.lastChangeId}`,
+      );
+    }
+    const rpoBoundMs = Math.max(0, startedAt - checkpoint.updatedAt.getTime());
+    const maxAcceptableRpoMs = Math.max(
+      0,
+      input.maxAcceptableRpoMs ??
+        Number(process.env.CHATMESH_FAILOVER_MAX_RPO_MS ?? 300_000) ??
+        300_000,
+    );
+    if (!input.allowDataLoss && rpoBoundMs > maxAcceptableRpoMs) {
+      throw new Error(`recovery_point_unsuitable:rpoBoundMs=${rpoBoundMs}`);
+    }
+
+    // 5. Promote target fence at the new epoch with the new token. The fence
+    //    CAS rejects any competing promotion that reaches the target first.
+    step = "promote_target";
+    await target.setFenceEpoch(input.partitionKey, newEpoch, `${input.actor}:failover`, {
+      fencingToken: newToken,
+      authorityValidUntil: null,
+    });
+
+    step = "promote_placement";
+    const authorityLeaseMs = Math.max(
+      1000,
+      Number(process.env.CHATMESH_AUTHORITY_LEASE_MS ?? 15_000) || 15_000,
+    );
+    const updated = await control
+      .update(databasePlacements)
+      .set({
+        writerNodeId: targetId,
+        canonicalNodeId: targetId,
+        ownershipEpoch: newEpoch,
+        routeEpoch: newEpoch,
+        migrationState: "steady",
+        replicationState: "verified",
+        migrationTargetNodeId: null,
+        lastValidatedAt: new Date(),
+        lastCheckpointAt: new Date(),
+        fencedAt: new Date(),
+        fencingToken: newToken,
+        authorityValidUntil: new Date(Date.now() + authorityLeaseMs),
+        authorityHolder: input.actor,
+        failoverEligible: true,
+        version: claimVersion + 1,
+        updatedAt: new Date(),
+        notes: `Unavailable-source failover ${sourceId} -> ${targetId} at epoch ${newEpoch}: ${input.reason}`,
+      })
+      .where(
+        and(
+          eq(databasePlacements.partitionKey, input.partitionKey),
+          eq(databasePlacements.version, claimVersion),
+          eq(databasePlacements.writerNodeId, sourceId),
+          eq(databasePlacements.migrationState, "fencing"),
+        ),
+      )
+      .returning({ id: databasePlacements.id });
+    if (updated.length === 0) throw new Error("failover_placement_cas_failed");
+
+    await control
+      .update(partitionTransfers)
+      .set({
+        state: "completed",
+        cutoverAt: new Date(),
+        completedAt: new Date(),
+        details: {
+          forced: true,
+          reason: input.reason,
+          drained,
+          sourceFenced,
+          rpoBoundMs,
+          newEpoch,
+          baselineVerified: true,
+        },
+      })
+      .where(eq(partitionTransfers.id, transferId));
+
+    return {
+      placement: { writerNodeId: targetId, ownershipEpoch: newEpoch },
+      transferId,
+      drained,
+      rpoBoundMs,
+      sourceFenced,
+      baselineVerified: true,
+      readiness: {
+        pingOk,
+        schema: "compatible",
+        dbBytes,
+        maxBytes,
+        baselineEpoch: Number(baseline.baseline_epoch),
+        baselineTables: baseline.tables,
+        checkpointChangeId: checkpoint.lastChangeId,
+        checkpointAt: checkpoint.updatedAt.toISOString(),
+        rpoBoundMs,
+        maxAcceptableRpoMs,
+        sourceFenced,
+      },
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw await failed(message);
+  }
+}
+
+/** Optional CLI --watch helper only. The app never starts this timer. */
+export function startMeshReplicator(intervalMs?: number): void {
+  if (!meshAppRoutingEnabled()) return;
+  const every = Math.max(1000, intervalMs ?? 5000);
+  console.warn(
+    `[chatmesh-replication] deprecated in-process polling disabled; use CLI --watch (${every}ms) or maintenance sweep`,
+  );
 }
 
 export function stopMeshReplicator(): void {
-  if (globalForReplicator.__cwmMeshReplicatorTimer) {
-    clearInterval(globalForReplicator.__cwmMeshReplicatorTimer);
-    globalForReplicator.__cwmMeshReplicatorTimer = undefined;
-  }
+  // No process-local timer is started by the app.
 }
 
 /** Test seam: waits for a single replication pass. */
 export async function flushReplication(
   partitionKey?: string,
 ): Promise<PartitionReplicationResult> {
-  if (partitionKey) return replicatePartition(partitionKey);
+  if (partitionKey) return replicatePartition(partitionKey, { force: true });
   const results = await replicateAllPartitions();
   if (results.length === 0) {
     return { partitionKey: "none", writerNodeId: "none", epoch: 0, targets: [] };
@@ -515,42 +1504,70 @@ export async function flushReplication(
   return results[0]!;
 }
 
+/**
+ * B75 backlog-aware replication lag: counts actual unapplied committed data
+ * (eligible changes ahead of each target's durable checkpoint), not all
+ * historical change-log rows.
+ */
 export async function replicationLagMs(): Promise<
   {
     partitionKey: string;
-    table: string;
-    partition: string;
+    targetNodeId: string;
     pendingChanges: number;
     oldestChangeAgeMs: number;
+    checkpointAgeMs: number;
   }[]
 > {
   if (!meshAppRoutingEnabled()) return [];
+  const control = getDb();
   const ctx = await getAppMeshContext();
+  const placements = await control.select().from(databasePlacements);
   const out: {
     partitionKey: string;
-    table: string;
-    partition: string;
+    targetNodeId: string;
     pendingChanges: number;
     oldestChangeAgeMs: number;
+    checkpointAgeMs: number;
   }[] = [];
-  for (const [nodeId, adapter] of ctx.adapters) {
-    try {
-      const rows = await adapter.sql<{ count: string; oldest: Date | string | null }[]>`
-        select count(*)::text as count, min(created_at) as oldest from replication_changes
-      `;
-      const count = Number(rows[0]?.count ?? 0);
-      if (count > 0) {
-        const oldest = rows[0]?.oldest ? new Date(rows[0].oldest).getTime() : Date.now();
+  for (const placement of placements) {
+    if (!placement.writerNodeId || placement.migrationState !== "steady") continue;
+    const writer = ctx.adapters.get(placement.writerNodeId);
+    if (!writer) continue;
+    const epoch = Number(placement.ownershipEpoch);
+    const targets = [...ctx.adapters.keys()].filter((id) => id !== writer.id);
+    const policies = await loadTargetPolicies(control, targets);
+    for (const targetId of targets) {
+      const policy = policies.get(targetId);
+      if (!policy || !policy.enabled || policy.mode !== MODE_ROW_STANDBY) continue;
+      const target = ctx.adapters.get(targetId);
+      if (!target) continue;
+      try {
+        const checkpoint = await readTargetCheckpoint(
+          target,
+          placement.partitionKey,
+          writer.id,
+        );
+        const cursor =
+          checkpoint && checkpoint.sourceEpoch === epoch ? checkpoint.lastChangeId : 0;
+        const stats = await pendingChangeStats(
+          writer,
+          placement.partitionKey,
+          epoch,
+          cursor,
+        );
+        if (stats.eligiblePending === 0) continue;
         out.push({
-          partitionKey: "all",
-          table: "replication_changes",
-          partition: nodeId,
-          pendingChanges: count,
-          oldestChangeAgeMs: Date.now() - oldest,
+          partitionKey: placement.partitionKey,
+          targetNodeId: targetId,
+          pendingChanges: stats.eligiblePending,
+          oldestChangeAgeMs: stats.oldestEligibleAgeMs,
+          checkpointAgeMs: checkpoint
+            ? Math.max(0, Date.now() - checkpoint.updatedAt.getTime())
+            : 0,
         });
+      } catch {
+        // Ignore unreachable nodes for lag gauge; they surface as replication errors.
       }
-    } catch {
-      // Ignore unreachable nodes for lag gauge.
     }
   }
   return out;
@@ -558,4 +1575,4 @@ export async function replicationLagMs(): Promise<
 
 // Keep SQL helper imports referenced for migration compatibility.
 void sql;
-void replicationChanges;
+void partitionTransfers;

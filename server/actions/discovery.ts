@@ -361,6 +361,9 @@ export async function blockUser(input: {
           matchId: meshMatchId,
           error: String(error),
         });
+        // Durable retry: global block is already authoritative; propagate the
+        // partition block and conversation cleanup when the node returns.
+        await syncBlockPair(userId, targetId, true, [matchId]).catch(() => undefined);
       }
     } else {
       await syncBlockPair(userId, targetId, true).catch(() => undefined);

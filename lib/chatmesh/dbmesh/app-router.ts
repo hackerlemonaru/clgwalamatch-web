@@ -1,19 +1,30 @@
-import { createHash } from "node:crypto";
-import { and, eq, or, sql } from "drizzle-orm";
+import { createHash, randomUUID } from "node:crypto";
+import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { after } from "next/server";
 import { getDb, type Database } from "@/lib/db";
 import {
+  accountErasureRequests,
   attachmentIntents,
   blocks,
+  databasePlacements,
+  deletionJobs,
+  messageRoutes,
   matches,
+  partitionReconciliationJobs,
   providerNodes,
   users,
 } from "@/lib/db/schema";
-import { ensureConversation, type Tx } from "@/lib/chatmesh/core/chat";
+import {
+  enqueueMatchMediaDeletion,
+  ensureConversation,
+  type Tx,
+} from "@/lib/chatmesh/core/chat";
 import { DatabaseMesh, type Placement } from "./mesh";
 import { DatabaseNodeAdapter } from "./adapters";
 import { withWriterContext } from "./context";
 
-export type MeshRouteErrorCode = "UNAVAILABLE" | "PAUSED" | "NOT_FOUND" | "CONFIG";
+export type MeshRouteErrorCode =
+  "UNAVAILABLE" | "PAUSED" | "NOT_FOUND" | "CONFIG" | "AUTH_REVOKED" | "SAFETY_BLOCKED";
 
 /** Typed routing failure. Never silently falls back to the control DATABASE_URL. */
 export class MeshRouteError extends Error {
@@ -33,7 +44,19 @@ export function meshRouteErrorCode(error: unknown): MeshRouteErrorCode | null {
       : null;
 }
 
-type NodeDef = { id: string; name: string; url: string };
+type NodeDef = {
+  id: string;
+  name: string;
+  url: string;
+  version: number;
+  weight: number;
+  state: string;
+  roles: string[];
+  quotaScope: string | null;
+  permissions: string[] | null;
+  capabilities: string[] | null;
+  placementEligible: boolean;
+};
 type AppMeshContext = {
   mode: "mesh";
   mesh: DatabaseMesh;
@@ -41,15 +64,16 @@ type AppMeshContext = {
   adapters: Map<string, DatabaseNodeAdapter>;
   nodes: NodeDef[];
   initialNodeId: string | null;
+  registryVersion: string;
+  loadedAt: number;
 };
 
 const globalForRouter = globalThis as unknown as {
   __cwmAppMesh?: Promise<AppMeshContext>;
   __cwmAppMeshKey?: string;
+  __cwmEnvKey?: string;
   __cwmProvisioned?: Map<string, { writer: string; epoch: number }>;
   __cwmProvisioning?: Map<string, Promise<void>>;
-  __cwmReplicatorStarted?: boolean;
-  __cwmReplicationTimers?: Map<string, ReturnType<typeof setTimeout>>;
 };
 
 function provisioned(): Map<string, { writer: string; epoch: number }> {
@@ -72,7 +96,15 @@ export function appRoutingMode(): "mesh" | "legacy" {
   return meshAppRoutingEnabled() ? "mesh" : "legacy";
 }
 
-function rawNodeDefsFromEnv(): { defs: Omit<NodeDef, "id">[]; ids: (string | null)[] } {
+const AUTHORITY_LEASE_MS = Math.max(
+  1000,
+  Math.min(60_000, Number(process.env.CHATMESH_AUTHORITY_LEASE_MS ?? 15_000) || 15_000),
+);
+
+function rawNodeDefsFromEnv(): {
+  defs: { name: string; url: string }[];
+  ids: (string | null)[];
+} {
   const json = process.env.CHATMESH_DB_NODES;
   if (json) {
     const parsed = JSON.parse(json) as { id?: string; name?: string; url: string }[];
@@ -83,22 +115,20 @@ function rawNodeDefsFromEnv(): { defs: Omit<NodeDef, "id">[]; ids: (string | nul
       );
     }
     return {
-      defs: parsed.map((n) => ({ name: n.name ?? n.id ?? "node", url: n.url })),
+      defs: parsed.map((n) => ({ name: n.name ?? n.id ?? "node", url: n.url ?? "" })),
       ids: parsed.map((n) => (n.id && n.id !== n.name ? n.id : null)),
     };
   }
-  const defs: Omit<NodeDef, "id">[] = [];
+  const defs: { name: string; url: string }[] = [];
   const ids: (string | null)[] = [];
   for (let i = 1; i <= 4; i += 1) {
     const url = process.env[`CHATMESH_DB_NODE_${i}_URL`];
-    if (!url) continue;
     const name = process.env[`CHATMESH_DB_NODE_${i}_NAME`] ?? `node-${i}`;
-    const id = process.env[`CHATMESH_DB_NODE_${i}_ID`] ?? null;
+    if (!url) continue;
     defs.push({ name, url });
-    ids.push(id);
+    ids.push(process.env[`CHATMESH_DB_NODE_${i}_ID`] ?? null);
   }
   if (defs.length > 0) return { defs, ids };
-  // Default staging topology: registered A2/A3B nodes and their secret-ref URLs.
   const defaults = [
     { name: "neon-chatmesh-a2", url: process.env.CHAT_NEON_DATABASE_URL_2 ?? "" },
     { name: "neon-chatmesh-a3b", url: process.env.CHAT_NEON_DATABASE_URL_3B ?? "" },
@@ -106,22 +136,107 @@ function rawNodeDefsFromEnv(): { defs: Omit<NodeDef, "id">[]; ids: (string | nul
   return { defs: defaults, ids: defaults.map(() => null) };
 }
 
+function resolveRegistryNodeUrl(
+  row: typeof providerNodes.$inferSelect,
+  envRef?: string | null,
+): string | null {
+  if (envRef) return envRef;
+  const config = (row.config ?? {}) as Record<string, unknown>;
+  const urlEnvCandidates = [
+    config.databaseUrlEnv,
+    config.urlEnv,
+    config.connectionStringEnv,
+    row.secretRef,
+  ].filter((value): value is string => typeof value === "string" && value.length > 0);
+  for (const key of urlEnvCandidates) {
+    const value = process.env[key];
+    if (value && /^postgres(ql)?:\/\//.test(value)) return value;
+  }
+  if (row.endpoint && /^postgres(ql)?:\/\//.test(row.endpoint)) return row.endpoint;
+  return null;
+}
+
+function nodeWeight(row: { config: unknown }): number {
+  const config = (row.config ?? {}) as Record<string, unknown>;
+  const raw = Number(config.weight ?? config.placementWeight ?? 1);
+  if (!Number.isFinite(raw)) return 1;
+  return Math.max(0, Math.min(100, raw));
+}
+
+function stringArray(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  return value.filter((item): item is string => typeof item === "string");
+}
+
+function nodeConfig(row: { config: unknown }): Record<string, unknown> {
+  return (row.config ?? {}) as Record<string, unknown>;
+}
+
+/**
+ * P1 placement eligibility: weight-based and deterministic, never random by
+ * remaining quota. A contributed account/node participates only when its
+ * capabilities, permissions, state and quota scope allow chat writes.
+ * Draining/retired/quarantined/read-only nodes stay connected for existing
+ * placements but never receive new partitions until a validated migration.
+ */
+function isPlacementEligible(node: NodeDef): boolean {
+  if (!node.placementEligible) return false;
+  if (node.weight <= 0) return false;
+  if (!["healthy", "warning"].includes(node.state)) return false;
+  if (!node.roles.includes("chat-store")) return false;
+  if (node.capabilities && !node.capabilities.includes("chat-store")) return false;
+  if (node.permissions && !node.permissions.includes("chat-write")) return false;
+  return true;
+}
+
+function defFromRow(row: typeof providerNodes.$inferSelect, url: string): NodeDef {
+  const config = nodeConfig(row);
+  return {
+    id: row.id,
+    name: row.name,
+    url,
+    version: row.version,
+    weight: nodeWeight(row),
+    state: row.state,
+    roles: Array.isArray(row.roles) ? row.roles : [],
+    quotaScope: row.quotaScope ?? null,
+    permissions: stringArray(config.permissions),
+    capabilities: stringArray(config.capabilities),
+    placementEligible:
+      config.placementEligible !== false && config.quotaExhausted !== true,
+  };
+}
+
+/**
+ * P1 dynamic registry load. Explicit env node definitions keep working, while
+ * registry rows that expose a verified secret-reference URL are discovered at
+ * runtime. Nodes in draining/retired/read_only/quarantined stay connected only
+ * so existing placements remain readable/stable until a validated migration.
+ */
 async function loadContext(): Promise<AppMeshContext> {
   if (!meshAppRoutingEnabled()) {
     throw new MeshRouteError("CONFIG", "ChatMesh app routing is not enabled");
   }
   const control = getDb();
   const raw = rawNodeDefsFromEnv();
-  if (raw.defs.length < 1) {
+  const registryRows = await control
+    .select()
+    .from(providerNodes)
+    .where(sql`${providerNodes.roles} @> '["chat-store"]'::jsonb`);
+  const placementRows = await control
+    .select({ writerNodeId: databasePlacements.writerNodeId })
+    .from(databasePlacements);
+  const nodesWithPlacements = new Set(
+    placementRows.map((row) => row.writerNodeId).filter(Boolean),
+  );
+  if (raw.defs.length < 1 && registryRows.length === 0) {
     throw new MeshRouteError(
       "CONFIG",
-      "CHATMESH_APP_MESH=1 requires CHATMESH_DB_NODES or CHATMESH_DB_NODE_<n>_URL",
+      "CHATMESH_APP_MESH=1 requires CHATMESH_DB_NODES, CHATMESH_DB_NODE_<n>_URL or a verified chat-store registry node",
     );
   }
-  const registryRows = await control
-    .select({ id: providerNodes.id, name: providerNodes.name })
-    .from(providerNodes);
   const nodes: NodeDef[] = [];
+  const seenIds = new Set<string>();
   for (let i = 0; i < raw.defs.length; i += 1) {
     const def = raw.defs[i]!;
     const wantedId = raw.ids[i];
@@ -135,20 +250,55 @@ async function loadContext(): Promise<AppMeshContext> {
         `DatabaseMesh node ${wantedId ?? def.name} is not registered in provider_nodes`,
       );
     }
-    if (nodes.some((n) => n.id === row.id)) {
-      throw new MeshRouteError("CONFIG", `duplicate DatabaseMesh node id ${row.id}`);
+    if (!row.ownerApproved) {
+      throw new MeshRouteError(
+        "CONFIG",
+        `DatabaseMesh node ${row.id} is not owner-approved`,
+      );
     }
-    nodes.push({ id: row.id, name: row.name, url: def.url });
+    if (seenIds.has(row.id)) continue;
+    const url = resolveRegistryNodeUrl(row, def.url);
+    if (!url) {
+      throw new MeshRouteError(
+        "CONFIG",
+        `No database URL is configured for node ${row.name}`,
+      );
+    }
+    seenIds.add(row.id);
+    nodes.push(defFromRow(row, url));
+  }
+  // Registry-discovered nodes not already supplied by explicit env definitions.
+  for (const row of registryRows) {
+    if (seenIds.has(row.id)) continue;
+    if (!row.ownerApproved) continue;
+    if (!row.verifiedAt) continue;
+    // A retired node that still owns placements stays connected so existing
+    // ownership is stable until an explicit validated migration; once empty
+    // its pool is removed. New placements never choose it.
+    if (row.state === "retired" && !nodesWithPlacements.has(row.id)) continue;
+    const url = resolveRegistryNodeUrl(row);
+    if (!url) continue;
+    const def = defFromRow(row, url);
+    // Ineligible contributed nodes connect only when they still own partitions
+    // that need stable access until migration; otherwise they are not loaded.
+    if (!isPlacementEligible(def) && !nodesWithPlacements.has(row.id)) continue;
+    seenIds.add(row.id);
+    nodes.push(def);
   }
   const adapters = new Map<string, DatabaseNodeAdapter>();
   for (const node of nodes) {
+    const config = (registryRows.find((r) => r.id === node.id)?.config ?? {}) as Record<
+      string,
+      unknown
+    >;
+    const maxPool = Math.max(1, Math.min(10, Number(config.maxPool ?? 5) || 5));
     adapters.set(
       node.id,
       new DatabaseNodeAdapter({
         id: node.id,
         name: node.name,
         url: node.url,
-        maxPool: 5,
+        maxPool,
       }),
     );
   }
@@ -163,6 +313,10 @@ async function loadContext(): Promise<AppMeshContext> {
       `CHATMESH_APP_INITIAL_NODE ${initialRaw} does not match a configured node`,
     );
   }
+  const registryVersion = registryRows
+    .map((row) => `${row.id}:${row.version}:${row.state}:${nodeWeight(row)}`)
+    .sort()
+    .join(",");
   return {
     mode: "mesh",
     mesh,
@@ -170,7 +324,54 @@ async function loadContext(): Promise<AppMeshContext> {
     adapters,
     nodes,
     initialNodeId: initial?.id ?? null,
+    registryVersion,
+    loadedAt: Date.now(),
   };
+}
+
+const NODE_REFRESH_MS = Math.max(
+  1000,
+  Number(process.env.CHATMESH_NODE_REFRESH_MS ?? 30_000) || 30_000,
+);
+
+/**
+ * Refreshes the registry view at runtime. New eligible nodes become usable,
+ * draining/retired nodes stop receiving new placements, and removed pools are
+ * closed after the context is swapped. Existing placement ownership is never
+ * moved implicitly.
+ */
+export async function refreshAppMeshContext(force = false): Promise<AppMeshContext> {
+  const pending = globalForRouter.__cwmAppMesh;
+  const ctx = pending ? await pending : null;
+  if (ctx && !force && Date.now() - ctx.loadedAt < NODE_REFRESH_MS) return ctx;
+  const control = getDb();
+  const rows = await control
+    .select({
+      id: providerNodes.id,
+      version: providerNodes.version,
+      state: providerNodes.state,
+      config: providerNodes.config,
+    })
+    .from(providerNodes);
+  const key = rows
+    .map((r) => `${r.id}:${r.version}:${r.state}:${nodeWeight(r)}`)
+    .sort()
+    .join(",");
+  if (ctx && !force && key === ctx.registryVersion) {
+    ctx.loadedAt = Date.now();
+    return ctx;
+  }
+  const next = await loadContext();
+  if (ctx) {
+    const removed = [...ctx.adapters.keys()].filter((id) => !next.adapters.has(id));
+    for (const id of removed) {
+      const adapter = ctx.adapters.get(id);
+      if (adapter) void adapter.close();
+    }
+  }
+  globalForRouter.__cwmAppMesh = Promise.resolve(next);
+  globalForRouter.__cwmAppMeshKey = key;
+  return next;
 }
 
 /** Returns the loaded mesh context (throws CONFIG on bad/missing configuration). */
@@ -178,7 +379,7 @@ export async function getAppMeshContext(): Promise<AppMeshContext> {
   if (!meshAppRoutingEnabled()) {
     throw new MeshRouteError("CONFIG", "ChatMesh app routing is not enabled");
   }
-  const key = [
+  const envKey = [
     process.env.CHATMESH_DB_NODES ?? "",
     ...Array.from(
       { length: 4 },
@@ -189,19 +390,16 @@ export async function getAppMeshContext(): Promise<AppMeshContext> {
     process.env.CHATMESH_APP_INITIAL_NODE ?? "",
     process.env.DATABASE_URL ?? "",
   ].join("|");
-  if (!globalForRouter.__cwmAppMesh || globalForRouter.__cwmAppMeshKey !== key) {
-    globalForRouter.__cwmAppMeshKey = key;
+  if (!globalForRouter.__cwmAppMesh || globalForRouter.__cwmEnvKey !== envKey) {
+    globalForRouter.__cwmEnvKey = envKey;
+    globalForRouter.__cwmAppMeshKey = envKey;
     globalForRouter.__cwmAppMesh = loadContext();
     globalForRouter.__cwmProvisioned = new Map();
     globalForRouter.__cwmProvisioning = new Map();
   }
   const ctx = await globalForRouter.__cwmAppMesh;
-  // First routed request starts the eventual standby tail loop in-process.
-  if (!globalForRouter.__cwmReplicatorStarted) {
-    globalForRouter.__cwmReplicatorStarted = true;
-    void import("./replication")
-      .then((mod) => mod.startMeshReplicator())
-      .catch(() => undefined);
+  if (Date.now() - ctx.loadedAt >= NODE_REFRESH_MS) {
+    return refreshAppMeshContext();
   }
   return ctx;
 }
@@ -219,11 +417,37 @@ export async function resetAppMeshForTests(close = true): Promise<void> {
   }
 }
 
+/** Weighted rendezvous placement: deterministic per partition, stable on change. */
+export function weightedNodeForPartition(
+  nodes: { id: string; weight: number }[],
+  partitionKey: string,
+): string | null {
+  let best: { id: string; score: number } | null = null;
+  for (const node of nodes) {
+    if (node.weight <= 0) continue;
+    const digest = createHash("sha256").update(`${partitionKey}:${node.id}`).digest();
+    // Use 52 bits to a (0,1] unit value; weighted rendezvous picks -ln(u)/w.
+    const unit =
+      (digest.readUInt32BE(0) * 2 ** 20 + (digest.readUInt32BE(4) >>> 12)) / 2 ** 52;
+    const u = unit > 0 ? unit : Number.MIN_VALUE;
+    const score = -Math.log(u) / node.weight;
+    if (!best || score < best.score) best = { id: node.id, score };
+  }
+  return best?.id ?? null;
+}
+
 export function explicitInitialNode(ctx: AppMeshContext, partitionKey: string): string {
-  if (ctx.initialNodeId) return ctx.initialNodeId;
-  const sorted = [...ctx.nodes].sort((a, b) => a.id.localeCompare(b.id));
-  const digest = createHash("sha256").update(partitionKey).digest();
-  return sorted[digest[0]! % sorted.length]!.id;
+  if (ctx.initialNodeId) {
+    const initial = ctx.nodes.find((node) => node.id === ctx.initialNodeId);
+    if (initial && isPlacementEligible(initial)) return initial.id;
+  }
+  const eligible = ctx.nodes.filter(isPlacementEligible);
+  const chosen = weightedNodeForPartition(eligible, partitionKey);
+  if (chosen) return chosen;
+  throw new MeshRouteError(
+    "UNAVAILABLE",
+    "No eligible mesh node is available for new partitions",
+  );
 }
 
 /** Resolves the partition placement, assigning a stable initial node if absent. */
@@ -257,6 +481,62 @@ export async function resolvePlacementForConversation(
   return placement;
 }
 
+/**
+ * B76/B77/B79 bounded writer authority. Every routed write refreshes or reuses
+ * a short control-plane lease and carries its fencing token + expiry into the
+ * writer transaction. If the control plane fails over, the old lease expires
+ * and the old writer rejects new starts even if an app instance can still
+ * reach it.
+ */
+export async function prepareWriterAuthority(
+  ctx: AppMeshContext,
+  placement: Placement,
+): Promise<Placement> {
+  if (placement.migrationState !== "steady") {
+    throw new MeshRouteError(
+      "PAUSED",
+      `Partition ${placement.partitionKey} is paused (${placement.migrationState})`,
+    );
+  }
+  const token = placement.fencingToken ?? randomUUID();
+  const validUntil = placement.authorityValidUntil?.getTime() ?? 0;
+  if (placement.fencingToken === token && validUntil > Date.now() + 1000) {
+    return placement;
+  }
+  const updated = await ctx.control
+    .update(databasePlacements)
+    .set({
+      authorityValidUntil: sql`now() + (${AUTHORITY_LEASE_MS} * interval '1 millisecond')`,
+      authorityHolder: `app:${process.pid}`,
+      fencingToken: token,
+    })
+    .where(
+      and(
+        eq(databasePlacements.partitionKey, placement.partitionKey),
+        eq(databasePlacements.writerNodeId, placement.writerNodeId),
+        eq(databasePlacements.ownershipEpoch, placement.ownershipEpoch),
+        eq(databasePlacements.version, placement.version),
+        eq(databasePlacements.migrationState, "steady"),
+      ),
+    )
+    .returning({
+      authorityValidUntil: databasePlacements.authorityValidUntil,
+      fencingToken: databasePlacements.fencingToken,
+    });
+  const row = updated[0];
+  if (!row || !row.authorityValidUntil) {
+    throw new MeshRouteError(
+      "PAUSED",
+      `Partition ${placement.partitionKey} authority changed during write`,
+    );
+  }
+  return {
+    ...placement,
+    fencingToken: row.fencingToken ?? token,
+    authorityValidUntil: new Date(row.authorityValidUntil),
+  };
+}
+
 async function ensureFence(
   ctx: AppMeshContext,
   partitionKey: string,
@@ -269,25 +549,30 @@ async function ensureFence(
       `Node ${placement.writerNodeId} is not configured`,
     );
   }
+  const token = placement.fencingToken ?? null;
   try {
-    const current = await adapter.readFenceEpoch(partitionKey);
-    if (current === null) {
+    const row = await adapter.readFenceRow(partitionKey);
+    if (!row) {
       await adapter.setFenceEpoch(
         partitionKey,
         placement.ownershipEpoch,
         "app-router:init",
+        { fencingToken: token },
       );
-    } else if (current < placement.ownershipEpoch) {
+    } else if (row.activeEpoch < placement.ownershipEpoch) {
       await adapter.setFenceEpoch(
         partitionKey,
         placement.ownershipEpoch,
         "app-router:sync_fence",
+        { fencingToken: token },
       );
-    } else if (current > placement.ownershipEpoch) {
+    } else if (row.activeEpoch > placement.ownershipEpoch) {
       throw new MeshRouteError(
         "PAUSED",
-        `Fence epoch ${current} is ahead of placement ${placement.ownershipEpoch}`,
+        `Fence epoch ${row.activeEpoch} is ahead of placement ${placement.ownershipEpoch}`,
       );
+    } else if (token) {
+      await adapter.ensureFenceToken(partitionKey, placement.ownershipEpoch, token);
     }
   } catch (error) {
     if (error instanceof MeshRouteError) throw error;
@@ -295,6 +580,67 @@ async function ensureFence(
       "UNAVAILABLE",
       `Writer node unreachable while checking fence: ${safeMessage(error)}`,
     );
+  }
+}
+
+function writerContextFor(placement: Placement) {
+  return {
+    partitionKey: placement.partitionKey,
+    epoch: placement.ownershipEpoch,
+    fencingToken: placement.fencingToken,
+    authorityValidUntil: placement.authorityValidUntil
+      ? placement.authorityValidUntil.getTime()
+      : null,
+  };
+}
+
+/**
+ * B86 global security check. User status (banned/frozen/deleted) and blocks
+ * are authoritative in the control database; a stale partition copy can never
+ * re-enable a blocked, banned or deleted account. One indexed query.
+ */
+export async function assertGlobalChatAccess(
+  matchId: string,
+  userId: string,
+  options: { allowBlocked?: boolean } = {},
+): Promise<void> {
+  const control = getDb();
+  const result = await control.execute(sql`
+    select u.account_status as account_status,
+           u.deleted_at as deleted_at,
+           m.id::text as match_id,
+           case when m.user_a = ${userId} then m.user_b else m.user_a end as other_id,
+           exists (
+             select 1 from blocks b
+              where (b.blocker = ${userId} and b.blocked = case when m.user_a = ${userId} then m.user_b else m.user_a end)
+                 or (b.blocker = case when m.user_a = ${userId} then m.user_b else m.user_a end and b.blocked = ${userId})
+           ) as blocked
+      from matches m
+      join users u on u.id = ${userId}
+     where m.id = ${matchId}::uuid
+       and (m.user_a = ${userId} or m.user_b = ${userId})
+     limit 1
+  `);
+  const rows = (
+    Array.isArray(result)
+      ? result
+      : ((result as unknown as { rows?: unknown[] }).rows ?? [])
+  ) as {
+    account_status: string;
+    deleted_at: Date | string | null;
+    match_id: string;
+    other_id: string;
+    blocked: boolean;
+  }[];
+  const row = rows[0];
+  if (!row) {
+    throw new MeshRouteError("NOT_FOUND", `Conversation ${matchId} not found`);
+  }
+  if (row.account_status !== "active" || row.deleted_at) {
+    throw new MeshRouteError("AUTH_REVOKED", `Account ${userId} is not active`);
+  }
+  if (!options.allowBlocked && row.blocked) {
+    throw new MeshRouteError("SAFETY_BLOCKED", `Conversation ${matchId} is blocked`);
   }
 }
 
@@ -307,7 +653,8 @@ async function ensureFence(
 export async function ensureConversationProvisioned(matchId: string): Promise<Placement> {
   const ctx = await getAppMeshContext();
   const partitionKey = DatabaseMesh.partitionForConversation(matchId);
-  const placement = await resolvePlacementForConversation(ctx, matchId);
+  let placement = await resolvePlacementForConversation(ctx, matchId);
+  placement = await prepareWriterAuthority(ctx, placement);
   const cached = provisioned().get(matchId);
   if (
     cached &&
@@ -319,7 +666,7 @@ export async function ensureConversationProvisioned(matchId: string): Promise<Pl
   const inflight = provisioning().get(matchId);
   if (inflight) {
     await inflight;
-    return placement;
+    return (await prepareWriterAuthority(ctx, placement)) ?? placement;
   }
   const task = (async () => {
     const [match] = await ctx.control
@@ -341,19 +688,22 @@ export async function ensureConversationProvisioned(matchId: string): Promise<Pl
     }
     await ensureFence(ctx, partitionKey, placement);
     const adapter = ctx.adapters.get(placement.writerNodeId)!;
-    await withWriterContext({ partitionKey, epoch: placement.ownershipEpoch }, () =>
+    await withWriterContext(writerContextFor(placement), () =>
       adapter.db.transaction(async (tx) => {
         await tx.execute(sql`
           select set_config('chatmesh.partition_key', ${partitionKey}, true),
                  set_config('chatmesh.writer_epoch', ${String(placement.ownershipEpoch)}, true)
         `);
-        await tx.execute(
-          sql`select chatmesh_assert_writer_epoch(${partitionKey}, ${placement.ownershipEpoch}::bigint)`,
-        );
+        if (placement.fencingToken && placement.authorityValidUntil) {
+          await tx.execute(
+            sql`select chatmesh_assert_writer_authority(${partitionKey}, ${placement.ownershipEpoch}::bigint, ${placement.fencingToken}, ${placement.authorityValidUntil.toISOString()}::timestamptz)`,
+          );
+        } else {
+          await tx.execute(
+            sql`select chatmesh_assert_writer_epoch(${partitionKey}, ${placement.ownershipEpoch}::bigint)`,
+          );
+        }
         for (const member of members) {
-          // Use Drizzle's typed insert so Date parameters are encoded the same
-          // way as the rest of the app (raw postgres.js sql does not serialize
-          // Date values in the pinned driver version).
           const scoped = {
             id: member.id,
             name: member.name,
@@ -424,7 +774,9 @@ export async function ensureConversationProvisioned(matchId: string): Promise<Pl
   } finally {
     provisioning().delete(matchId);
   }
-  return placement;
+  // Return a fresh authority lease for the caller's own write transaction.
+  const fresh = await resolvePlacementForConversation(ctx, matchId);
+  return prepareWriterAuthority(ctx, fresh);
 }
 
 /** Explicit provisioning entry for match creation. */
@@ -455,46 +807,46 @@ function assertSteady(placement: Placement): void {
 }
 
 /**
- * Triggers an immediate tail pass for a partition after a committed write
- * (coalesced per partition). This keeps standby RPO low while the background
- * loop provides periodic catch-up; failures never block the acknowledged write.
+ * B74 event-driven wakeup. Durable replication work was already recorded in
+ * the writer transaction by the capture trigger; this only schedules an
+ * immediate best-effort tail pass. There is no unconditional polling loop.
  */
-function schedulePartitionReplication(partitionKey: string): void {
+export function schedulePartitionReplication(partitionKey: string): void {
   if (!meshAppRoutingEnabled()) return;
-  if (!globalForRouter.__cwmReplicationTimers) {
-    globalForRouter.__cwmReplicationTimers = new Map();
-  }
-  const timers = globalForRouter.__cwmReplicationTimers;
-  if (timers.has(partitionKey)) return;
-  const timer = setTimeout(() => {
-    timers.delete(partitionKey);
+  const run = () => {
     void import("./replication")
-      .then((mod) => mod.replicatePartition(partitionKey))
+      .then((mod) => mod.replicatePartition(partitionKey, { trigger: "write" }))
       .then((result) => {
         const failed = result.targets.filter((t) => t.error);
         if (failed.length > 0) {
           console.error(
             "[chatmesh-replication]",
-            JSON.stringify({ partitionKey, targets: failed }),
+            JSON.stringify({ partitionKey, targets: failed }).slice(0, 500),
           );
         }
       })
       .catch((error) => {
         console.error("[chatmesh-replication]", String(error).slice(0, 200));
       });
-  }, 50);
-  timer.unref?.();
-  timers.set(partitionKey, timer);
+  };
+  try {
+    after(() => run());
+  } catch {
+    // CLI/tests outside a request scope: a single short-lived task wakes the
+    // standby; durable work plus the maintenance sweep recover missed runs.
+    const timer = setTimeout(run, 10);
+    timer.unref?.();
+  }
 }
 
 /**
  * Runs a transaction on the conversation's authoritative writer with the
- * writer epoch in AsyncLocalStorage. The callback owns the transaction; chat
- * mutations assert the database fence via chatmesh_assert_writer_epoch.
+ * writer epoch, fencing token and bounded authority lease in AsyncLocalStorage.
  */
 export async function withConversationTransaction<T>(
   matchId: string,
   fn: (tx: Tx, ctx: { db: Database; placement: Placement; nodeId: string }) => Promise<T>,
+  options: { actorId?: string; allowBlocked?: boolean } = {},
 ): Promise<T> {
   if (!meshAppRoutingEnabled()) {
     const db = getDb();
@@ -513,10 +865,17 @@ export async function withConversationTransaction<T>(
           version: 1,
           replicationState: "caught_up",
           migrationState: "steady",
+          fencingToken: null,
+          authorityValidUntil: null,
         },
         nodeId: "legacy-control",
       }),
     );
+  }
+  if (options.actorId) {
+    await assertGlobalChatAccess(matchId, options.actorId, {
+      allowBlocked: options.allowBlocked,
+    });
   }
   const placement = await ensureConversationProvisioned(matchId);
   assertSteady(placement);
@@ -524,23 +883,21 @@ export async function withConversationTransaction<T>(
   const adapter = ctx.adapters.get(placement.writerNodeId);
   if (!adapter) throw new MeshRouteError("UNAVAILABLE", "Writer node is not configured");
   try {
-    const result = await withWriterContext(
-      { partitionKey: placement.partitionKey, epoch: placement.ownershipEpoch },
-      () =>
-        adapter.db.transaction((tx) =>
-          fn(tx as unknown as Tx, {
-            db: adapter.db,
-            placement,
-            nodeId: placement.writerNodeId,
-          }),
-        ),
+    const result = await withWriterContext(writerContextFor(placement), () =>
+      adapter.db.transaction((tx) =>
+        fn(tx as unknown as Tx, {
+          db: adapter.db,
+          placement,
+          nodeId: placement.writerNodeId,
+        }),
+      ),
     );
     schedulePartitionReplication(placement.partitionKey);
     return result;
   } catch (error) {
     if (error instanceof MeshRouteError) throw error;
     if (
-      /chatmesh_assert_writer_epoch|chatmesh_epoch|mesh_writer_paused|connection|timeout|ECONN|ETIMEDOUT|terminat/i.test(
+      /chatmesh_assert_writer_epoch|chatmesh_stale_writer|chatmesh_writer_authority|chatmesh_epoch|mesh_writer_paused|connection|timeout|ECONN|ETIMEDOUT|terminat/i.test(
         String(error),
       )
     ) {
@@ -573,6 +930,8 @@ export async function withConversationAdminTransaction<T>(
         version: 1,
         replicationState: "caught_up",
         migrationState: "steady",
+        fencingToken: null,
+        authorityValidUntil: null,
       }),
     );
   }
@@ -582,19 +941,23 @@ export async function withConversationAdminTransaction<T>(
   const adapter = ctx.adapters.get(placement.writerNodeId);
   if (!adapter) throw new MeshRouteError("UNAVAILABLE", "Writer node is not configured");
   try {
-    const result = await withWriterContext(
-      { partitionKey: placement.partitionKey, epoch: placement.ownershipEpoch },
-      () =>
-        adapter.db.transaction(async (tx) => {
-          await tx.execute(sql`
-            select set_config('chatmesh.partition_key', ${placement.partitionKey}, true),
-                   set_config('chatmesh.writer_epoch', ${String(placement.ownershipEpoch)}, true)
-          `);
+    const result = await withWriterContext(writerContextFor(placement), () =>
+      adapter.db.transaction(async (tx) => {
+        await tx.execute(sql`
+          select set_config('chatmesh.partition_key', ${placement.partitionKey}, true),
+                 set_config('chatmesh.writer_epoch', ${String(placement.ownershipEpoch)}, true)
+        `);
+        if (placement.fencingToken && placement.authorityValidUntil) {
+          await tx.execute(
+            sql`select chatmesh_assert_writer_authority(${placement.partitionKey}, ${placement.ownershipEpoch}::bigint, ${placement.fencingToken}, ${placement.authorityValidUntil.toISOString()}::timestamptz)`,
+          );
+        } else {
           await tx.execute(
             sql`select chatmesh_assert_writer_epoch(${placement.partitionKey}, ${placement.ownershipEpoch}::bigint)`,
           );
-          return fn(tx as unknown as Tx, placement);
-        }),
+        }
+        return fn(tx as unknown as Tx, placement);
+      }),
     );
     schedulePartitionReplication(placement.partitionKey);
     return result;
@@ -611,6 +974,7 @@ export async function withConversationAdminTransaction<T>(
 export async function withConversationRead<T>(
   matchId: string,
   fn: (db: Database, placement: Placement) => Promise<T>,
+  options: { actorId?: string; allowBlocked?: boolean } = {},
 ): Promise<T> {
   if (!meshAppRoutingEnabled()) {
     const db = getDb();
@@ -623,6 +987,13 @@ export async function withConversationRead<T>(
       version: 1,
       replicationState: "caught_up",
       migrationState: "steady",
+      fencingToken: null,
+      authorityValidUntil: null,
+    });
+  }
+  if (options.actorId) {
+    await assertGlobalChatAccess(matchId, options.actorId, {
+      allowBlocked: options.allowBlocked,
     });
   }
   const placement = await ensureConversationProvisioned(matchId);
@@ -631,9 +1002,8 @@ export async function withConversationRead<T>(
   const adapter = ctx.adapters.get(placement.writerNodeId);
   if (!adapter) throw new MeshRouteError("UNAVAILABLE", "Writer node is not configured");
   try {
-    return await withWriterContext(
-      { partitionKey: placement.partitionKey, epoch: placement.ownershipEpoch },
-      () => fn(adapter.db, placement),
+    return await withWriterContext(writerContextFor(placement), () =>
+      fn(adapter.db, placement),
     );
   } catch (error) {
     if (error instanceof MeshRouteError) throw error;
@@ -644,9 +1014,16 @@ export async function withConversationRead<T>(
   }
 }
 
-/** Finds the match id for a message by checking reachable partition nodes. */
+/** P1 indexed lookup: message_routes first, bounded fallback scan + repair. */
 export async function resolveMessageMatchId(messageId: string): Promise<string | null> {
   if (!meshAppRoutingEnabled()) return null;
+  const control = getDb();
+  const [route] = await control
+    .select({ matchId: messageRoutes.matchId })
+    .from(messageRoutes)
+    .where(eq(messageRoutes.messageId, messageId))
+    .limit(1);
+  if (route) return route.matchId;
   const ctx = await getAppMeshContext();
   let unreachable = 0;
   for (const adapter of ctx.adapters.values()) {
@@ -654,7 +1031,13 @@ export async function resolveMessageMatchId(messageId: string): Promise<string |
       const rows = await adapter.sql<{ match_id: string }[]>`
         select match_id::text as match_id from messages where id = ${messageId}::uuid limit 1
       `;
-      if (rows[0]) return rows[0].match_id;
+      if (rows[0]) {
+        await recordMessageRoute({
+          messageId,
+          matchId: rows[0].match_id,
+        }).catch(() => undefined);
+        return rows[0].match_id;
+      }
     } catch {
       unreachable += 1;
     }
@@ -666,6 +1049,42 @@ export async function resolveMessageMatchId(messageId: string): Promise<string |
     );
   }
   return null;
+}
+
+/** Maintains the indexed message route record used by edit/delete/hide. */
+export async function recordMessageRoute(input: {
+  messageId: string;
+  matchId: string;
+}): Promise<void> {
+  if (!meshAppRoutingEnabled()) return;
+  const control = getDb();
+  const partitionKey = DatabaseMesh.partitionForConversation(input.matchId);
+  const [placement] = await control
+    .select({
+      writerNodeId: databasePlacements.writerNodeId,
+      ownershipEpoch: databasePlacements.ownershipEpoch,
+    })
+    .from(databasePlacements)
+    .where(eq(databasePlacements.partitionKey, partitionKey))
+    .limit(1);
+  await control
+    .insert(messageRoutes)
+    .values({
+      messageId: input.messageId,
+      matchId: input.matchId,
+      partitionKey,
+      writerNodeId: placement?.writerNodeId ?? null,
+      ownershipEpoch: Number(placement?.ownershipEpoch ?? 1),
+    })
+    .onConflictDoUpdate({
+      target: messageRoutes.messageId,
+      set: {
+        matchId: input.matchId,
+        partitionKey,
+        writerNodeId: placement?.writerNodeId ?? null,
+        ownershipEpoch: Number(placement?.ownershipEpoch ?? 1),
+      },
+    });
 }
 
 /** Copies a single completed upload intent onto the conversation partition. */
@@ -703,36 +1122,97 @@ export async function copyAttachmentIntentToPartition(
     });
 }
 
+async function applyBlockToConversation(
+  matchId: string,
+  blocker: string,
+  blocked: string,
+  present: boolean,
+): Promise<void> {
+  await withConversationAdminTransaction(matchId, async (tx) => {
+    if (present) {
+      await tx.insert(blocks).values({ blocker, blocked }).onConflictDoNothing();
+    } else {
+      await tx
+        .delete(blocks)
+        .where(and(eq(blocks.blocker, blocker), eq(blocks.blocked, blocked)));
+    }
+  });
+}
+
+async function deliverBlockToMatches(
+  blocker: string,
+  blocked: string,
+  present: boolean,
+  matchIds?: string[],
+): Promise<{ ok: boolean; matched: number; error?: string }> {
+  const control = getDb();
+  const rows =
+    matchIds && matchIds.length > 0
+      ? matchIds.map((id) => ({ id }))
+      : await control
+          .select({ id: matches.id })
+          .from(matches)
+          .where(
+            or(
+              and(eq(matches.userA, blocker), eq(matches.userB, blocked)),
+              and(eq(matches.userA, blocked), eq(matches.userB, blocker)),
+            ),
+          );
+  let matched = 0;
+  let error: string | undefined;
+  for (const row of rows) {
+    try {
+      await applyBlockToConversation(row.id, blocker, blocked, present);
+      matched += 1;
+    } catch (caught) {
+      error = caught instanceof Error ? caught.message.slice(0, 300) : String(caught);
+    }
+  }
+  return { ok: !error, matched, error };
+}
+
 /**
- * Replicates block state to every conversation partition shared by the pair.
- * The control DB blocks table stays the global safety authority.
+ * B86 durable block propagation. The control `blocks` table is authoritative;
+ * every shared partition gets the change now, and any failure leaves a durable
+ * reconciliation job that the maintenance/reconcile worker retries.
  */
 export async function syncBlockPair(
   blocker: string,
   blocked: string,
   present: boolean,
+  matchIds?: string[],
 ): Promise<void> {
   if (!meshAppRoutingEnabled()) return;
   const control = getDb();
-  const rows = await control
-    .select({ id: matches.id })
-    .from(matches)
-    .where(
-      or(
-        and(eq(matches.userA, blocker), eq(matches.userB, blocked)),
-        and(eq(matches.userA, blocked), eq(matches.userB, blocker)),
-      ),
-    );
-  for (const row of rows) {
-    await withConversationAdminTransaction(row.id, async (tx) => {
-      if (present) {
-        await tx.insert(blocks).values({ blocker, blocked }).onConflictDoNothing();
-      } else {
-        await tx
-          .delete(blocks)
-          .where(and(eq(blocks.blocker, blocker), eq(blocks.blocked, blocked)));
-      }
-    });
+  const [job] = await control
+    .insert(partitionReconciliationJobs)
+    .values({
+      kind: present ? "block" : "unblock",
+      userId: blocker,
+      partnerId: blocked,
+      payload: { present, matchIds: matchIds ?? [] },
+    })
+    .returning({ id: partitionReconciliationJobs.id });
+  const delivered = await deliverBlockToMatches(
+    blocker,
+    blocked,
+    present,
+    matchIds,
+  ).catch((error) => ({ ok: false, matched: 0, error: String(error).slice(0, 300) }));
+  if (job) {
+    await control
+      .update(partitionReconciliationJobs)
+      .set(
+        delivered.ok
+          ? { status: "done", completedAt: new Date(), attempts: 1 }
+          : {
+              status: "pending",
+              attempts: 1,
+              lastError: delivered.error ?? "partition_unreachable",
+              nextAttemptAt: new Date(Date.now() + 30_000),
+            },
+      )
+      .where(eq(partitionReconciliationJobs.id, job.id));
   }
 }
 
@@ -773,18 +1253,344 @@ export async function meshNodeDatabases(): Promise<
   return [...ctx.adapters.values()].map((a) => ({ nodeId: a.id, db: a.db, sql: a.sql }));
 }
 
-/** Tombstones the account on every configured partition node and revokes leases. */
+/**
+ * B86 durable account erasure across partitions. Every required node must
+ * confirm session revocation, realtime-lease revocation, tombstone and removal
+ * of the account's conversation rows. Unreachable nodes leave durable jobs and
+ * the erasure request stays pending; `ok` is only true when all requirements
+ * are satisfied.
+ */
 export async function deleteAccountOnAllMeshNodes(userId: string): Promise<{
   ok: boolean;
+  status: "pending" | "in_progress" | "complete";
   nodes: { nodeId: string; ok: boolean; error?: string }[];
+  pendingJobs: number;
 }> {
-  if (!meshAppRoutingEnabled()) return { ok: true, nodes: [] };
+  if (!meshAppRoutingEnabled()) {
+    return { ok: true, status: "complete", nodes: [], pendingJobs: 0 };
+  }
+  const control = getDb();
   const ctx = await getAppMeshContext();
-  const result = await ctx.mesh.deleteAccountEverywhere(userId);
+  await control
+    .insert(accountErasureRequests)
+    .values({
+      userId,
+      status: "in_progress",
+      scope: { nodes: [...ctx.adapters.keys()], media: true, sessions: true },
+    })
+    .onConflictDoUpdate({
+      target: accountErasureRequests.userId,
+      set: {
+        status: "in_progress",
+        attempts: sql`${accountErasureRequests.attempts} + 1`,
+        updatedAt: new Date(),
+      },
+    });
+  const nodes: { nodeId: string; ok: boolean; error?: string }[] = [];
+  for (const [nodeId] of ctx.adapters) {
+    const [job] = await control
+      .insert(partitionReconciliationJobs)
+      .values({
+        kind: "account_erasure",
+        userId,
+        targetNodeId: nodeId,
+        payload: { userId },
+      })
+      .returning({ id: partitionReconciliationJobs.id });
+    try {
+      await executeErasureOnNode(nodeId, userId);
+      if (job) {
+        await control
+          .update(partitionReconciliationJobs)
+          .set({ status: "done", completedAt: new Date(), attempts: 1 })
+          .where(eq(partitionReconciliationJobs.id, job.id));
+      }
+      nodes.push({ nodeId, ok: true });
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message.slice(0, 300) : String(error);
+      if (job) {
+        await control
+          .update(partitionReconciliationJobs)
+          .set({
+            status: "pending",
+            attempts: 1,
+            lastError: message,
+            nextAttemptAt: new Date(Date.now() + 30_000),
+          })
+          .where(eq(partitionReconciliationJobs.id, job.id));
+      }
+      nodes.push({ nodeId, ok: false, error: message });
+    }
+  }
+  const evaluation = await evaluateAccountErasure(userId, ctx);
+  const complete = nodes.every((node) => node.ok) && evaluation.complete;
+  if (!complete && evaluation.complete) {
+    // A node call itself failed but its durable job is still pending; ensure
+    // the request is not marked complete.
+    await control
+      .update(accountErasureRequests)
+      .set({
+        status: "pending",
+        completedAt: null,
+        lastError: `${nodes.filter((n) => !n.ok).length} node(s) pending`,
+        updatedAt: new Date(),
+      })
+      .where(eq(accountErasureRequests.userId, userId));
+  }
   return {
-    ok: result.ok,
-    nodes: result.nodes.map((n) => ({ nodeId: n.nodeId, ok: n.ok, error: n.error })),
+    ok: complete,
+    status: complete ? "complete" : "pending",
+    nodes,
+    pendingJobs: evaluation.pendingJobs + evaluation.mediaOutstanding,
   };
+}
+
+/**
+ * Re-evaluates account erasure requirements from durable state. Complete only
+ * when no erasure/session job is pending, every node is reachable and no
+ * deletion_jobs entry (media object) for the account is still pending on the
+ * control DB or any partition. Fails closed when a node cannot be checked.
+ */
+async function evaluateAccountErasure(
+  userId: string,
+  ctxOverride?: AppMeshContext,
+): Promise<{
+  complete: boolean;
+  pendingJobs: number;
+  mediaOutstanding: number;
+  unreachableNodes: number;
+}> {
+  const control = getDb();
+  const ctx = ctxOverride ?? (await getAppMeshContext());
+  const [pending] = await control
+    .select({ count: sql<number>`count(*)::int` })
+    .from(partitionReconciliationJobs)
+    .where(
+      and(
+        eq(partitionReconciliationJobs.userId, userId),
+        eq(partitionReconciliationJobs.status, "pending"),
+        inArray(partitionReconciliationJobs.kind, [
+          "account_erasure",
+          "session_revocation",
+        ]),
+      ),
+    );
+  const pendingJobs = Number(pending?.count ?? 0);
+  const [controlMedia] = await control
+    .select({ count: sql<number>`count(*)::int` })
+    .from(deletionJobs)
+    .where(and(eq(deletionJobs.subjectId, userId), ne(deletionJobs.status, "done")));
+  let mediaOutstanding = Number(controlMedia?.count ?? 0);
+  let unreachableNodes = 0;
+  for (const adapter of ctx.adapters.values()) {
+    try {
+      const rows = await adapter.sql<{ count: string }[]>`
+        select count(*)::text as count from deletion_jobs
+         where subject_id = ${userId} and status <> 'done'
+      `;
+      mediaOutstanding += Number(rows[0]?.count ?? 0);
+    } catch {
+      unreachableNodes += 1;
+    }
+  }
+  const complete = pendingJobs === 0 && mediaOutstanding === 0 && unreachableNodes === 0;
+  await control
+    .update(accountErasureRequests)
+    .set({
+      status: complete ? "complete" : "pending",
+      completedAt: complete ? new Date() : null,
+      lastError: complete
+        ? null
+        : `${pendingJobs} job(s), ${mediaOutstanding} media job(s), ${unreachableNodes} unreachable node(s) pending`,
+      updatedAt: new Date(),
+    })
+    .where(eq(accountErasureRequests.userId, userId));
+  return { complete, pendingJobs, mediaOutstanding, unreachableNodes };
+}
+
+/** Re-evaluates incomplete erasure requests (called by maintenance cron). */
+export async function reconcileAccountErasureRequests(limit = 50): Promise<{
+  checked: number;
+  complete: number;
+  pending: number;
+}> {
+  if (!meshAppRoutingEnabled()) return { checked: 0, complete: 0, pending: 0 };
+  const control = getDb();
+  const ctx = await getAppMeshContext();
+  const requests = await control
+    .select({ userId: accountErasureRequests.userId })
+    .from(accountErasureRequests)
+    .where(ne(accountErasureRequests.status, "complete"))
+    .limit(limit);
+  let complete = 0;
+  let pending = 0;
+  for (const request of requests) {
+    const result = await evaluateAccountErasure(request.userId, ctx);
+    if (result.complete) complete += 1;
+    else pending += 1;
+  }
+  return { checked: requests.length, complete, pending };
+}
+
+/** Durable session revocation job per mesh node (ban/logout/delete). */
+export async function enqueueSessionRevocation(userId: string): Promise<number> {
+  if (!meshAppRoutingEnabled()) return 0;
+  const control = getDb();
+  const ctx = await getAppMeshContext();
+  let created = 0;
+  for (const nodeId of ctx.adapters.keys()) {
+    await control.insert(partitionReconciliationJobs).values({
+      kind: "session_revocation",
+      userId,
+      targetNodeId: nodeId,
+      payload: { userId },
+    });
+    created += 1;
+  }
+  return created;
+}
+
+async function executeErasureOnNode(nodeId: string, userId: string): Promise<void> {
+  const ctx = await getAppMeshContext();
+  const adapter = ctx.adapters.get(nodeId);
+  if (!adapter) throw new Error(`erasure_unknown_node:${nodeId}`);
+  await adapter.sql.begin(async (tx) => {
+    await tx`select set_config('chatmesh.replication_apply', '1', true)`;
+    await tx`update realtime_sessions set state = 'revoked', revoked_at = now(), ended_at = now() where user_id = ${userId} and state = 'active'`;
+    await tx`delete from sessions where user_id = ${userId}`;
+    // Queue durable object deletion for every chat attachment the user sent or
+    // received on this node before removing conversation rows.
+    await tx`
+      insert into deletion_jobs (subject_type, subject_id, object_key, reason, status)
+      select distinct 'account', ${userId}, m.media_key, 'account erasure', 'pending'
+        from messages m
+        join matches mt on mt.id = m.match_id
+       where (mt.user_a = ${userId} or mt.user_b = ${userId})
+         and m.media_key is not null
+      on conflict do nothing
+    `;
+    await tx`delete from matches where user_a = ${userId} or user_b = ${userId}`;
+    await tx`update users set deleted_at = now(), updated_at = now() where id = ${userId}`;
+  });
+}
+
+async function executeReconciliationJob(
+  job: typeof partitionReconciliationJobs.$inferSelect,
+): Promise<void> {
+  const ctx = await getAppMeshContext();
+  if (job.kind === "block" || job.kind === "unblock") {
+    const partner = job.partnerId ?? "";
+    const rawMatchIds = (job.payload as { matchIds?: unknown }).matchIds;
+    const filteredMatchIds = Array.isArray(rawMatchIds)
+      ? rawMatchIds.filter((id): id is string => typeof id === "string")
+      : [];
+    const matchIds = filteredMatchIds.length > 0 ? filteredMatchIds : undefined;
+    const result = await deliverBlockToMatches(
+      job.userId ?? "",
+      partner,
+      job.kind === "block",
+      matchIds,
+    );
+    if (!result.ok) throw new Error(result.error ?? "block_delivery_failed");
+    if (job.kind === "block" && matchIds && matchIds.length > 0) {
+      for (const matchId of matchIds) {
+        await withConversationAdminTransaction(matchId, async (tx) => {
+          await enqueueMatchMediaDeletion(tx, {
+            matchId,
+            actorId: job.userId ?? "system",
+            reason: "block",
+          });
+          await tx.delete(matches).where(eq(matches.id, matchId));
+        });
+      }
+    }
+    return;
+  }
+  if (job.kind === "account_erasure") {
+    if (!job.targetNodeId) throw new Error("erasure_job_missing_node");
+    await executeErasureOnNode(job.targetNodeId, job.userId ?? "");
+    return;
+  }
+  if (job.kind === "session_revocation") {
+    const nodeIds = job.targetNodeId ? [job.targetNodeId] : [...ctx.adapters.keys()];
+    let failures = 0;
+    let lastError = "";
+    for (const nodeId of nodeIds) {
+      const adapter = ctx.adapters.get(nodeId);
+      if (!adapter) {
+        failures += 1;
+        lastError = `revocation_unknown_node:${nodeId}`;
+        continue;
+      }
+      try {
+        await adapter.sql.begin(async (tx) => {
+          await tx`select set_config('chatmesh.replication_apply', '1', true)`;
+          await tx`update realtime_sessions set state = 'revoked', revoked_at = now(), ended_at = now() where user_id = ${job.userId} and state = 'active'`;
+          await tx`delete from sessions where user_id = ${job.userId}`;
+        });
+      } catch (error) {
+        failures += 1;
+        lastError = error instanceof Error ? error.message : String(error);
+      }
+    }
+    if (failures > 0) throw new Error(lastError || "session_revocation_node_unreachable");
+    return;
+  }
+  throw new Error(`unknown_reconciliation_kind:${job.kind}`);
+}
+
+/**
+ * Retries durable security/block/erasure reconciliation jobs with bounded
+ * exponential backoff. Called by maintenance and after failed propagation.
+ */
+export async function runReconciliationJobs(limit = 50): Promise<{
+  processed: number;
+  done: number;
+  failed: number;
+}> {
+  if (!meshAppRoutingEnabled()) return { processed: 0, done: 0, failed: 0 };
+  const control = getDb();
+  const due = await control
+    .select()
+    .from(partitionReconciliationJobs)
+    .where(
+      and(
+        eq(partitionReconciliationJobs.status, "pending"),
+        sql`${partitionReconciliationJobs.nextAttemptAt} <= now()`,
+      ),
+    )
+    .limit(limit);
+  let done = 0;
+  let failed = 0;
+  for (const job of due) {
+    try {
+      await executeReconciliationJob(job);
+      done += 1;
+      await control
+        .update(partitionReconciliationJobs)
+        .set({ status: "done", completedAt: new Date(), lastError: null })
+        .where(eq(partitionReconciliationJobs.id, job.id));
+      if (job.kind === "account_erasure" && job.userId) {
+        // Completion is evaluated from durable requirements: no pending jobs,
+        // and no pending media deletion job on control or any partition.
+        await evaluateAccountErasure(job.userId);
+      }
+    } catch (error) {
+      failed += 1;
+      const attempts = job.attempts + 1;
+      const backoffMs = Math.min(60 * 60 * 1000, 30_000 * 2 ** Math.min(attempts, 7));
+      await control
+        .update(partitionReconciliationJobs)
+        .set({
+          attempts,
+          lastError: String(error).slice(0, 500),
+          nextAttemptAt: new Date(Date.now() + backoffMs),
+        })
+        .where(eq(partitionReconciliationJobs.id, job.id));
+    }
+  }
+  return { processed: due.length, done, failed };
 }
 
 /** Legacy/test helper: empty array when mesh routing is off. */

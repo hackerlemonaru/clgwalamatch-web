@@ -168,16 +168,23 @@ export async function deleteAccount(): Promise<ActionResult<null>> {
     }
   });
 
+  let erasureComplete = true;
+  let erasurePending = 0;
   if (mesh) {
     const tombstone = await deleteAccountOnAllMeshNodes(userId).catch((error) => ({
       ok: false,
+      status: "pending" as const,
       nodes: [{ nodeId: "mesh", ok: false, error: String(error).slice(0, 160) }],
+      pendingJobs: 1,
     }));
+    erasureComplete = tombstone.ok;
+    erasurePending = tombstone.pendingJobs;
     if (!tombstone.ok) {
       logger.error("account_partition_tombstone_failed", {
         requestId,
         userId,
         nodes: tombstone.nodes,
+        pendingJobs: tombstone.pendingJobs,
       });
     }
   }
@@ -197,6 +204,17 @@ export async function deleteAccount(): Promise<ActionResult<null>> {
     userId,
     queuedObjects: immediateKeys.size,
     removedMatches: userMatches.length,
+    erasureComplete,
+    erasurePending,
   });
+  // Never acknowledge complete erasure while partition/acl erasure jobs or
+  // media deletions remain pending. The account is already revoked; durable
+  // reconciliation finishes the rest and the UI shows pending.
+  if (!erasureComplete || (mesh && sweep && sweep.failed > 0)) {
+    return fail(
+      "PENDING",
+      "Your account is disabled. Some data is still being removed from every storage node; this will finish automatically.",
+    );
+  }
   return ok(null);
 }

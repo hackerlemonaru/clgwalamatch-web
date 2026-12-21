@@ -1,5 +1,13 @@
 export { DatabaseMesh, type Placement, type TransferResult } from "./mesh";
 export {
+  PARTITION_TABLE_SCOPES,
+  assertExclusiveRestoreAllowed,
+  stagePartitionSnapshot,
+  verifyStagedPartition,
+  promoteStagedPartition,
+  cleanupPartitionStaging,
+} from "./partition-transfer";
+export {
   DatabaseNodeAdapter,
   applyMigrationsToUrl,
   loadMigrations,

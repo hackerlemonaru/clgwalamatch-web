@@ -32,6 +32,21 @@ function cache(): Map<string, Cached> {
   return globalForValidate.__cwmValidateCache;
 }
 
+/** Bounded cache: prune expired entries and oldest insertions on every write. */
+function storeCached(store: Map<string, Cached>, key: string, value: Cached): void {
+  store.set(key, value);
+  if (store.size <= CACHE_MAX) return;
+  const now = Date.now();
+  for (const [entryKey, entry] of store) {
+    if (entry.expiresAt <= now) store.delete(entryKey);
+  }
+  while (store.size > CACHE_MAX) {
+    const oldest = store.keys().next().value;
+    if (oldest === undefined) break;
+    store.delete(oldest);
+  }
+}
+
 type TokenResult = { active: boolean; reason: string };
 
 async function validateTokens(
@@ -56,7 +71,7 @@ async function validateTokens(
     if (!payload) {
       const value = { active: false, reason: "invalid_or_expired" };
       results[i] = value;
-      store.set(token, { ...value, expiresAt: now + 10_000 });
+      storeCached(store, token, { ...value, expiresAt: now + 10_000 });
       continue;
     }
     pending.push({
@@ -136,7 +151,7 @@ async function validateTokens(
       }
       results[item.index] = result;
       // Negative results are cached briefly; positive results for the cache TTL.
-      store.set(item.key, {
+      storeCached(store, item.key, {
         ...result,
         expiresAt: now + (result.active ? CACHE_TTL_MS : Math.min(CACHE_TTL_MS, 10_000)),
       });

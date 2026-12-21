@@ -4,7 +4,6 @@ import type { Database } from "@/lib/db";
 import { getDb } from "@/lib/db";
 import {
   attachmentIntents,
-  blocks,
   conversationInbox,
   conversationStreams,
   deletionJobs,
@@ -77,8 +76,18 @@ async function lockMembership(
 ): Promise<
   { ok: true; match: LockedMatch } | { ok: false; code: "NOT_FOUND" | "SAFETY_BLOCKED" }
 > {
+  // Single round trip: lock the match row and evaluate the block pair in the
+  // same statement. Block/unmatch lock the same match row, so the lock
+  // serializes block delivery with this check (no separate block lookup).
   const [match] = await tx
-    .select({ id: matches.id, userA: matches.userA, userB: matches.userB })
+    .select({
+      id: matches.id,
+      userA: matches.userA,
+      userB: matches.userB,
+      blocked: options.allowBlocked
+        ? sql<boolean>`false`
+        : sql<boolean>`exists (select 1 from blocks b where (b.blocker = ${userId} and b.blocked = (case when ${matches.userA} = ${userId} then ${matches.userB} else ${matches.userA} end)) or (b.blocker = (case when ${matches.userA} = ${userId} then ${matches.userB} else ${matches.userA} end) and b.blocked = ${userId}))`,
+    })
     .from(matches)
     .where(eq(matches.id, matchId))
     .for("update")
@@ -90,19 +99,8 @@ async function lockMembership(
   }
   await assertWriterAuthority(tx);
   const otherId = match.userA === userId ? match.userB : match.userA;
-
-  if (!options.allowBlocked) {
-    const [blocked] = await tx
-      .select({ blocker: blocks.blocker })
-      .from(blocks)
-      .where(
-        or(
-          and(eq(blocks.blocker, userId), eq(blocks.blocked, otherId)),
-          and(eq(blocks.blocker, otherId), eq(blocks.blocked, userId)),
-        ),
-      )
-      .limit(1);
-    if (blocked) return { ok: false, code: "SAFETY_BLOCKED" };
+  if (match.blocked && !options.allowBlocked) {
+    return { ok: false, code: "SAFETY_BLOCKED" };
   }
 
   return {
@@ -113,18 +111,18 @@ async function lockMembership(
 
 /** Locks the conversation stream row and allocates the next contiguous sequence. */
 async function nextSequence(tx: Tx, conversationId: string): Promise<number> {
-  await tx
-    .insert(conversationStreams)
-    .values({ conversationId })
-    .onConflictDoNothing({ target: conversationStreams.conversationId });
-
+  // Set-based one-statement sequence allocation: insert starts at 1, conflict
+  // increments atomically, removing the old insert + update triple round trip.
   const [row] = await tx
-    .update(conversationStreams)
-    .set({
-      lastSequence: sql`${conversationStreams.lastSequence} + 1`,
-      updatedAt: new Date(),
+    .insert(conversationStreams)
+    .values({ conversationId, lastSequence: 1 })
+    .onConflictDoUpdate({
+      target: conversationStreams.conversationId,
+      set: {
+        lastSequence: sql`${conversationStreams.lastSequence} + 1`,
+        updatedAt: new Date(),
+      },
     })
-    .where(eq(conversationStreams.conversationId, conversationId))
     .returning({ sequence: conversationStreams.lastSequence });
 
   if (!row) throw new Error("conversation_stream_missing");
@@ -179,31 +177,28 @@ async function enqueueOutbox(
     ? `user:${recipientId}:sync`
     : `${input.conversationId}:sync`;
   const now = new Date();
-  const [coalesced] = await tx
-    .update(outboxEvents)
-    .set({
-      conversationId: input.conversationId,
-      topic: input.topic,
-      payload: input.payload,
-      availableAt: now,
-      coalescedCount: sql`${outboxEvents.coalescedCount} + 1`,
-    })
-    .where(
-      and(
-        eq(outboxEvents.dedupeKey, dedupeKey),
-        eq(outboxEvents.status, "pending"),
-        isNull(outboxEvents.leaseUntil),
-        lte(outboxEvents.availableAt, now),
-      ),
+  const payloadJson = JSON.stringify(input.payload);
+  // One round trip: coalesce into an older unleased pending sync hint, else
+  // insert a fresh outbox row. Receipt/message hints to the same recipient
+  // coalesce by dedupe_key.
+  await tx.execute(sql`
+    with updated as (
+      update outbox_events
+      set conversation_id = ${input.conversationId}::uuid,
+          topic = ${input.topic},
+          payload = ${payloadJson}::jsonb,
+          available_at = ${now.toISOString()}::timestamptz,
+          coalesced_count = coalesced_count + 1
+      where dedupe_key = ${dedupeKey}
+        and status = 'pending'
+        and lease_until is null
+        and available_at <= ${now.toISOString()}::timestamptz
+      returning id
     )
-    .returning({ id: outboxEvents.id });
-  if (coalesced) return;
-  await tx.insert(outboxEvents).values({
-    conversationId: input.conversationId,
-    topic: input.topic,
-    payload: input.payload,
-    dedupeKey,
-  });
+    insert into outbox_events (conversation_id, topic, payload, dedupe_key)
+    select ${input.conversationId}::uuid, ${input.topic}, ${payloadJson}::jsonb, ${dedupeKey}
+    where not exists (select 1 from updated)
+  `);
 }
 
 /**
@@ -217,7 +212,16 @@ async function enqueueOutbox(
 async function assertWriterAuthority(tx: Tx): Promise<void> {
   const context = effectiveWriterContext();
   // Set the transaction-local routing context for the change-capture trigger
-  // and assert the fence in the same round trip.
+  // and assert the fence (and bounded authority lease when the app router is
+  // active) in the same round trip.
+  if (context.fencingToken && context.authorityValidUntil) {
+    await tx.execute(
+      sql`select set_config('chatmesh.partition_key', ${context.partitionKey}, true),
+                 set_config('chatmesh.writer_epoch', ${String(context.epoch)}, true),
+                 chatmesh_assert_writer_authority(${context.partitionKey}, ${context.epoch}::bigint, ${context.fencingToken}, to_timestamp(${context.authorityValidUntil} / 1000.0))`,
+    );
+    return;
+  }
   await tx.execute(
     sql`select set_config('chatmesh.partition_key', ${context.partitionKey}, true),
                set_config('chatmesh.writer_epoch', ${String(context.epoch)}, true),
@@ -306,42 +310,43 @@ function previewFor(message: {
       : null;
 }
 
-async function upsertInboxOnCreate(
+async function upsertInboxOnCreatePair(
   tx: Tx,
   input: {
     matchId: string;
-    userId: string;
-    messageId: string;
     senderId: string;
+    recipientId: string;
+    messageId: string;
     createdAt: Date;
     preview: string | null;
   },
 ): Promise<void> {
-  const mine = input.userId === input.senderId;
+  // Set-based projection update for both members in one statement. The
+  // recipient's unread count increments from EXCLUDED (1) while the sender's
+  // adds zero; last preview fields update for both rows.
+  const base = {
+    matchId: input.matchId,
+    lastActivityAt: input.createdAt,
+    lastMessageAt: input.createdAt,
+    lastMessageId: input.messageId,
+    lastPreview: input.preview,
+    revision: 1,
+  };
   await tx
     .insert(conversationInbox)
-    .values({
-      matchId: input.matchId,
-      userId: input.userId,
-      lastActivityAt: input.createdAt,
-      lastMessageAt: input.createdAt,
-      lastMessageId: input.messageId,
-      lastPreview: input.preview,
-      lastFromMe: mine,
-      unreadCount: mine ? 0 : 1,
-      revision: 1,
-    })
+    .values([
+      { ...base, userId: input.senderId, lastFromMe: true, unreadCount: 0 },
+      { ...base, userId: input.recipientId, lastFromMe: false, unreadCount: 1 },
+    ])
     .onConflictDoUpdate({
       target: [conversationInbox.matchId, conversationInbox.userId],
       set: {
-        lastActivityAt: input.createdAt,
-        lastMessageAt: input.createdAt,
-        lastMessageId: input.messageId,
-        lastPreview: input.preview,
-        lastFromMe: mine,
-        unreadCount: mine
-          ? sql`${conversationInbox.unreadCount}`
-          : sql`${conversationInbox.unreadCount} + 1`,
+        lastActivityAt: sql`excluded.last_activity_at`,
+        lastMessageAt: sql`excluded.last_message_at`,
+        lastMessageId: sql`excluded.last_message_id`,
+        lastPreview: sql`excluded.last_preview`,
+        lastFromMe: sql`excluded.last_from_me`,
+        unreadCount: sql`${conversationInbox.unreadCount} + excluded.unread_count`,
         revision: sql`${conversationInbox.revision} + 1`,
         updatedAt: new Date(),
       },
@@ -480,24 +485,14 @@ export async function appendMessage(
     createdAt: now,
   });
 
-  await Promise.all([
-    upsertInboxOnCreate(tx, {
-      matchId: match.id,
-      userId: input.senderId,
-      messageId: created.id,
-      senderId: input.senderId,
-      createdAt: now,
-      preview,
-    }),
-    upsertInboxOnCreate(tx, {
-      matchId: match.id,
-      userId: match.otherId,
-      messageId: created.id,
-      senderId: input.senderId,
-      createdAt: now,
-      preview,
-    }),
-  ]);
+  await upsertInboxOnCreatePair(tx, {
+    matchId: match.id,
+    senderId: input.senderId,
+    recipientId: match.otherId,
+    messageId: created.id,
+    createdAt: now,
+    preview,
+  });
 
   await enqueueOutbox(tx, {
     conversationId: match.id,
@@ -858,44 +853,35 @@ export async function updateReceipt(
   }
   const { match } = locked;
 
-  await tx
-    .insert(conversationStreams)
-    .values({ conversationId: match.id })
-    .onConflictDoNothing();
-  const [stream] = await tx
-    .select({ lastSequence: conversationStreams.lastSequence })
-    .from(conversationStreams)
-    .where(eq(conversationStreams.conversationId, match.id))
-    .limit(1);
-  const lastSequence = Number(stream?.lastSequence ?? 0);
+  // One round trip loads the stream watermark plus both inbox receipt rows.
+  // Previously this path did stream upsert + stream select + inbox upsert +
+  // own select + partner select (five queries).
+  const rows = await tx
+    .select({
+      userId: conversationInbox.userId,
+      read: conversationInbox.lastReadSequence,
+      delivered: conversationInbox.lastDeliveredSequence,
+      lastSequence: conversationStreams.lastSequence,
+    })
+    .from(matches)
+    .leftJoin(conversationStreams, eq(conversationStreams.conversationId, matches.id))
+    .leftJoin(
+      conversationInbox,
+      and(
+        eq(conversationInbox.matchId, matches.id),
+        inArray(conversationInbox.userId, [input.userId, match.otherId]),
+      ),
+    )
+    .where(eq(matches.id, match.id));
+  const mineBefore = rows.find((row) => row.userId === input.userId);
+  const partnerRow = rows.find((row) => row.userId === match.otherId);
+  const lastSequence = Number(rows[0]?.lastSequence ?? 0);
   const requested = input.sequence ?? lastSequence;
   const sequence = Math.max(0, Math.min(lastSequence, Math.floor(requested)));
 
-  await tx
-    .insert(conversationInbox)
-    .values({ matchId: match.id, userId: input.userId })
-    .onConflictDoNothing();
-
-  const [mineBefore] = await tx
-    .select({
-      read: conversationInbox.lastReadSequence,
-      delivered: conversationInbox.lastDeliveredSequence,
-    })
-    .from(conversationInbox)
-    .where(
-      and(
-        eq(conversationInbox.matchId, match.id),
-        eq(conversationInbox.userId, input.userId),
-      ),
-    )
-    .limit(1);
-
   const priorRead = Number(mineBefore?.read ?? 0);
   const priorDelivered = Number(mineBefore?.delivered ?? 0);
-  const nextDelivered =
-    input.kind === "read"
-      ? Math.max(priorDelivered, sequence)
-      : Math.max(priorDelivered, sequence);
+  const nextDelivered = Math.max(priorDelivered, sequence);
   const nextRead = input.kind === "read" ? Math.max(priorRead, sequence) : priorRead;
 
   const advanced =
@@ -903,26 +889,35 @@ export async function updateReceipt(
 
   const now = new Date();
 
-  if (input.kind === "read") {
-    const [unread] = await tx
-      .select({ count: sql<number>`count(*)::int` })
-      .from(messages)
-      .where(
-        and(
-          eq(messages.matchId, match.id),
-          ne(messages.sender, input.userId),
-          gt(messages.sequence, nextRead),
-          isNull(messages.deletedAt),
-          sql`not exists (select 1 from message_hides h where h.message_id = ${messages.id} and h.user_id = ${input.userId})`,
-        ),
-      );
+  // Only create the inbox row when it does not already exist (for example a
+  // receipt on a legacy match before projection backfill).
+  if (!mineBefore) {
+    await tx
+      .insert(conversationInbox)
+      .values({ matchId: match.id, userId: input.userId })
+      .onConflictDoNothing();
+  }
 
+  if (input.kind === "read") {
+    // Set-based unread recomputation inside the inbox update (no separate
+    // count round trip).
+    const unreadCount = sql<number>`(
+      select count(*)::int from messages
+      where ${messages.matchId} = ${match.id}::uuid
+        and ${messages.sender} <> ${input.userId}
+        and ${messages.sequence} > ${nextRead}
+        and ${messages.deletedAt} is null
+        and not exists (
+          select 1 from message_hides h
+          where h.message_id = ${messages.id} and h.user_id = ${input.userId}
+        )
+    )`;
     await tx
       .update(conversationInbox)
       .set({
         lastReadSequence: nextRead,
         lastDeliveredSequence: nextDelivered,
-        unreadCount: Number(unread?.count ?? 0),
+        unreadCount,
         revision: sql`${conversationInbox.revision} + 1`,
         updatedAt: now,
       })
@@ -934,7 +929,7 @@ export async function updateReceipt(
       );
 
     if (advanced) {
-      // Compatibility with the old 2s poll, which reads messages.read_at.
+      // Set-based compatibility with the old 2s poll reading messages.read_at.
       await tx
         .update(messages)
         .set({ readAt: now })
@@ -987,20 +982,6 @@ export async function updateReceipt(
     });
   }
 
-  const [partnerRow] = await tx
-    .select({
-      read: conversationInbox.lastReadSequence,
-      delivered: conversationInbox.lastDeliveredSequence,
-    })
-    .from(conversationInbox)
-    .where(
-      and(
-        eq(conversationInbox.matchId, match.id),
-        eq(conversationInbox.userId, match.otherId),
-      ),
-    )
-    .limit(1);
-
   return {
     status: "ok",
     advanced,
@@ -1028,9 +1009,18 @@ export async function syncConversation(
   dbOverride?: Database,
 ): Promise<SyncPage | null> {
   const db = dbOverride ?? getDb();
+  // Membership + stream watermark in one round trip (3 -> 2 queries for a
+  // sync page). The left join still yields the match when no stream exists.
   const [match] = await db
-    .select({ id: matches.id, userA: matches.userA, userB: matches.userB })
+    .select({
+      id: matches.id,
+      userA: matches.userA,
+      userB: matches.userB,
+      lastSequence: conversationStreams.lastSequence,
+      minReplaySequence: conversationStreams.minReplaySequence,
+    })
     .from(matches)
+    .leftJoin(conversationStreams, eq(conversationStreams.conversationId, matches.id))
     .where(eq(matches.id, input.matchId))
     .limit(1);
   if (!match) return null;
@@ -1039,17 +1029,8 @@ export async function syncConversation(
   const limit = Math.max(1, Math.min(MAX_SYNC_PAGE, Math.floor(input.limit ?? 100)));
   const after = Math.max(0, Math.floor(input.after));
 
-  const [stream] = await db
-    .select({
-      lastSequence: conversationStreams.lastSequence,
-      minReplaySequence: conversationStreams.minReplaySequence,
-    })
-    .from(conversationStreams)
-    .where(eq(conversationStreams.conversationId, match.id))
-    .limit(1);
-
-  const lastSequence = Number(stream?.lastSequence ?? 0);
-  const minReplay = Number(stream?.minReplaySequence ?? 1);
+  const lastSequence = Number(match.lastSequence ?? 0);
+  const minReplay = Number(match.minReplaySequence ?? 1);
 
   if (after > lastSequence) {
     return { reset: true, nextCursor: lastSequence, snapshotRequired: true };
@@ -1277,6 +1258,57 @@ export async function claimOutboxBatch(
   const db = dbOverride ?? getDb();
   const now = new Date();
   return db.transaction(async (tx) => {
+    if (!filter) {
+      // Set-based claim: one statement selects with SKIP LOCKED and leases the
+      // whole batch (previously 1 select + N per-row updates).
+      const leaseUntil = new Date(Date.now() + 60_000).toISOString();
+      const result = await tx.execute(sql`
+        with candidate as (
+          select id from outbox_events
+          where status in ('pending', 'leased')
+            and available_at <= ${now.toISOString()}::timestamptz
+            and (status = 'pending' or lease_until <= ${now.toISOString()}::timestamptz)
+          order by created_at asc
+          limit ${limit}
+          for update skip locked
+        )
+        update outbox_events o
+        set status = 'leased',
+            attempts = o.attempts + 1,
+            lease_until = ${leaseUntil}::timestamptz,
+            lease_token = gen_random_uuid()
+        from candidate c
+        where o.id = c.id
+        returning o.id, o.conversation_id, o.topic, o.payload, o.status,
+                  o.attempts, o.available_at, o.lease_until, o.lease_token,
+                  o.dedupe_key, o.coalesced_count, o.created_at,
+                  o.published_at, o.last_error
+      `);
+      const raw = (
+        Array.isArray(result)
+          ? result
+          : ((result as unknown as { rows?: unknown[] }).rows ?? [])
+      ) as Array<Record<string, unknown>>;
+      return raw.map((row) => ({
+        id: String(row.id),
+        conversationId: row.conversation_id ? String(row.conversation_id) : null,
+        topic: String(row.topic),
+        payload: (row.payload ?? {}) as Record<string, unknown>,
+        status: String(row.status),
+        attempts: Number(row.attempts),
+        availableAt: new Date(row.available_at as string | Date),
+        leaseUntil: row.lease_until ? new Date(row.lease_until as string | Date) : null,
+        leaseToken: row.lease_token ? String(row.lease_token) : null,
+        dedupeKey: row.dedupe_key ? String(row.dedupe_key) : null,
+        coalescedCount: Number(row.coalesced_count ?? 0),
+        createdAt: new Date(row.created_at as string | Date),
+        publishedAt: row.published_at
+          ? new Date(row.published_at as string | Date)
+          : null,
+        lastError: row.last_error ? String(row.last_error) : null,
+      }));
+    }
+
     const rows = await tx
       .select()
       .from(outboxEvents)
@@ -1294,7 +1326,7 @@ export async function claimOutboxBatch(
 
     const claimed: (typeof outboxEvents.$inferSelect)[] = [];
     for (const row of rows) {
-      if (filter && !filter(row)) continue;
+      if (!filter(row)) continue;
       const leaseToken = randomUUID();
       const [updated] = await tx
         .update(outboxEvents)

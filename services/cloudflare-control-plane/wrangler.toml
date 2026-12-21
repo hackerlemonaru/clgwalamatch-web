@@ -1,0 +1,25 @@
+# Staging Cloudflare Worker + Durable Object for ChatMesh control-plane B85.
+# Deploy with a staging account/API token; production deployments stay untouched.
+name = "chatmesh-control-plane-staging"
+main = "worker.mjs"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+[durable_objects]
+bindings = [
+  { name = "CONTROL", class_name = "ControlPlane" }
+]
+
+[[migrations]]
+tag = "v1-chatmesh-control-plane"
+new_sqlite_classes = ["ControlPlane"]
+
+[vars]
+ACCOUNT_LABEL = "staging"
+WORKER_NAME = "chatmesh-control-plane-staging"
+AUTHORITY_LEASE_MS = "30000"
+AUTHORITY_MAX_LEASE_MS = "120000"
+AUTHORITY_CLOCK_SKEW_MS = "2000"
+AUTHORITY_OP_MAX_SKEW_MS = "120000"
+
+# Set CONTROL_SIGNING_KEY as a Worker secret (wrangler secret put), never in git.

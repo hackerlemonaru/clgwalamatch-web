@@ -26,6 +26,7 @@ import { userChannel } from "./channels";
 import { publisherForNode, type HintPublisher } from "./adapters";
 import type { RealtimeHintPayload } from "./client-types";
 import { countActiveRealtimeSessions, providersForUser } from "./session";
+import { recordProviderDelivery } from "@/lib/chatmesh/infra/provider-metrics";
 
 export type DispatchResult = {
   claimed: number;
@@ -341,6 +342,43 @@ async function dispatchOutboxInternal(
   }
 
   const db = nodeDb ?? getDb();
+
+  // No eligible provider: release the whole claimed batch with backoff in one
+  // set-based update instead of re-checking/releasing each row separately.
+  if (entries.length === 0) {
+    const ids = rows.map((row) => row.id);
+    const tokens = rows
+      .map((row) => row.leaseToken)
+      .filter((token): token is string => typeof token === "string");
+    const updated = await db
+      .update(outboxEvents)
+      .set({
+        status: "pending",
+        leaseUntil: null,
+        leaseToken: null,
+        lastError: "no_eligible_realtime_provider",
+        availableAt: sql`now() + (least(300000, 1000 * power(2, least(8, greatest(0, ${outboxEvents.attempts})))) * interval '1 millisecond')`,
+      })
+      .where(
+        and(
+          inArray(outboxEvents.id, ids),
+          eq(outboxEvents.status, "leased"),
+          tokens.length > 0
+            ? inArray(outboxEvents.leaseToken, tokens)
+            : sql`${outboxEvents.leaseToken} is null`,
+        ),
+      )
+      .returning({ id: outboxEvents.id });
+    return {
+      claimed: rows.length,
+      published: 0,
+      failed: updated.length,
+      adapters: 0,
+      skippedDestinations: 0,
+      deliveries: 0,
+    };
+  }
+
   let published = 0;
   let failed = 0;
   let skippedDestinations = 0;
@@ -369,32 +407,6 @@ async function dispatchOutboxInternal(
 
       if (!(await leaseStillOwned(db, row.id, leaseToken, "leased"))) {
         // Lease was lost before any external side effect: stop quietly.
-        continue;
-      }
-
-      if (entries.length === 0) {
-        // No eligible provider exists; do not spin. Keep row pending for retry
-        // only when providers can return, unless this is a deliberate skip.
-        const updated = await db
-          .update(outboxEvents)
-          .set({
-            status: "pending",
-            leaseUntil: null,
-            leaseToken: null,
-            lastError: "no_eligible_realtime_provider",
-            availableAt: new Date(Date.now() + backoffMs(row.attempts + 1)),
-          })
-          .where(
-            and(
-              eq(outboxEvents.id, row.id),
-              leaseToken
-                ? eq(outboxEvents.leaseToken, leaseToken)
-                : eq(outboxEvents.status, "leased"),
-              eq(outboxEvents.status, "leased"),
-            ),
-          )
-          .returning({ id: outboxEvents.id });
-        if (updated.length > 0) failed += 1;
         continue;
       }
 
@@ -515,9 +527,14 @@ async function dispatchOutboxInternal(
             return;
           }
 
+          const publishStartedAt = Date.now();
           try {
             await target.publisher.publish(target.channel, "hint", hint, idempotencyKey);
             deliveries += 1;
+            recordProviderDelivery(target.publisher.name, {
+              ok: true,
+              latencyMs: Date.now() - publishStartedAt,
+            });
             await db
               .update(outboxDeliveries)
               .set({
@@ -539,6 +556,11 @@ async function dispatchOutboxInternal(
               );
           } catch (error) {
             const message = String(error).slice(0, 180);
+            recordProviderDelivery(target.publisher.name, {
+              ok: false,
+              latencyMs: Date.now() - publishStartedAt,
+              error: message,
+            });
             failures.push(`${targetKey}: ${message}`);
             await db
               .update(outboxDeliveries)

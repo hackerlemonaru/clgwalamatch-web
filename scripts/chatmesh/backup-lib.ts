@@ -172,62 +172,91 @@ export async function collectSchemaVersion(sql: Sql): Promise<number | null> {
 }
 
 export async function collectWatermarks(sql: Sql): Promise<Record<string, unknown>> {
-  const streams = await chunkedRows(sql, async (tx) => {
+  // One repeatable-read statement collects stream, message and deletion
+  // watermarks together (previously two transactions).
+  const row = await chunkedRows(sql, async (tx) => {
     const rows = await tx<
       {
         streams: string;
         max_sequence: string;
         min_sequence: string;
         total_messages: string;
+        deletion_total: string;
+        deletion_pending: string;
       }[]
     >`
       select
         (select count(*) from conversation_streams)::text as streams,
         (select coalesce(max(last_sequence), 0) from conversation_streams)::text as max_sequence,
         (select coalesce(min(min_replay_sequence), 0) from conversation_streams)::text as min_sequence,
-        (select count(*) from messages)::text as total_messages
-    `;
-    return rows[0]!;
-  });
-  const deletion = await chunkedRows(sql, async (tx) => {
-    const rows = await tx<{ total: string; pending: string }[]>`
-      select count(*)::text as total,
-             count(*) filter (where status <> 'done')::text as pending
-      from deletion_jobs
+        (select count(*) from messages)::text as total_messages,
+        (select count(*) from deletion_jobs)::text as deletion_total,
+        (select count(*) filter (where status <> 'done') from deletion_jobs)::text as deletion_pending
     `;
     return rows[0]!;
   });
   return {
-    conversationStreams: Number(streams.streams),
-    maxLastSequence: Number(streams.max_sequence),
-    minReplaySequence: Number(streams.min_sequence),
-    messages: Number(streams.total_messages),
-    deletionJobs: Number(deletion.total),
-    deletionJobsPending: Number(deletion.pending),
+    conversationStreams: Number(row.streams),
+    maxLastSequence: Number(row.max_sequence),
+    minReplaySequence: Number(row.min_sequence),
+    messages: Number(row.total_messages),
+    deletionJobs: Number(row.deletion_total),
+    deletionJobsPending: Number(row.deletion_pending),
   };
 }
 
 /** Builds a consistency manifest (used directly for 15-minute checkpoints). */
+function quoteIdent(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+function quoteLiteral(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+/**
+ * Checkpoint manifest in a bounded number of queries regardless of table count:
+ * table counts are one UNION ALL statement, the 14 critical checksums run in
+ * one repeatable-read statement, and watermarks are one statement. Previously
+ * checkpoints issued one count per table (54) and one transaction per
+ * critical checksum (14) for 127 measured queries.
+ */
 export async function buildCheckpointManifest(
   sql: Sql,
   createdAt = new Date(),
 ): Promise<DumpManifest> {
   const tables = await orderTablesByDependency(sql, await listTables(sql));
-  const counts = await chunkedRows(sql, async (tx) => {
-    const out: DumpTable[] = [];
-    for (const table of tables) {
-      const rows = await tx<
-        { count: string }[]
-      >`select count(*)::text as count from ${tx(table)}`;
-      out.push({ name: table, rows: Number(rows[0]!.count) });
-    }
-    return out;
+  const countQuery = tables
+    .map(
+      (table) =>
+        `select ${quoteLiteral(table)} as name, count(*)::text as count from ${quoteIdent(table)}`,
+    )
+    .join(" union all ");
+  const countRows = await chunkedRows(sql, async (tx) => {
+    if (!countQuery) return [] as { name: string; count: string }[];
+    return tx.unsafe<{ name: string; count: string }[]>(countQuery);
+  });
+  const countMap = new Map(countRows.map((row) => [row.name, Number(row.count)]));
+  const counts: DumpTable[] = tables.map((name) => ({
+    name,
+    rows: countMap.get(name) ?? 0,
+  }));
+
+  const criticalTables = CRITICAL_TABLES.filter((table) => tables.includes(table));
+  const checksumQuery = criticalTables
+    .map(
+      (table) =>
+        `select ${quoteLiteral(table)} as name, count(*)::text as count, ` +
+        `md5(coalesce(string_agg(to_jsonb(t)::text, '|' order by to_jsonb(t)::text), '')) as hash ` +
+        `from ${quoteIdent(table)} t`,
+    )
+    .join(" union all ");
+  const checksumRows = await chunkedRows(sql, async (tx) => {
+    if (!checksumQuery) return [] as { name: string; hash: string }[];
+    return tx.unsafe<{ name: string; hash: string }[]>(checksumQuery);
   });
   const checksums: Record<string, string> = {};
-  for (const table of CRITICAL_TABLES) {
-    if (!tables.includes(table)) continue;
-    checksums[table] = (await computeTableChecksum(sql, table)).checksum;
-  }
+  for (const row of checksumRows) checksums[row.name] = row.hash;
   return {
     format: "chatmesh-backup",
     version: 1,

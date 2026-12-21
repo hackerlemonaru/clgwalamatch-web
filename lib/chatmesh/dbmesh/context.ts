@@ -1,7 +1,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
-/** Per-operation writer authority (partition + epoch) for DatabaseMesh. */
-export type WriterContext = { partitionKey: string; epoch: number };
+/** Per-operation writer authority (partition, epoch and optional bounded lease). */
+export type WriterContext = {
+  partitionKey: string;
+  epoch: number;
+  /** Fencing token issued by the control placement (optional in legacy/tests). */
+  fencingToken?: string | null;
+  /** Authority lease expiry in epoch milliseconds from the control plane. */
+  authorityValidUntil?: number | null;
+};
 
 const globalForWriter = globalThis as unknown as {
   __cwmWriterContext?: AsyncLocalStorage<WriterContext>;

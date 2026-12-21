@@ -23,6 +23,7 @@ import {
   copyAttachmentIntentToPartition,
   meshAppRoutingEnabled,
   meshRouteErrorCode,
+  recordMessageRoute,
   resolveMessageMatchId,
   withConversationRead,
   withConversationTransaction,
@@ -63,6 +64,8 @@ function routeFail(
   const code = meshRouteErrorCode(error);
   if (!code) return null;
   if (code === "NOT_FOUND") return chatFail("NOT_FOUND");
+  if (code === "AUTH_REVOKED") return chatFail("AUTH_REVOKED");
+  if (code === "SAFETY_BLOCKED") return chatFail("SAFETY_BLOCKED");
   // Writer paused during transfer or partition unreachable: the client keeps the
   // operation pending and retries the same endpoint without a DATABASE_URL change.
   return chatFail("UNAVAILABLE");
@@ -138,12 +141,22 @@ export async function sendChatMessage(
   }
 
   try {
-    const result = await withConversationTransaction(data.matchId, async (tx) => {
-      if (data.mediaKey) {
-        await copyAttachmentIntentToPartition(tx, data.mediaKey, userId, data.kind);
-      }
-      return appendMessage(tx, { ...data, senderId: userId });
-    });
+    const result = await withConversationTransaction(
+      data.matchId,
+      async (tx) => {
+        if (data.mediaKey) {
+          await copyAttachmentIntentToPartition(tx, data.mediaKey, userId, data.kind);
+        }
+        return appendMessage(tx, { ...data, senderId: userId });
+      },
+      { actorId: userId },
+    );
+    if (result.status === "created") {
+      await recordMessageRoute({
+        messageId: result.message.id,
+        matchId: data.matchId,
+      }).catch(() => undefined);
+    }
 
     if (result.status === "not_found") return chatFail("NOT_FOUND");
     if (result.status === "safety_blocked") return chatFail("SAFETY_BLOCKED");
@@ -205,13 +218,16 @@ export async function editChatMessage(
   try {
     const matchId = await messageRouteMatch(parsed.data.messageId);
     if (!matchId) return chatFail("NOT_FOUND");
-    const result = await withConversationTransaction(matchId, (tx) =>
-      editMessage(tx, {
-        messageId: parsed.data.messageId,
-        senderId: userId,
-        body: parsed.data.body,
-        expectedRevision: parsed.data.expectedRevision,
-      }),
+    const result = await withConversationTransaction(
+      matchId,
+      (tx) =>
+        editMessage(tx, {
+          messageId: parsed.data.messageId,
+          senderId: userId,
+          body: parsed.data.body,
+          expectedRevision: parsed.data.expectedRevision,
+        }),
+      { actorId: userId },
     );
     if (result.status === "not_found") return chatFail("NOT_FOUND");
     if (result.status === "safety_blocked") return chatFail("SAFETY_BLOCKED");
@@ -241,8 +257,10 @@ export async function deleteChatMessage(
   try {
     const matchId = await messageRouteMatch(parsed.data.messageId);
     if (!matchId) return chatFail("NOT_FOUND");
-    const result = await withConversationTransaction(matchId, (tx) =>
-      deleteMessage(tx, { messageId: parsed.data.messageId, senderId: userId }),
+    const result = await withConversationTransaction(
+      matchId,
+      (tx) => deleteMessage(tx, { messageId: parsed.data.messageId, senderId: userId }),
+      { actorId: userId },
     );
     if (result.status === "not_found") return chatFail("NOT_FOUND");
     if (result.status === "safety_blocked") return chatFail("SAFETY_BLOCKED");
@@ -276,8 +294,10 @@ export async function hideChatMessage(
   try {
     const matchId = await messageRouteMatch(parsed.data.messageId);
     if (!matchId) return chatFail("NOT_FOUND");
-    const result = await withConversationTransaction(matchId, (tx) =>
-      hideMessage(tx, { messageId: parsed.data.messageId, userId }),
+    const result = await withConversationTransaction(
+      matchId,
+      (tx) => hideMessage(tx, { messageId: parsed.data.messageId, userId }),
+      { actorId: userId, allowBlocked: true },
     );
     if (result.status === "not_found") return chatFail("NOT_FOUND");
     if (result.status === "safety_blocked") return chatFail("SAFETY_BLOCKED");
@@ -305,13 +325,16 @@ export async function updateChatReceipt(
   if (!parsed.success) return chatFail("VALIDATION_ERROR");
 
   try {
-    const result = await withConversationTransaction(parsed.data.matchId, (tx) =>
-      updateReceipt(tx, {
-        matchId: parsed.data.matchId,
-        userId,
-        kind: parsed.data.kind,
-        sequence: parsed.data.sequence,
-      }),
+    const result = await withConversationTransaction(
+      parsed.data.matchId,
+      (tx) =>
+        updateReceipt(tx, {
+          matchId: parsed.data.matchId,
+          userId,
+          kind: parsed.data.kind,
+          sequence: parsed.data.sequence,
+        }),
+      { actorId: userId },
     );
     if (result.status === "not_found") return chatFail("NOT_FOUND");
     if (result.status === "safety_blocked") return chatFail("SAFETY_BLOCKED");
@@ -331,16 +354,19 @@ export async function getChatSync(
   if (!Number.isFinite(input.after) || input.after < 0)
     return chatFail("VALIDATION_ERROR");
   try {
-    const page = await withConversationRead(input.matchId, (db) =>
-      syncConversation(
-        {
-          matchId: input.matchId,
-          userId,
-          after: Math.floor(input.after),
-          limit: input.limit,
-        },
-        db,
-      ),
+    const page = await withConversationRead(
+      input.matchId,
+      (db) =>
+        syncConversation(
+          {
+            matchId: input.matchId,
+            userId,
+            after: Math.floor(input.after),
+            limit: input.limit,
+          },
+          db,
+        ),
+      { actorId: userId },
     );
     if (!page) return chatFail("NOT_FOUND");
     return { ok: true, data: page };
@@ -357,16 +383,19 @@ export async function getChatHistory(
   input: { matchId: string; before?: number | null; limit?: number },
 ): Promise<ChatResult<{ messages: CanonicalMessage[]; hasMore: boolean }>> {
   try {
-    const page = await withConversationRead(input.matchId, (db) =>
-      historyPage(
-        {
-          matchId: input.matchId,
-          userId,
-          beforeSequence: input.before ?? null,
-          limit: input.limit,
-        },
-        db,
-      ),
+    const page = await withConversationRead(
+      input.matchId,
+      (db) =>
+        historyPage(
+          {
+            matchId: input.matchId,
+            userId,
+            beforeSequence: input.before ?? null,
+            limit: input.limit,
+          },
+          db,
+        ),
+      { actorId: userId },
     );
     if (!page) return chatFail("NOT_FOUND");
     return { ok: true, data: page };
@@ -383,19 +412,23 @@ export async function getChatReceipts(
   matchId: string,
 ): Promise<ChatResult<ReceiptState>> {
   try {
-    const data = await withConversationRead(matchId, async (db) => {
-      const { matches } = await import("@/lib/db/schema");
-      const { eq } = await import("drizzle-orm");
-      const [match] = await db
-        .select({ userA: matches.userA, userB: matches.userB })
-        .from(matches)
-        .where(eq(matches.id, matchId))
-        .limit(1);
-      if (!match) return null;
-      if (match.userA !== userId && match.userB !== userId) return null;
-      const partnerId = match.userA === userId ? match.userB : match.userA;
-      return receiptState(matchId, userId, partnerId, db);
-    });
+    const data = await withConversationRead(
+      matchId,
+      async (db) => {
+        const { matches } = await import("@/lib/db/schema");
+        const { eq } = await import("drizzle-orm");
+        const [match] = await db
+          .select({ userA: matches.userA, userB: matches.userB })
+          .from(matches)
+          .where(eq(matches.id, matchId))
+          .limit(1);
+        if (!match) return null;
+        if (match.userA !== userId && match.userB !== userId) return null;
+        const partnerId = match.userA === userId ? match.userB : match.userA;
+        return receiptState(matchId, userId, partnerId, db);
+      },
+      { actorId: userId },
+    );
     if (!data) return chatFail("NOT_FOUND");
     return { ok: true, data };
   } catch (error) {

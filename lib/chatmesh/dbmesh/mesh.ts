@@ -10,7 +10,14 @@ import {
   users,
 } from "@/lib/db/schema";
 import { withWriterContext } from "./context";
-import { quoteIdent, type DatabaseNodeAdapter } from "./adapters";
+import { type DatabaseNodeAdapter } from "./adapters";
+import {
+  assertExclusiveRestoreAllowed,
+  cleanupPartitionStaging,
+  promoteStagedPartition,
+  stagePartitionSnapshot,
+  verifyStagedPartition,
+} from "./partition-transfer";
 
 export type Placement = {
   partitionKey: string;
@@ -21,6 +28,8 @@ export type Placement = {
   version: number;
   replicationState: string;
   migrationState: string;
+  fencingToken: string | null;
+  authorityValidUntil: Date | null;
 };
 
 export type TransferResult = {
@@ -37,81 +46,9 @@ export type TransferResult = {
   durationMs: number;
 };
 
-const FENCE_EXCLUDED_TABLES = new Set([
-  "writer_fences",
-  "replication_changes",
-  "partition_replication_state",
-]);
-
 function partitionForConversationId(conversationId: string): string {
   const digest = createHash("sha256").update(conversationId).digest("hex");
   return `conv-${digest.slice(0, 2)}`;
-}
-
-async function listPublicTables(adapter: DatabaseNodeAdapter): Promise<string[]> {
-  const rows = await adapter.sql<{ relname: string }[]>`
-    select c.relname
-    from pg_class c
-    join pg_namespace n on n.oid = c.relnamespace
-    where n.nspname = 'public' and c.relkind = 'r'
-    order by c.relname
-  `;
-  return rows.map((row) => row.relname);
-}
-
-async function orderTablesByDependency(
-  adapter: DatabaseNodeAdapter,
-  tables: string[],
-): Promise<string[]> {
-  const known = new Set(tables);
-  const rows = await adapter.sql<{ child: string; parent: string }[]>`
-    select child.relname as child, parent.relname as parent
-    from pg_constraint con
-    join pg_class child on child.oid = con.conrelid
-    join pg_class parent on parent.oid = con.confrelid
-    join pg_namespace n on n.oid = child.relnamespace
-    where con.contype = 'f' and n.nspname = 'public'
-  `;
-  const children = new Map<string, Set<string>>();
-  const parents = new Map<string, Set<string>>();
-  for (const table of tables) {
-    children.set(table, new Set());
-    parents.set(table, new Set());
-  }
-  for (const row of rows) {
-    if (!known.has(row.child) || !known.has(row.parent) || row.child === row.parent)
-      continue;
-    children.get(row.parent)!.add(row.child);
-    parents.get(row.child)!.add(row.parent);
-  }
-  const ready = tables.filter((table) => parents.get(table)!.size === 0).sort();
-  const ordered: string[] = [];
-  while (ready.length > 0) {
-    const next = ready.shift()!;
-    ordered.push(next);
-    for (const child of children.get(next)!) {
-      const remaining = parents.get(child)!;
-      remaining.delete(next);
-      if (remaining.size === 0) {
-        ready.push(child);
-        ready.sort();
-      }
-    }
-  }
-  for (const table of tables) if (!ordered.includes(table)) ordered.push(table);
-  return ordered;
-}
-
-async function tableDigest(
-  adapter: DatabaseNodeAdapter,
-  table: string,
-): Promise<{ rows: number; checksum: string }> {
-  const rows = await adapter.sql<{ count: string; hash: string }[]>`
-    select count(*)::text as count,
-           md5(coalesce(string_agg(t::text, '|' order by t::text), '')) as hash
-    from ${adapter.sql(table)} t
-  `;
-  return { rows: Number(rows[0]!.count), checksum: rows[0]!.hash };
 }
 
 /**
@@ -164,6 +101,7 @@ export class DatabaseMesh {
       failoverEligible: true,
       lastValidatedAt: new Date(),
       fencingToken: randomUUID(),
+      authorityValidUntil: new Date(Date.now() + 15_000),
       notes: "DatabaseMesh placement",
     });
     return (await this.getPlacement(partitionKey))!;
@@ -186,6 +124,10 @@ export class DatabaseMesh {
       version: row.version,
       replicationState: row.replicationState,
       migrationState: row.migrationState,
+      fencingToken: row.fencingToken ?? null,
+      authorityValidUntil: row.authorityValidUntil
+        ? new Date(row.authorityValidUntil)
+        : null,
     };
   }
 
@@ -244,6 +186,7 @@ export class DatabaseMesh {
       failoverEligible: true,
       lastValidatedAt: new Date(),
       fencingToken: randomUUID(),
+      authorityValidUntil: new Date(Date.now() + 15_000),
       notes: "DatabaseMesh derived placement",
     });
     return (await this.getPlacement(partitionKey))!;
@@ -269,6 +212,8 @@ export class DatabaseMesh {
     /** Test/chaos hooks. Production callers should not set these. */
     onAfterSync?: () => Promise<void> | void;
     onBeforePromote?: () => Promise<void> | void;
+    onDuringCopy?: (table: string) => Promise<void> | void;
+    onDuringImport?: () => Promise<void> | void;
   }): Promise<TransferResult> {
     const started = Date.now();
     const placement = await this.getPlacement(input.partitionKey);
@@ -276,6 +221,7 @@ export class DatabaseMesh {
     const source = this.node(placement.writerNodeId);
     const target = this.node(input.toNodeId);
     if (source.id === target.id) throw new Error("mesh_same_node_transfer");
+    const transferToken = randomUUID();
     const [sourceActive, targetActive] = await Promise.all([
       source.readFenceEpoch(input.partitionKey),
       target.readFenceEpoch(input.partitionKey),
@@ -339,6 +285,8 @@ export class DatabaseMesh {
           replicationState: "pending",
           fencedAt: new Date(),
           routeEpoch: newEpoch,
+          fencingToken: transferToken,
+          authorityValidUntil: null,
           version: claimVersion,
           updatedAt: new Date(),
           notes: `Transfer claimed ${source.id} -> ${target.id} at epoch ${newEpoch}`,
@@ -371,102 +319,51 @@ export class DatabaseMesh {
         );
       if (input.onAfterFence) await input.onAfterFence();
 
-      // 2. Copy a consistent snapshot from the fenced source to target.
+      // 2. Copy ONLY this partition into scoped staging tables on the target
+      //    from a repeatable-read source snapshot. Unrelated partitions on
+      //    the source and on the target are never read for replacement or
+      //    truncated.
       step = "sync";
-      const allTables = await listPublicTables(source);
-      const tables = allTables.filter((name) => !FENCE_EXCLUDED_TABLES.has(name));
-      const targetTables = new Set(await listPublicTables(target));
-      const missing = tables.filter((name) => !targetTables.has(name));
-      if (missing.length > 0) {
-        throw new Error(`mesh_target_schema_missing:${missing.slice(0, 5).join(",")}`);
-      }
-      const ordered = await orderTablesByDependency(source, tables);
-      let rowCount = 0;
-      const snapshotDigests = new Map<string, { rows: number; checksum: string }>();
-      await source.sql.begin("isolation level repeatable read read only", async (stx) => {
-        await target.sql.begin(async (ttx) => {
-          const truncateList = ordered.map(quoteIdent).join(", ");
-          if (truncateList) {
-            await ttx.unsafe(`truncate table ${truncateList} cascade`);
-          }
-          for (const table of ordered) {
-            const columns = await ttx<
-              { column_name: string; is_generated: string; is_identity: string }[]
-            >`
-              select column_name, is_generated, is_identity
-              from information_schema.columns
-              where table_schema = 'public' and table_name = ${table}
-              order by ordinal_position
-            `;
-            const insertable = columns.filter(
-              (column) => column.is_generated !== "ALWAYS",
-            );
-            if (insertable.length === 0) continue;
-            const columnList = insertable
-              .map((column) => `"${column.column_name.replace(/"/g, '""')}"`)
-              .join(", ");
-            const overriding = insertable.some(
-              (column) => column.is_identity === "ALWAYS",
-            )
-              ? "overriding system value "
-              : "";
-            let offset = 0;
-            const chunk = 500;
-            for (;;) {
-              const rows = await stx<{ rows: Record<string, unknown>[] }[]>`
-                select coalesce(jsonb_agg(to_jsonb(t)), '[]'::jsonb) as rows
-                from (
-                  select * from ${stx(table)} order by ctid limit ${chunk} offset ${offset}
-                ) t
-              `;
-              const batch = rows[0]?.rows ?? [];
-              if (batch.length === 0) break;
-              // One set-based insert per chunk instead of one network round
-              // trip per row.
-              await ttx.unsafe(
-                `insert into ${quoteIdent(table)} (${columnList}) ${overriding}select ${columnList} from jsonb_populate_recordset(null::${quoteIdent(table)}, $1::text::jsonb)`,
-                [JSON.stringify(batch)],
-              );
-              rowCount += batch.length;
-              offset += batch.length;
-              if (batch.length < chunk) break;
-            }
-          }
-        });
-        // Digest the source inside the same repeatable-read snapshot so the
-        // verification cannot race with unrelated post-snapshot writes.
-        for (const table of ordered) {
-          const rows = await stx<{ count: string; hash: string }[]>`
-            select count(*)::text as count,
-                   md5(coalesce(string_agg(t::text, '|' order by t::text), '')) as hash
-            from ${stx(table)} t
-          `;
-          snapshotDigests.set(table, {
-            rows: Number(rows[0]!.count),
-            checksum: rows[0]!.hash,
-          });
-        }
+      const snapshot = await stagePartitionSnapshot({
+        source,
+        target,
+        partitionKey: input.partitionKey,
+        sourceEpoch: placement.ownershipEpoch,
+        matchId: input.partitionKey.startsWith("conv-")
+          ? await this.resolveMatchIdForPartition(input.partitionKey)
+          : input.partitionKey,
+        onProgress: async (table) => {
+          if (input.onDuringCopy) await input.onDuringCopy(table);
+        },
       });
+      const tablesCount = Object.keys(snapshot.digests).length;
       await updateTransfer("syncing", {
-        details: { newEpoch, tables: ordered.length, rows: rowCount },
+        details: {
+          newEpoch,
+          tables: tablesCount,
+          rows: snapshot.rows,
+          stagingTransferId: snapshot.transferId,
+          context: {
+            matchId: snapshot.context.matchId,
+            members: snapshot.context.members,
+          },
+        },
       });
       if (input.onAfterSync) await input.onAfterSync();
 
-      // 3. Verify content and counts on the target against the snapshot.
+      // 3. Verify staged content against the snapshot before touching target
+      //    authoritative tables. Verify only the intended partition.
       step = "verify";
       let checksums = 0;
-      for (const table of ordered) {
-        const src = snapshotDigests.get(table)!;
-        const dst = await tableDigest(target, table);
-        if (src.rows !== dst.rows || src.checksum !== dst.checksum) {
-          throw new Error(
-            `mesh_verify_failed:${table}:rows ${src.rows}/${dst.rows} checksum mismatch=${src.checksum !== dst.checksum}`,
-          );
-        }
-        checksums += 1;
-      }
+      checksums = await verifyStagedPartition(target, snapshot);
       await updateTransfer("verified", {
-        details: { newEpoch, tables: ordered.length, rows: rowCount, checksums },
+        details: {
+          newEpoch,
+          tables: tablesCount,
+          rows: snapshot.rows,
+          checksums,
+          stagingTransferId: snapshot.transferId,
+        },
       });
       await this.control
         .update(databasePlacements)
@@ -486,9 +383,10 @@ export class DatabaseMesh {
       if (input.onBeforePromote) await input.onBeforePromote();
 
       // 4. Post-fence the source first, then promote the target's fence, then
-      //    atomically switch the placement CAS. If any later step fails, the
-      //    source's strictly higher fence and the still-paused placement make
-      //    rollback safe (next epoch > every reachable or post-fenced epoch).
+      //    atomically import staged rows into target authoritative tables in
+      //    one partition-scoped transaction, then switch the placement CAS.
+      //    If any later step fails, staging remains for retry/cleanup and the
+      //    still-paused placement makes rollback safe.
       step = "post_fence_source";
       await source.setFenceEpoch(
         input.partitionKey,
@@ -496,7 +394,19 @@ export class DatabaseMesh {
         `${input.actor}:post_fence`,
       );
       step = "promote_target";
-      await target.setFenceEpoch(input.partitionKey, newEpoch, `${input.actor}:promote`);
+      await target.setFenceEpoch(input.partitionKey, newEpoch, `${input.actor}:promote`, {
+        fencingToken: transferToken,
+      });
+      step = "promote_data";
+      if (input.onDuringImport) await input.onDuringImport();
+      const imported = await promoteStagedPartition({
+        target,
+        snapshot,
+        recordBaselineFromNodeId: source.id,
+        onAfterDelete: async () => {
+          if (input.onDuringImport) await input.onDuringImport();
+        },
+      });
       step = "promote_placement";
       const updated = await this.control
         .update(databasePlacements)
@@ -511,7 +421,9 @@ export class DatabaseMesh {
           lastValidatedAt: new Date(),
           lastCheckpointAt: new Date(),
           fencedAt: null,
-          fencingToken: randomUUID(),
+          fencingToken: transferToken,
+          authorityValidUntil: new Date(Date.now() + 15_000),
+          authorityHolder: input.actor,
           failoverEligible: true,
           version: claimVersion + 1,
           updatedAt: new Date(),
@@ -529,11 +441,24 @@ export class DatabaseMesh {
         throw new Error("mesh_placement_cas_failed");
       }
 
+      // Cleanup is recoverable: if it fails or the process stops here, the
+      // next transfer/rollback clears stale staging for this partition.
+      step = "cleanup_staging";
+      await cleanupPartitionStaging(target, input.partitionKey);
+      await cleanupPartitionStaging(source, input.partitionKey);
+
       const cutoverAt = new Date();
       await updateTransfer("completed", {
         cutoverAt,
         completedAt: new Date(),
-        details: { newEpoch, tables: ordered.length, rows: rowCount, checksums },
+        details: {
+          newEpoch,
+          tables: tablesCount,
+          rows: snapshot.rows,
+          checksums: imported.checksums,
+          stagingTransferId: snapshot.transferId,
+          stagingCleaned: true,
+        },
       });
       return {
         transferId,
@@ -543,9 +468,9 @@ export class DatabaseMesh {
         fromEpoch: placement.ownershipEpoch,
         toEpoch: newEpoch,
         state: "completed",
-        tables: ordered.length,
-        rows: rowCount,
-        checksums,
+        tables: tablesCount,
+        rows: snapshot.rows,
+        checksums: imported.checksums,
         durationMs: Date.now() - started,
       };
     } catch (error) {
@@ -598,7 +523,10 @@ export class DatabaseMesh {
     const nextEpoch =
       Math.max(placement.ownershipEpoch, placement.routeEpoch ?? 0, ...reachableFences) +
       1;
-    await source.setFenceEpoch(input.partitionKey, nextEpoch, `${input.actor}:rollback`);
+    const rollbackToken = randomUUID();
+    await source.setFenceEpoch(input.partitionKey, nextEpoch, `${input.actor}:rollback`, {
+      fencingToken: rollbackToken,
+    });
     const updated = await this.control
       .update(databasePlacements)
       .set({
@@ -609,7 +537,8 @@ export class DatabaseMesh {
         migrationState: "steady",
         replicationState: "caught_up",
         migrationTargetNodeId: null,
-        fencingToken: randomUUID(),
+        fencingToken: rollbackToken,
+        authorityValidUntil: new Date(Date.now() + 15_000),
         fencedAt: null,
         version: placement.version + 1,
         updatedAt: new Date(),
@@ -623,7 +552,69 @@ export class DatabaseMesh {
       )
       .returning({ id: databasePlacements.id });
     if (updated.length === 0) throw new Error("mesh_rollback_cas_failed");
+    // Recoverable cleanup: clear staging left by a failed transfer on every
+    // reachable node (an unreachable node is cleaned by its next transfer).
+    await Promise.allSettled(
+      this.nodeIds().map((id) =>
+        cleanupPartitionStaging(this.node(id), input.partitionKey),
+      ),
+    );
     return (await this.getPlacement(input.partitionKey))!;
+  }
+
+  /**
+   * Resolves the conversation match id for a derived partition key. Partition
+   * keys are derived from match ids, so this scans placement metadata first and
+   * falls back to querying nodes for a matching match id prefix mapping is not
+   * stored; the deterministic hash is verified directly.
+   */
+  private async resolveMatchIdForPartition(partitionKey: string): Promise<string> {
+    const known = await this.control
+      .select({ partitionKey: databasePlacements.partitionKey })
+      .from(databasePlacements)
+      .where(eq(databasePlacements.partitionKey, partitionKey))
+      .limit(1);
+    if (!known[0]) throw new Error(`mesh_unknown_partition:${partitionKey}`);
+    // The source node holds the partition's match row. Find the match whose
+    // derived partition key equals the requested key.
+    for (const adapter of this.adapters.values()) {
+      try {
+        const rows = await adapter.sql<{ id: string }[]>`
+          select id::text as id from matches
+        `;
+        for (const row of rows) {
+          if (partitionForConversationId(row.id) === partitionKey) return row.id;
+        }
+      } catch {
+        // Ignore unreachable nodes.
+      }
+    }
+    throw new Error(`mesh_partition_match_missing:${partitionKey}`);
+  }
+
+  /**
+   * B73 guard wrapper: whole-database restore is a separate operation and is
+   * allowed only for an exclusively allocated, allowlisted recovery target.
+   */
+  async restoreWholeDatabaseExclusive(input: {
+    targetNodeId: string;
+    targetUrl: string;
+    confirmedExclusiveTarget: boolean;
+    allowlistHosts?: string[];
+    isControlDatabase?: boolean;
+  }): Promise<never> {
+    const placements = await this.control
+      .select({ id: databasePlacements.id })
+      .from(databasePlacements)
+      .where(eq(databasePlacements.writerNodeId, input.targetNodeId));
+    assertExclusiveRestoreAllowed({
+      targetUrl: input.targetUrl,
+      confirmedExclusiveTarget: input.confirmedExclusiveTarget,
+      allowlistHosts: input.allowlistHosts,
+      placementCountForTarget: placements.length,
+      isControlDatabase: input.isControlDatabase,
+    });
+    throw new Error("whole_db_restore_not_implemented_in_partition_transfer");
   }
 
   /**

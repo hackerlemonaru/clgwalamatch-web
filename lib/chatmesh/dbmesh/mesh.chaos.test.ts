@@ -261,12 +261,21 @@ describe.skipIf(!hasDb)("DatabaseMesh failover safety under injected failures", 
         ageVerifiedAt: new Date(),
       },
     ]);
-    const [match] = await adapterA.db
-      .insert(matches)
-      .values({ userA: u1 < u2 ? u1 : u2, userB: u1 < u2 ? u2 : u1 })
-      .returning({ id: matches.id });
-    const matchId = match!.id;
-    const partitionKey = DatabaseMesh.partitionForConversation(matchId);
+    let matchId = "";
+    let partitionKey = "";
+    // Pick a match whose derived shard is not already populated by an earlier
+    // test in this shared isolated database (partitions are hashed buckets).
+    for (let attempt = 0; attempt < 128; attempt += 1) {
+      const [match] = await adapterA.db
+        .insert(matches)
+        .values({ userA: u1 < u2 ? u1 : u2, userB: u1 < u2 ? u2 : u1 })
+        .returning({ id: matches.id });
+      matchId = match!.id;
+      partitionKey = DatabaseMesh.partitionForConversation(matchId);
+      if (!createdPartitions.includes(partitionKey)) break;
+      await adapterA.db.delete(matches).where(eq(matches.id, matchId));
+    }
+    expect(createdPartitions).not.toContain(partitionKey);
     createdPartitions.push(partitionKey);
     await usingMesh.ensurePlacement(partitionKey, nodeAId, 1);
     await adapterA.setFenceEpoch(partitionKey, 1, `chaos:${tag}:init`);
@@ -389,7 +398,9 @@ describe.skipIf(!hasDb)("DatabaseMesh failover safety under injected failures", 
       actor: "chaos-operator",
     });
     adapterB.offline = false;
-    expect(await countMessages(adapterB, p.matchId)).toBe(5);
+    // Promotion never completed: target authoritative tables stay untouched
+    // (staged copy only, no partial import), so B owns zero authoritative messages.
+    expect(await countMessages(adapterB, p.matchId)).toBe(0);
     expect(rolledBack.writerNodeId).toBe(nodeAId);
     expect(rolledBack.ownershipEpoch).toBeGreaterThanOrEqual(4);
     expect(rolledBack.migrationState).toBe("steady");
@@ -406,20 +417,29 @@ describe.skipIf(!hasDb)("DatabaseMesh failover safety under injected failures", 
     );
     expect(resumed.status).toBe("created");
     expect(await countMessages(adapterA, p.matchId)).toBe(6);
-    // Target was never promoted: a direct epoch 2 writer is rejected there.
-    await expect(
-      withWriterContext({ partitionKey: p.partitionKey, epoch: 2 }, () =>
-        adapterB.db.transaction((tx) =>
-          appendMessage(tx, {
-            matchId: p.matchId,
-            senderId: p.u1,
-            clientId: `chaos-target-crash-b-${suffix}`,
-            body: "conflict on never-promoted target",
-            kind: "text",
-          }),
-        ),
-      ),
-    ).rejects.toThrow(/epoch/);
+    // Target was never promoted: a direct epoch 2 writer cannot create data
+    // there (fence epoch mismatch or no authoritative conversation rows).
+    let directTargetBlocked = false;
+    try {
+      const direct = await withWriterContext(
+        { partitionKey: p.partitionKey, epoch: 2 },
+        () =>
+          adapterB.db.transaction((tx) =>
+            appendMessage(tx, {
+              matchId: p.matchId,
+              senderId: p.u1,
+              clientId: `chaos-target-crash-b-${suffix}`,
+              body: "conflict on never-promoted target",
+              kind: "text",
+            }),
+          ),
+      );
+      directTargetBlocked = direct.status === "not_found";
+    } catch (error) {
+      directTargetBlocked = /epoch/.test(String(error));
+    }
+    expect(directTargetBlocked).toBe(true);
+    expect(await countMessages(adapterB, p.matchId)).toBe(0);
   }, 60_000);
 
   it("control plane unavailable during promotion fails closed and rollback fences both nodes", async () => {

@@ -7,6 +7,7 @@ import { requireVerifiedUserId } from "@/lib/auth/guard";
 import { getSession } from "@/lib/auth/session";
 import { fail, ok, type ActionResult } from "@/lib/contracts/result";
 import { getDb } from "@/lib/db";
+import { meshAppRoutingEnabled } from "@/lib/chatmesh/dbmesh/app-router";
 import {
   samacharComments,
   samacharPosts,
@@ -398,6 +399,10 @@ export async function ownerBanSamacharUser(input: {
     // 30-day session rows behind that every gate has to bounce.
     await tx.delete(sessions).where(eq(sessions.userId, parsed.data.userId));
   });
+  if (meshAppRoutingEnabled()) {
+    const { enqueueSessionRevocation } = await import("@/lib/chatmesh/dbmesh/app-router");
+    await enqueueSessionRevocation(parsed.data.userId).catch(() => 0);
+  }
 
   logger.info("samachar_owner_ban", {
     ownerId: owner.userId,

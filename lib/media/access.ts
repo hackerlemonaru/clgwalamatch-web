@@ -134,6 +134,15 @@ export async function canViewMedia(
         return !(await blockedBetween(userId, event.hostId));
       }
       case "chat": {
+        // Deleted or banned owners must not have private media restored from a
+        // stale partition copy, and a queued/confirmed deletion always denies.
+        if (!(await ownerIsActive(parsed.ownerId))) return false;
+        const [controlDeletion] = await getDb()
+          .select({ id: deletionJobs.id })
+          .from(deletionJobs)
+          .where(eq(deletionJobs.objectKey, key))
+          .limit(1);
+        if (controlDeletion) return false;
         let row: { id: string; matchId: string; deletedAt: Date | null } | null = null;
         if (meshAppRoutingEnabled()) {
           // Chat messages live in conversation partitions. Find the row on any
@@ -149,6 +158,10 @@ export async function canViewMedia(
                 limit 1
               `;
               if (rows[0]) {
+                const jobs = await node.sql<{ id: string }[]>`
+                  select id::text as id from deletion_jobs where object_key = ${key} limit 1
+                `;
+                if (jobs[0]) return false;
                 row = {
                   id: rows[0].id,
                   matchId: rows[0].match_id,
@@ -172,12 +185,7 @@ export async function canViewMedia(
                 // Ignore unreachable standby for preview denial check.
               }
             }
-            const [job] = await getDb()
-              .select({ id: deletionJobs.id })
-              .from(deletionJobs)
-              .where(eq(deletionJobs.objectKey, key))
-              .limit(1);
-            return !job;
+            return true;
           }
           if (row.deletedAt) return false;
           const match = await withConversationRead(row.matchId, async (pdb) => {
@@ -202,6 +210,7 @@ export async function canViewMedia(
           .from(messages)
           .where(and(eq(messages.mediaKey, key), eq(messages.sender, parsed.ownerId)))
           .limit(1);
+        // Legacy path shares the control deletion manifest check above.
         if (!legacyRow) {
           if (parsed.ownerId !== userId) return false;
           const [job] = await getDb()

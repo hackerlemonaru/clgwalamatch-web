@@ -32,6 +32,7 @@ import {
   parseDump,
   r2ConfigFromEnv,
   collectSchemaVersion,
+  isSchemaCompatible,
   restoreEncryptedStream,
   restoreParsedDump,
   verifyRestoredCounts,
@@ -217,10 +218,10 @@ async function main() {
   // checksums and schema compatibility against the manifest as well.
   const integrity = await verifyRestoredIntegrity(target, manifest);
   const targetSchemaVersion = await collectSchemaVersion(target);
-  const schemaCompatible =
-    manifest.schemaVersion === undefined ||
-    manifest.schemaVersion === null ||
-    (targetSchemaVersion !== null && targetSchemaVersion >= manifest.schemaVersion);
+  const schemaCompatible = isSchemaCompatible(
+    manifest.schemaVersion,
+    targetSchemaVersion,
+  );
 
   // Preserved records: deletion/revocation tables must match the manifest count.
   const preserved: Record<string, { expected: number; actual: number }> = {};

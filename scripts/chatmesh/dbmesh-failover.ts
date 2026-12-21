@@ -19,8 +19,19 @@
  *   tsx scripts/chatmesh/dbmesh-failover.ts --transfer --partition=<key> --to=B --actor=operator
  *   tsx scripts/chatmesh/dbmesh-failover.ts --rollback --partition=<key> --actor=operator
  *   tsx scripts/chatmesh/dbmesh-failover.ts --drill
+ *
+ * Destructive drills require CHAT_DBMESH_DRILL_ALLOWED_HOSTS (comma-separated
+ * disposable staging Neon endpoints) and take an exclusive PostgreSQL advisory
+ * lock in the control database. The control database and production hosts are
+ * always rejected by the allowlist.
  */
 import { randomUUID } from "node:crypto";
+import { setDefaultResultOrder } from "node:dns";
+
+// The lab network has flaky IPv6; Neon direct endpoints resolve AAAA first,
+// which caused intermittent 30s connect/auth timeouts. Prefer IPv4.
+setDefaultResultOrder("ipv4first");
+import postgres from "postgres";
 import { loadChatmeshEnv } from "./env";
 
 loadChatmeshEnv();
@@ -48,6 +59,58 @@ function positionalAfter(name: string): string | null {
   return flag(name);
 }
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Strict allowlist for destructive failover drills. A drill truncates every
+ * public table on the target and fences rows on the source, so it must only
+ * ever run against explicitly listed disposable staging databases. The
+ * control database and production databases are always rejected.
+ */
+function assertDrillAllowlist(urls: { A: string; B: string; control: string }) {
+  const allowedHosts = (process.env.CHAT_DBMESH_DRILL_ALLOWED_HOSTS ?? "")
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const allowedDbs = (process.env.CHAT_DBMESH_DRILL_ALLOWED_DATABASES ?? "neondb")
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  if (allowedHosts.length === 0) {
+    throw new Error(
+      "drill_allowlist_missing: set CHAT_DBMESH_DRILL_ALLOWED_HOSTS to the disposable staging Neon hosts",
+    );
+  }
+  const seen = new Set<string>();
+  for (const [role, raw] of [
+    ["A", urls.A],
+    ["B", urls.B],
+  ] as const) {
+    const url = new URL(raw);
+    const dbName = url.pathname.replace(/^\//, "");
+    if (!["postgres:", "postgresql:"].includes(url.protocol)) {
+      throw new Error(`drill_allowlist_bad_protocol:${role}`);
+    }
+    if (!allowedHosts.includes(url.hostname)) {
+      throw new Error(`drill_allowlist_host_rejected:${role}:${url.hostname}`);
+    }
+    if (!allowedDbs.includes(dbName)) {
+      throw new Error(`drill_allowlist_database_rejected:${role}:${dbName}`);
+    }
+    if (
+      /prod|live|clgwalamatch|proud-wind/i.test(url.hostname) ||
+      /prod|live/i.test(dbName)
+    ) {
+      throw new Error(`drill_allowlist_production_marker:${role}`);
+    }
+    const identity = `${url.hostname}/${dbName}`;
+    if (seen.has(identity)) throw new Error(`drill_allowlist_same_database:${role}`);
+    seen.add(identity);
+    const control = new URL(urls.control);
+    if (control.hostname === url.hostname && control.pathname === url.pathname) {
+      throw new Error(`drill_allowlist_control_database:${role}`);
+    }
+  }
+}
 
 async function build() {
   if (!process.env.DATABASE_URL)
@@ -133,7 +196,46 @@ async function check() {
 }
 
 async function drill() {
-  const ctx = await build();
+  const controlUrl = process.env.DATABASE_URL ?? "";
+  assertDrillAllowlist({
+    A: flag("url-a") ?? process.env.CHAT_NEON_DATABASE_URL_2 ?? "",
+    B: flag("url-b") ?? process.env.CHAT_NEON_DATABASE_URL_3B ?? "",
+    control: controlUrl,
+  });
+  // Exclusive cross-process drill lock in the control database. Never run two
+  // destructive drills (or a drill and an operator transfer) at the same time.
+  const lockSql = postgres(controlUrl, { max: 1, connect_timeout: 10 });
+  const lockConn = await lockSql.reserve();
+  const [lockRow] = await lockConn<{ locked: boolean }[]>`
+    select pg_try_advisory_lock(hashtextextended('chatmesh-dbmesh-drill', 0)) as locked
+  `;
+  if (!lockRow?.locked) {
+    console.error("[drill] lock busy: another drill is running; refusing to start");
+    lockConn.release();
+    await lockSql.end({ timeout: 2 }).catch(() => undefined);
+    process.exitCode = 3;
+    return;
+  }
+  console.error(`[drill] lock acquired pid=${process.pid}`);
+  let ctx: Awaited<ReturnType<typeof build>> | null = null;
+  try {
+    ctx = await build();
+    await drillBody(ctx);
+  } finally {
+    if (ctx) {
+      await ctx.adapterA.close();
+      await ctx.adapterB.close();
+    }
+    await lockConn`select pg_advisory_unlock(hashtextextended('chatmesh-dbmesh-drill', 0))`.catch(
+      () => undefined,
+    );
+    lockConn.release();
+    await lockSql.end({ timeout: 2 }).catch(() => undefined);
+    console.error("[drill] lock released");
+  }
+}
+
+async function drillBody(ctx: Awaited<ReturnType<typeof build>>) {
   const suffix = randomUUID().slice(0, 8);
   const u1 = `drill-u1-${suffix}`;
   const u2 = `drill-u2-${suffix}`;
@@ -144,6 +246,9 @@ async function drill() {
     const migB = await applyMigrationsToUrl(ctx.adapterB.url);
     report.migrations = { A: migA, B: migB };
     report.ping = { A: await ctx.adapterA.ping(), B: await ctx.adapterB.ping() };
+    console.error(
+      `[drill] migrations A=${migA.applied}/${migA.skipped} B=${migB.applied}/${migB.skipped} ping ok`,
+    );
 
     await ctx.adapterA.db.insert(users).values([
       {
@@ -266,6 +371,9 @@ async function drill() {
     await preTransfer.unsafe("commit");
     preTransfer.release();
     const transfer = await transferPromise;
+    console.error(
+      `[drill] transfer A->B ${transfer.state} epoch=${transfer.fromEpoch}->${transfer.toEpoch} rows=${transfer.rows} tables=${transfer.tables} checksums=${transfer.checksums} durationMs=${transfer.durationMs}`,
+    );
     report.transfer = {
       state: transfer.state,
       fromEpoch: transfer.fromEpoch,
@@ -346,6 +454,9 @@ async function drill() {
     const aCountAfterReject = await ctx.adapterA.sql<{ count: string }[]>`
       select count(*)::text as count from messages where match_id = ${matchId}
     `;
+    console.error(
+      `[drill] post-promotion rows=${bRows.length} contiguous=${contiguous101} oldRejected=${oldEpoch1Rejected && oldEpoch2Rejected}`,
+    );
     report.afterPromotion = {
       writerNode:
         placementAfter?.writerNodeId === ctx.nodeBId ? "B" : placementAfter?.writerNodeId,
@@ -389,6 +500,9 @@ async function drill() {
       select sequence::text as seq, client_id from messages
       where match_id = ${matchId} order by messages.sequence
     `;
+    console.error(
+      `[drill] recovery back to A state=${recover.state} epoch=${recover.toEpoch} rowsOnA=${aFinal.length} durationMs=${recover.durationMs}`,
+    );
     report.recovery = {
       state: recover.state,
       toEpoch: recover.toEpoch,
@@ -449,6 +563,7 @@ async function drill() {
       bOldRejected &&
       deletion.ok;
     report.passed = passed;
+    console.error(`[drill] result passed=${passed} elapsedMs=${Date.now() - started}`);
     report.durationMs = Date.now() - started;
     console.log(JSON.stringify(report, null, 2));
     if (!passed) process.exitCode = 1;

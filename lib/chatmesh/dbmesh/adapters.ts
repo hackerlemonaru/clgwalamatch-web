@@ -30,8 +30,10 @@ export class DatabaseNodeAdapter {
     this.url = config.url;
     this.sql = postgres(config.url, {
       max: config.maxPool ?? 5,
-      connect_timeout: 10,
-      idle_timeout: 6,
+      // Neon direct endpoints from India occasionally take >10s to connect;
+      // keep pooled sockets warm long enough to span transfer phases.
+      connect_timeout: 30,
+      idle_timeout: 60,
       prepare: false,
       onnotice: () => undefined,
       connection: {

@@ -17,6 +17,7 @@ export type Placement = {
   writerNodeId: string;
   canonicalNodeId: string | null;
   ownershipEpoch: number;
+  routeEpoch: number;
   version: number;
   replicationState: string;
   migrationState: string;
@@ -177,6 +178,7 @@ export class DatabaseMesh {
       writerNodeId: row.writerNodeId,
       canonicalNodeId: row.canonicalNodeId,
       ownershipEpoch: Number(row.ownershipEpoch),
+      routeEpoch: row.routeEpoch,
       version: row.version,
       replicationState: row.replicationState,
       migrationState: row.migrationState,
@@ -194,6 +196,12 @@ export class DatabaseMesh {
   ): Promise<T> {
     const placement = await this.getPlacement(partitionKey);
     if (!placement) throw new Error(`mesh_unknown_partition:${partitionKey}`);
+    // While a transfer is claimed, fencing, verifying or failed, the
+    // placement does not grant write authority. Callers must pause and keep
+    // the operation pending until promotion completes or rollback resumes.
+    if (placement.migrationState !== "steady") {
+      throw new Error(`mesh_writer_paused_fenced:state=${placement.migrationState}`);
+    }
     const adapter = this.node(placement.writerNodeId);
     return withWriterContext({ partitionKey, epoch: placement.ownershipEpoch }, () =>
       fn(adapter.db, placement),
@@ -254,6 +262,9 @@ export class DatabaseMesh {
     toNodeId: string;
     actor: string;
     onAfterFence?: () => Promise<void> | void;
+    /** Test/chaos hooks. Production callers should not set these. */
+    onAfterSync?: () => Promise<void> | void;
+    onBeforePromote?: () => Promise<void> | void;
   }): Promise<TransferResult> {
     const started = Date.now();
     const placement = await this.getPlacement(input.partitionKey);
@@ -266,7 +277,12 @@ export class DatabaseMesh {
       target.readFenceEpoch(input.partitionKey),
     ]);
     const newEpoch =
-      Math.max(placement.ownershipEpoch, sourceActive ?? 0, targetActive ?? 0) + 1;
+      Math.max(
+        placement.ownershipEpoch,
+        placement.routeEpoch ?? 0,
+        sourceActive ?? 0,
+        targetActive ?? 0,
+      ) + 1;
 
     const [transfer] = await this.control
       .insert(partitionTransfers)
@@ -304,22 +320,51 @@ export class DatabaseMesh {
         })
         .where(eq(partitionTransfers.id, transferId));
     };
-    let step = "fence_source";
+    const claimVersion = placement.version + 1;
+    let claimedByMe = false;
+    let step = "claim_placement";
     try {
-      // 1. Fence the source at newEpoch. The FOR SHARE lock in chat
-      //    transactions makes this wait for any in-flight writer to finish.
-      await source.setFenceEpoch(input.partitionKey, newEpoch, `${input.actor}:fence`);
-      await updateTransfer("fenced", { details: { newEpoch } });
-      await this.control
+      // 0. Exclusive claim. Only one controller can move a steady placement
+      //    into fencing at a given version. A concurrent transfer or rollback
+      //    fails here before it touches any database fence or data. While
+      //    migration_state != steady, runOnWriter pauses all affected writes.
+      const claimed = await this.control
         .update(databasePlacements)
         .set({
           migrationState: "fencing",
           replicationState: "pending",
           fencedAt: new Date(),
           routeEpoch: newEpoch,
-          version: placement.version + 1,
+          version: claimVersion,
+          updatedAt: new Date(),
+          notes: `Transfer claimed ${source.id} -> ${target.id} at epoch ${newEpoch}`,
         })
-        .where(eq(databasePlacements.partitionKey, input.partitionKey));
+        .where(
+          and(
+            eq(databasePlacements.partitionKey, input.partitionKey),
+            eq(databasePlacements.version, placement.version),
+            eq(databasePlacements.migrationState, "steady"),
+          ),
+        )
+        .returning({ id: databasePlacements.id });
+      if (claimed.length === 0) throw new Error("mesh_transfer_already_in_progress");
+      claimedByMe = true;
+      await updateTransfer("preparing", { details: { newEpoch, claimed: true } });
+
+      // 1. Fence the source at newEpoch. The FOR SHARE lock in chat
+      //    transactions makes this wait for any in-flight writer to finish.
+      step = "fence_source";
+      await source.setFenceEpoch(input.partitionKey, newEpoch, `${input.actor}:fence`);
+      await updateTransfer("fenced", { details: { newEpoch } });
+      await this.control
+        .update(databasePlacements)
+        .set({ replicationState: "pending", fencedAt: new Date(), routeEpoch: newEpoch })
+        .where(
+          and(
+            eq(databasePlacements.partitionKey, input.partitionKey),
+            eq(databasePlacements.version, claimVersion),
+          ),
+        );
       if (input.onAfterFence) await input.onAfterFence();
 
       // 2. Copy a consistent snapshot from the fenced source to target.
@@ -333,6 +378,7 @@ export class DatabaseMesh {
       }
       const ordered = await orderTablesByDependency(source, tables);
       let rowCount = 0;
+      const snapshotDigests = new Map<string, { rows: number; checksum: string }>();
       await source.sql.begin("isolation level repeatable read read only", async (stx) => {
         await target.sql.begin(async (ttx) => {
           const truncateList = ordered.map(quoteIdent).join(", ");
@@ -371,31 +417,43 @@ export class DatabaseMesh {
               `;
               const batch = rows[0]?.rows ?? [];
               if (batch.length === 0) break;
-              for (const row of batch) {
-                await ttx.unsafe(
-                  `insert into ${quoteIdent(table)} (${columnList}) ${overriding}select ${columnList} from jsonb_populate_record(null::${quoteIdent(table)}, $1::text::jsonb)`,
-                  [JSON.stringify(row)],
-                );
-              }
+              // One set-based insert per chunk instead of one network round
+              // trip per row.
+              await ttx.unsafe(
+                `insert into ${quoteIdent(table)} (${columnList}) ${overriding}select ${columnList} from jsonb_populate_recordset(null::${quoteIdent(table)}, $1::text::jsonb)`,
+                [JSON.stringify(batch)],
+              );
               rowCount += batch.length;
               offset += batch.length;
               if (batch.length < chunk) break;
             }
           }
         });
+        // Digest the source inside the same repeatable-read snapshot so the
+        // verification cannot race with unrelated post-snapshot writes.
+        for (const table of ordered) {
+          const rows = await stx<{ count: string; hash: string }[]>`
+            select count(*)::text as count,
+                   md5(coalesce(string_agg(t::text, '|' order by t::text), '')) as hash
+            from ${stx(table)} t
+          `;
+          snapshotDigests.set(table, {
+            rows: Number(rows[0]!.count),
+            checksum: rows[0]!.hash,
+          });
+        }
       });
       await updateTransfer("syncing", {
         details: { newEpoch, tables: ordered.length, rows: rowCount },
       });
+      if (input.onAfterSync) await input.onAfterSync();
 
-      // 3. Verify content and counts on source vs target.
+      // 3. Verify content and counts on the target against the snapshot.
       step = "verify";
       let checksums = 0;
       for (const table of ordered) {
-        const [src, dst] = await Promise.all([
-          tableDigest(source, table),
-          tableDigest(target, table),
-        ]);
+        const src = snapshotDigests.get(table)!;
+        const dst = await tableDigest(target, table);
         if (src.rows !== dst.rows || src.checksum !== dst.checksum) {
           throw new Error(
             `mesh_verify_failed:${table}:rows ${src.rows}/${dst.rows} checksum mismatch=${src.checksum !== dst.checksum}`,
@@ -415,12 +473,27 @@ export class DatabaseMesh {
           lastCheckpointAt: new Date(),
           migrationTargetNodeId: target.id,
         })
-        .where(eq(databasePlacements.partitionKey, input.partitionKey));
+        .where(
+          and(
+            eq(databasePlacements.partitionKey, input.partitionKey),
+            eq(databasePlacements.version, claimVersion),
+          ),
+        );
+      if (input.onBeforePromote) await input.onBeforePromote();
 
-      // 4. Promote target atomically on its own fence row, then update the
-      //    control-plane placement (authoritative switch).
-      step = "promote";
+      // 4. Post-fence the source first, then promote the target's fence, then
+      //    atomically switch the placement CAS. If any later step fails, the
+      //    source's strictly higher fence and the still-paused placement make
+      //    rollback safe (next epoch > every reachable or post-fenced epoch).
+      step = "post_fence_source";
+      await source.setFenceEpoch(
+        input.partitionKey,
+        newEpoch + 1,
+        `${input.actor}:post_fence`,
+      );
+      step = "promote_target";
       await target.setFenceEpoch(input.partitionKey, newEpoch, `${input.actor}:promote`);
+      step = "promote_placement";
       const updated = await this.control
         .update(databasePlacements)
         .set({
@@ -436,13 +509,14 @@ export class DatabaseMesh {
           fencedAt: null,
           fencingToken: randomUUID(),
           failoverEligible: true,
-          version: placement.version + 2,
+          version: claimVersion + 1,
           updatedAt: new Date(),
           notes: `Ownership transferred ${source.id} -> ${target.id} at epoch ${newEpoch}`,
         })
         .where(
           and(
             eq(databasePlacements.partitionKey, input.partitionKey),
+            eq(databasePlacements.version, claimVersion),
             eq(databasePlacements.ownershipEpoch, placement.ownershipEpoch),
           ),
         )
@@ -450,14 +524,6 @@ export class DatabaseMesh {
       if (updated.length === 0) {
         throw new Error("mesh_placement_cas_failed");
       }
-
-      // 5. Advance source fence once more so the current placement epoch can
-      //    never write to the old database.
-      await source.setFenceEpoch(
-        input.partitionKey,
-        newEpoch + 1,
-        `${input.actor}:post_fence`,
-      );
 
       const cutoverAt = new Date();
       await updateTransfer("completed", {
@@ -481,15 +547,24 @@ export class DatabaseMesh {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       await updateTransfer("failed", { failedStep: step, lastError: message });
-      await this.control
-        .update(databasePlacements)
-        .set({
-          migrationState: "rollback",
-          replicationState: "failed",
-          updatedAt: new Date(),
-        })
-        .where(eq(databasePlacements.partitionKey, input.partitionKey))
-        .catch(() => undefined);
+      // Leave the placement paused (rollback state) unless a later state
+      // already moved past this claim; never silently resume writes.
+      if (claimedByMe) {
+        await this.control
+          .update(databasePlacements)
+          .set({
+            migrationState: "rollback",
+            replicationState: "failed",
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(databasePlacements.partitionKey, input.partitionKey),
+              eq(databasePlacements.version, claimVersion),
+            ),
+          )
+          .catch(() => undefined);
+      }
       throw new Error(`mesh_transfer_failed:${step}:${message}`);
     }
   }
@@ -506,13 +581,21 @@ export class DatabaseMesh {
     const placement = await this.getPlacement(input.partitionKey);
     if (!placement) throw new Error(`mesh_unknown_partition:${input.partitionKey}`);
     const source = this.node(placement.writerNodeId);
-    const epochs = await Promise.all(
-      this.nodeIds().map((id) => this.node(id).readFenceEpoch(input.partitionKey)),
+    // Read every reachable node's fence, but never require an unreachable
+    // target: post-fencing the source before promotion and recording the
+    // claimed epoch in routeEpoch guarantee the next epoch is above any
+    // fence that could have been written, even if a node is down.
+    const probes = await Promise.allSettled(
+      this.nodeIds().map(async (id) => this.node(id).readFenceEpoch(input.partitionKey)),
+    );
+    const reachableFences = probes.flatMap((result) =>
+      result.status === "fulfilled" && result.value !== null ? [result.value] : [],
     );
     const nextEpoch =
-      Math.max(placement.ownershipEpoch, ...epochs.map((value) => value ?? 0)) + 1;
+      Math.max(placement.ownershipEpoch, placement.routeEpoch ?? 0, ...reachableFences) +
+      1;
     await source.setFenceEpoch(input.partitionKey, nextEpoch, `${input.actor}:rollback`);
-    await this.control
+    const updated = await this.control
       .update(databasePlacements)
       .set({
         writerNodeId: source.id,
@@ -521,13 +604,21 @@ export class DatabaseMesh {
         routeEpoch: nextEpoch,
         migrationState: "steady",
         replicationState: "caught_up",
+        migrationTargetNodeId: null,
         fencingToken: randomUUID(),
         fencedAt: null,
         version: placement.version + 1,
         updatedAt: new Date(),
         notes: `Rolled back to ${source.id} at epoch ${nextEpoch}`,
       })
-      .where(eq(databasePlacements.partitionKey, input.partitionKey));
+      .where(
+        and(
+          eq(databasePlacements.partitionKey, input.partitionKey),
+          eq(databasePlacements.version, placement.version),
+        ),
+      )
+      .returning({ id: databasePlacements.id });
+    if (updated.length === 0) throw new Error("mesh_rollback_cas_failed");
     return (await this.getPlacement(input.partitionKey))!;
   }
 
@@ -536,9 +627,7 @@ export class DatabaseMesh {
    * rows for a user and rebuilds a derived, non-authoritative merged projection
    * in the control database.
    */
-  async rebuildInboxProjection(
-    userId: string,
-  ): Promise<
+  async rebuildInboxProjection(userId: string): Promise<
     {
       matchId: string;
       partitionKey: string;

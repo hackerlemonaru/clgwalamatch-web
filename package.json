@@ -31,6 +31,7 @@
     "chatmesh:compat": "node scripts/chatmesh/compat-run.mjs",
     "chatmesh:outbox-worker": "tsx scripts/chatmesh/outbox-worker.ts",
     "chatmesh:db-placement": "tsx scripts/chatmesh/db-placement.ts",
+    "chatmesh:dbmesh": "tsx scripts/chatmesh/dbmesh-failover.ts",
     "prepare": "husky"
   },
   "dependencies": {

@@ -14,7 +14,7 @@ import { createGzip, createGunzip, gunzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { createReadStream, createWriteStream } from "node:fs";
-import { Readable, Transform } from "node:stream";
+import { Readable, Transform, compose } from "node:stream";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { pipeline } from "node:stream/promises";
 import os from "node:os";
@@ -643,6 +643,26 @@ function decodeXml(value: string): string {
     .replace(/&apos;/g, "'");
 }
 
+/** Disk-space guard shared by backup scripts and tests (disk exhaustion). */
+export function assertBackupDiskSpace(freeBytes: number, minFreeMb = 512): void {
+  const guard = Math.max(64, Number(minFreeMb) || 512);
+  const freeMb = freeBytes / 1048576;
+  if (Number.isFinite(freeMb) && freeMb < guard) {
+    throw new Error(
+      `backup aborted: free disk ${Math.round(freeMb)} MiB below ${guard} MiB guard`,
+    );
+  }
+}
+
+/** Schema compatibility: a restore target must be at least the backup's migration. */
+export function isSchemaCompatible(
+  manifestSchemaVersion: number | null | undefined,
+  targetSchemaVersion: number | null,
+): boolean {
+  if (manifestSchemaVersion === undefined || manifestSchemaVersion === null) return true;
+  return targetSchemaVersion !== null && targetSchemaVersion >= manifestSchemaVersion;
+}
+
 /** Local directory target (same key layout). Used for tests and offline dev. */
 export class LocalDirTarget implements BackupTarget {
   constructor(private readonly dir: string) {}
@@ -670,12 +690,18 @@ export class LocalDirTarget implements BackupTarget {
     const file = this.file(key);
     await mkdir(path.dirname(file), { recursive: true });
     const tmp = `${file}.part`;
-    await pipeline(body, createWriteStream(tmp));
-    const info = await stat(tmp);
-    await unlink(file).catch(() => undefined);
-    const { rename } = await import("node:fs/promises");
-    await rename(tmp, file);
-    return { bytes: info.size };
+    try {
+      await pipeline(body, createWriteStream(tmp));
+      const info = await stat(tmp);
+      await unlink(file).catch(() => undefined);
+      const { rename } = await import("node:fs/promises");
+      await rename(tmp, file);
+      return { bytes: info.size };
+    } catch (error) {
+      // Never leave a partial .part file or a half-written final artifact.
+      await unlink(tmp).catch(() => undefined);
+      throw error;
+    }
   }
   async getStream(key: string): Promise<Readable | null> {
     const file = this.file(key);
@@ -911,7 +937,9 @@ export async function restoreEncryptedStream(input: {
 }> {
   const decrypt = createBackupDecryptStream(input.key);
   const gunzip = createGunzip();
-  const plain = input.encrypted.pipe(decrypt).pipe(gunzip);
+  // compose() forwards stream errors from decrypt/gunzip to the consumer;
+  // raw .pipe() leaves an authentication/truncation error unhandled.
+  const plain = compose(input.encrypted, decrypt, gunzip);
   let lineBuffer = "";
   let header: { format?: string; version?: number } | null = null;
   let manifest: DumpManifest | null = null;

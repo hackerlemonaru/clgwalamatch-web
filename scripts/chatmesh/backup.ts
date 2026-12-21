@@ -27,6 +27,7 @@ import {
 import {
   LocalDirTarget,
   R2Target,
+  assertBackupDiskSpace,
   buildCheckpointManifest,
   r2ConfigFromEnv,
   streamDailyBackup,
@@ -105,12 +106,7 @@ async function main() {
   const minFreeMb = Math.max(64, Number(process.env.BACKUP_MIN_FREE_MB ?? 512) || 512);
   try {
     const fsStats = await statfs(localDir ?? process.cwd());
-    const freeMb = (Number(fsStats.bavail) * Number(fsStats.bsize)) / 1048576;
-    if (Number.isFinite(freeMb) && freeMb < minFreeMb) {
-      throw new Error(
-        `backup aborted: free disk ${Math.round(freeMb)} MiB below ${minFreeMb} MiB guard`,
-      );
-    }
+    assertBackupDiskSpace(Number(fsStats.bavail) * Number(fsStats.bsize), minFreeMb);
   } catch (error) {
     if (String(error).includes("backup aborted")) throw error;
     // statfs unavailable on this platform: continue without the guard.

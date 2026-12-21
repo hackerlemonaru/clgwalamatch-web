@@ -217,7 +217,7 @@ export default async function InfrastructurePage() {
             <tbody className="divide-y divide-[var(--color-line)]">
               {snap.nodes.map((node) => {
                 const worst = [...node.quota].sort(
-                  (a, b) => b.usageRatio - a.usageRatio,
+                  (a, b) => (b.usageRatio ?? -1) - (a.usageRatio ?? -1),
                 )[0];
                 return (
                   <tr key={node.id} className="align-top">
@@ -238,9 +238,11 @@ export default async function InfrastructurePage() {
                     <td className="py-2 pr-3 font-semibold">{node.state}</td>
                     <td className="py-2 pr-3 font-semibold">{node.admission}</td>
                     <td className="py-2 pr-3 tabular-nums">
-                      {worst
+                      {worst && worst.usageRatio !== null
                         ? `${Math.round(worst.usageRatio * 1000) / 10}% ${worst.dimension}`
-                        : "—"}
+                        : worst
+                          ? `unknown ${worst.dimension}`
+                          : "—"}
                       {worst ? (
                         <div className="text-[var(--color-muted)]">
                           {fmt(worst.used, "")} / {fmt(worst.limit)} {worst.source}
@@ -259,7 +261,7 @@ export default async function InfrastructurePage() {
                       ) : null}
                     </td>
                     <td className="py-2 pr-3 tabular-nums">
-                      {worst
+                      {worst && worst.usableRemaining !== null
                         ? `usable ${Math.round(worst.usableRemaining * 100) / 100} · reserve ${
                             Math.round(worst.limit * 0.2 * 100) / 100
                           }`
@@ -327,8 +329,11 @@ export default async function InfrastructurePage() {
                     <p className="font-semibold">{node.name}</p>
                     {node.quota.map((q) => (
                       <p key={q.dimension} className="text-[var(--color-muted)]">
-                        {q.dimension}: {q.used}/{q.limit} ({q.source}, {q.level}) · usable{" "}
-                        {Math.round(q.usableRemaining * 100) / 100}
+                        {q.dimension}: {q.used ?? "unknown"}/{q.limit} ({q.source},{" "}
+                        {q.level}) · usable{" "}
+                        {q.usableRemaining === null
+                          ? "unknown"
+                          : Math.round(q.usableRemaining * 100) / 100}
                         {q.resetsAt ? ` · resets ${shortDate(q.resetsAt)}` : ""}
                       </p>
                     ))}

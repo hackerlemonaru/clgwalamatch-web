@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import type { Database } from "@/lib/db";
 import { getDb } from "@/lib/db";
@@ -86,6 +87,7 @@ async function lockMembership(
   if (match.userA !== userId && match.userB !== userId) {
     return { ok: false, code: "NOT_FOUND" };
   }
+  await assertWriterAuthority(tx);
   const otherId = match.userA === userId ? match.userB : match.userA;
 
   if (!options.allowBlocked) {
@@ -158,15 +160,53 @@ async function appendEvent(
   return event;
 }
 
+/**
+ * Coalesces content-free sync hints: while an unleased pending row for the
+ * same conversation exists, a newer hint updates it in place instead of adding
+ * another provider fan-out. Hints are idempotent "sync now" triggers.
+ */
 async function enqueueOutbox(
   tx: Tx,
   input: { conversationId: string; topic: string; payload: Record<string, unknown> },
 ): Promise<void> {
+  const dedupeKey = `${input.conversationId}:sync`;
+  const now = new Date();
+  const [coalesced] = await tx
+    .update(outboxEvents)
+    .set({
+      payload: input.payload,
+      availableAt: now,
+      coalescedCount: sql`${outboxEvents.coalescedCount} + 1`,
+    })
+    .where(
+      and(
+        eq(outboxEvents.conversationId, input.conversationId),
+        eq(outboxEvents.dedupeKey, dedupeKey),
+        eq(outboxEvents.status, "pending"),
+        isNull(outboxEvents.leaseUntil),
+        lte(outboxEvents.availableAt, now),
+      ),
+    )
+    .returning({ id: outboxEvents.id });
+  if (coalesced) return;
   await tx.insert(outboxEvents).values({
     conversationId: input.conversationId,
     topic: input.topic,
     payload: input.payload,
+    dedupeKey,
   });
+}
+
+/** Fencing guard inside mutating transactions: a stale writer epoch is rejected. */
+async function assertWriterAuthority(tx: Tx): Promise<void> {
+  const partition = process.env.CHATMESH_PARTITION ?? "default";
+  const epoch = Math.max(
+    1,
+    Math.trunc(Number(process.env.CHATMESH_WRITER_EPOCH ?? 1) || 1),
+  );
+  await tx.execute(
+    sql`select chatmesh_assert_writer_epoch(${partition}, ${epoch}::bigint)`,
+  );
 }
 
 /**
@@ -1221,17 +1261,22 @@ export async function claimOutboxBatch(
       .limit(limit)
       .for("update", { skipLocked: true });
 
+    const claimed: (typeof outboxEvents.$inferSelect)[] = [];
     for (const row of rows) {
-      await tx
+      const leaseToken = randomUUID();
+      const [updated] = await tx
         .update(outboxEvents)
         .set({
           status: "leased",
           attempts: row.attempts + 1,
           leaseUntil: new Date(Date.now() + 60_000),
+          leaseToken,
         })
-        .where(eq(outboxEvents.id, row.id));
+        .where(eq(outboxEvents.id, row.id))
+        .returning();
+      if (updated) claimed.push(updated);
     }
-    return rows;
+    return claimed;
   });
 }
 

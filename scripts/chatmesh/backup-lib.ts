@@ -52,6 +52,8 @@ export type DumpManifest = {
   version: 1;
   kind: "checkpoint" | "daily";
   createdAt: string;
+  /** Highest applied drizzle migration id at backup time (schema compatibility). */
+  schemaVersion?: number | null;
   tables: DumpTable[];
   checksums: Record<string, string>;
   watermarks?: Record<string, unknown>;
@@ -146,6 +148,18 @@ export async function computeTableChecksum(
   return { rows: Number(result.count), checksum: result.hash };
 }
 
+export async function collectSchemaVersion(sql: Sql): Promise<number | null> {
+  try {
+    const rows = await sql<{ max_id: string | null }[]>`
+      select max(id)::text as max_id from drizzle.__drizzle_migrations
+    `;
+    const value = rows[0]?.max_id;
+    return value === null || value === undefined ? null : Number(value);
+  } catch {
+    return null;
+  }
+}
+
 export async function collectWatermarks(sql: Sql): Promise<Record<string, unknown>> {
   const streams = await chunkedRows(sql, async (tx) => {
     const rows = await tx<
@@ -208,6 +222,7 @@ export async function buildCheckpointManifest(
     version: 1,
     kind: "checkpoint",
     createdAt: createdAt.toISOString(),
+    schemaVersion: await collectSchemaVersion(sql),
     tables: counts,
     checksums,
     watermarks: await collectWatermarks(sql),
@@ -286,6 +301,7 @@ export async function buildDailyDump(
     version: 1,
     kind: "daily",
     createdAt: createdAt.toISOString(),
+    schemaVersion: await collectSchemaVersion(sql),
     tables: tableCounts,
     checksums,
     watermarks: await collectWatermarks(sql),
@@ -295,7 +311,16 @@ export async function buildDailyDump(
   writeLine({ _manifest: manifest });
   gz.end();
   await finished;
-  return { gzipped: Buffer.concat(chunks), manifest };
+  const gzipped = Buffer.concat(chunks);
+  // Bounded memory guard: refuse to keep building beyond the configured cap.
+  const maxBytes =
+    Math.max(16, Number(process.env.BACKUP_MAX_PLAIN_MB ?? 512) || 512) * 1024 * 1024;
+  if (gzipped.byteLength > maxBytes) {
+    throw new Error(
+      `backup exceeds BACKUP_MAX_PLAIN_MB (${gzipped.byteLength} > ${maxBytes}); use partitioned backups`,
+    );
+  }
+  return { gzipped, manifest };
 }
 
 export function parseDump(gzipped: Buffer): {
@@ -403,6 +428,41 @@ export async function verifyRestoredCounts(
     }
   }
   return { ok: mismatches.length === 0, mismatches };
+}
+
+/**
+ * Content verification for a restore drill: recompute the critical-table
+ * checksums recorded in the daily manifest. Row counts alone can pass with
+ * corrupted or truncated content; checksums catch that.
+ */
+export async function verifyRestoredIntegrity(
+  sql: Sql,
+  manifest: DumpManifest,
+): Promise<{
+  ok: boolean;
+  checksums: Record<string, { expected: string; actual: string; match: boolean }>;
+  mismatches: string[];
+}> {
+  const checksums: Record<string, { expected: string; actual: string; match: boolean }> =
+    {};
+  const mismatches: string[] = [];
+  for (const [table, expected] of Object.entries(manifest.checksums ?? {})) {
+    if (!/^[a-z_][a-z0-9_]*$/.test(table)) continue;
+    try {
+      const actual = (await computeTableChecksum(sql, table)).checksum;
+      const match = actual === expected;
+      checksums[table] = { expected, actual, match };
+      if (!match) mismatches.push(table);
+    } catch (error) {
+      mismatches.push(table);
+      checksums[table] = {
+        expected,
+        actual: `error:${error instanceof Error ? error.message : "unknown"}`,
+        match: false,
+      };
+    }
+  }
+  return { ok: mismatches.length === 0, checksums, mismatches };
 }
 
 /* ------------------------------ storage ------------------------------ */

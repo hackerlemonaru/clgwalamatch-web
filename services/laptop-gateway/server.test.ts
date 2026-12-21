@@ -71,7 +71,12 @@ describe("laptop native WebSocket gateway", () => {
 
   it("authenticates a token, scopes channels and delivers published hints", async () => {
     const allowed = ["chatmesh:conv:aaaa", "chatmesh:user:bbbb"];
-    const token = signWsToken({ userId: "user-1", channels: allowed, ttlSeconds: 120 });
+    const token = signWsToken({
+      userId: "user-1",
+      channels: allowed,
+      ttlSeconds: 120,
+      audience: "laptop-ws-gateway",
+    });
     const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`);
     const received: unknown[] = [];
 
@@ -125,6 +130,50 @@ describe("laptop native WebSocket gateway", () => {
 
     expect(received).toHaveLength(1);
     expect(received[0]).toEqual({ event: "hint", payload: hint });
+    socket.close();
+  });
+
+  it("closes an authenticated socket when its short-lived token expires", async () => {
+    const token = signWsToken({
+      userId: "user-exp",
+      channels: ["chatmesh:user:exp"],
+      ttlSeconds: 1,
+      audience: "laptop-ws-gateway",
+    });
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    const closed = new Promise<number>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error("expired socket stayed open")),
+        4000,
+      );
+      socket.on("open", () => socket.send(JSON.stringify({ type: "auth", token })));
+      socket.on("close", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+      socket.on("error", () => undefined);
+    });
+    // Regression: previously the socket stayed connected after token expiry.
+    expect(await closed).toBe(4008);
+  });
+
+  it("rejects a token minted for a different gateway audience", async () => {
+    const token = signWsToken({
+      userId: "user-aud",
+      channels: ["chatmesh:user:aud"],
+      ttlSeconds: 60,
+      audience: "some-other-node",
+    });
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    const outcome = await new Promise<string>((resolve) => {
+      socket.on("open", () => socket.send(JSON.stringify({ type: "auth", token })));
+      socket.on("message", (raw) => {
+        const msg = JSON.parse(String(raw)) as { type?: string; reason?: string };
+        if (msg.type === "auth.error") resolve(`${msg.type}:${msg.reason}`);
+      });
+      socket.on("close", () => resolve("closed"));
+    });
+    expect(outcome).toBe("auth.error:audience");
     socket.close();
   });
 

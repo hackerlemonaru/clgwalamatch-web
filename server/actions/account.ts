@@ -21,6 +21,7 @@ import {
   enqueueObjectDeletion,
 } from "@/lib/chatmesh/core/chat";
 import { processDeletionJobs } from "@/lib/media/cleanup";
+import { revokeUserRealtimeSessions } from "@/lib/chatmesh/realtime/session";
 import { logger, newRequestId } from "@/lib/observability/logger";
 
 /**
@@ -75,6 +76,7 @@ export async function deleteAccount(): Promise<ActionResult<null>> {
   await db.transaction(async (tx) => {
     // Revocation first: no session may act for this account after commit.
     await tx.delete(sessions).where(eq(sessions.userId, userId));
+    await revokeUserRealtimeSessions(tx, userId);
     await tx
       .update(users)
       .set({

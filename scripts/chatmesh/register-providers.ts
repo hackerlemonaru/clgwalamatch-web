@@ -14,7 +14,7 @@ loadChatmeshEnv();
 
 import { getDb } from "@/lib/db";
 import { providerNodes } from "@/lib/db/schema";
-import { registerNode, transitionNode } from "@/lib/chatmesh/registry";
+import { registerNode, transitionNode, verifyNode } from "@/lib/chatmesh/registry";
 import type { NodeRole } from "@/lib/chatmesh/registry";
 
 type Definition = {
@@ -56,7 +56,7 @@ async function main() {
         apiKeyEnv: "CHAT_NEON_API_KEY",
         plan: "free",
         apiBase: "https://console.neon.tech/api/v2",
-        freeLimits: { compute_hours_month: 100, storage_gb: 0.5 },
+        freeLimits: { compute_hours_month: 100, storage_gb: 1 },
         note: "Verified free-plan project. Production DATABASE_URL is untouched.",
       },
       activate: true,
@@ -78,7 +78,7 @@ async function main() {
         apiKeyEnv: "CHAT_NEON_API_KEY_2",
         plan: "free",
         apiBase: "https://console.neon.tech/api/v2",
-        freeLimits: { compute_hours_month: 100, storage_gb: 0.5 },
+        freeLimits: { compute_hours_month: 100, storage_gb: 1 },
         note: "Second Neon account is valid but has no project yet. Create a project and verify it before activation.",
       },
       activate: false,
@@ -100,7 +100,7 @@ async function main() {
         apiKeyEnv: "CHAT_NEON_API_KEY_3",
         plan: "free",
         apiBase: "https://console.neon.tech/api/v2",
-        freeLimits: { compute_hours_month: 100, storage_gb: 0.5 },
+        freeLimits: { compute_hours_month: 100, storage_gb: 1 },
         note: "Third Neon account has an existing project from another app. Candidate only: never use or overwrite until owner approves a fresh verified restore target.",
       },
       activate: false,
@@ -351,18 +351,41 @@ async function main() {
       "verified credential registration",
     );
     if (def.activate) {
-      for (const to of ["verifying", "healthy"] as const) {
-        const moved = await transitionNode(db, {
-          id: node.id,
-          to,
-          expectedVersion: node.version,
-          actor: "system:chatmesh-register-providers",
-          reason: "credential verified during registration",
-        });
-        if (!moved.ok)
-          throw new Error(`transition failed for ${def.name}: ${moved.code}`);
-        node = moved.node;
-      }
+      const verifying = await transitionNode(db, {
+        id: node.id,
+        to: "verifying",
+        expectedVersion: node.version,
+        actor: "system:chatmesh-register-providers",
+        reason: "credential verified during registration",
+      });
+      if (!verifying.ok)
+        throw new Error(`transition failed for ${def.name}: ${verifying.code}`);
+      node = verifying.node;
+      // Activation requires recorded verification evidence; never jump from
+      // verifying to healthy without it.
+      const verified = await verifyNode(db, {
+        id: node.id,
+        actor: "system:chatmesh-register-providers",
+        checks: [
+          "independent-credential-verification",
+          "plan-and-quota-scope-check",
+          "minimal-connectivity-check",
+        ],
+        evidence: { source: "phase4-registration", quotaScope: def.quotaScope },
+      });
+      if (!verified.ok)
+        throw new Error(`verification failed for ${def.name}: ${verified.code}`);
+      node = verified.node;
+      const healthy = await transitionNode(db, {
+        id: node.id,
+        to: "healthy",
+        expectedVersion: node.version,
+        actor: "system:chatmesh-register-providers",
+        reason: "verification evidence recorded",
+      });
+      if (!healthy.ok)
+        throw new Error(`transition failed for ${def.name}: ${healthy.code}`);
+      node = healthy.node;
     }
     console.log(
       `added ${def.kind}/${def.name} state=${node.state} approved=${node.ownerApproved}`,

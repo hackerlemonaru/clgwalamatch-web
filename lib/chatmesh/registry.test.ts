@@ -18,6 +18,7 @@ import {
   registerNode,
   signSnapshot,
   transitionNode,
+  verifyNode,
 } from "@/lib/chatmesh/registry";
 import { combineAdmission } from "@/lib/chatmesh/quota/engine";
 
@@ -125,6 +126,24 @@ describe.skipIf(!hasDb)("provider registry (local Postgres)", () => {
     if (!verifying.ok) throw new Error("transition failed");
     expect(verifying.node.version).toBe(node.version + 1);
 
+    // verifying -> healthy requires an explicit verification record first.
+    const unverified = await transitionNode(db, {
+      id: node.id,
+      to: "healthy",
+      expectedVersion: verifying.node.version,
+      actor: "owner@example.com",
+      reason: "no verification",
+    });
+    expect(unverified).toMatchObject({ ok: false, code: "VERIFICATION_REQUIRED" });
+
+    const verified = await verifyNode(db, {
+      id: node.id,
+      actor: "owner@example.com",
+      checks: ["credentials", "quota"],
+    });
+    expect(verified.ok).toBe(true);
+    if (!verified.ok) throw new Error("verify failed");
+
     const stale = await transitionNode(db, {
       id: node.id,
       to: "healthy",
@@ -137,7 +156,7 @@ describe.skipIf(!hasDb)("provider registry (local Postgres)", () => {
     const healthy = await transitionNode(db, {
       id: node.id,
       to: "healthy",
-      expectedVersion: verifying.node.version,
+      expectedVersion: verified.node.version,
       actor: "owner@example.com",
       reason: "verified",
     });
@@ -190,7 +209,8 @@ describe.skipIf(!hasDb)("provider registry (local Postgres)", () => {
     const assessments = await latestQuotaAssessments(db, node.id, now);
     expect(assessments).toHaveLength(1);
     expect(assessments[0]?.usageRatio).toBeCloseTo(0.91);
-    expect(combineAdmission(assessments)).toBe("drain");
+    // Phase 4 threshold: 90%+ is emergency protection (stop new allocations).
+    expect(combineAdmission(assessments)).toBe("stop");
   });
 
   it("signs snapshots only when a signing key is present", () => {

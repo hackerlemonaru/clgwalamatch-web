@@ -12,6 +12,7 @@
  * Checkpoints: rolling 48 hours.
  */
 import { existsSync, readFileSync } from "node:fs";
+import { statfs } from "node:fs/promises";
 import postgres from "postgres";
 import { loadChatmeshEnv } from "./env";
 
@@ -33,6 +34,7 @@ import {
   buildCheckpointManifest,
   buildDailyDump,
   r2ConfigFromEnv,
+  sha256,
   type BackupTarget,
   type DumpManifest,
 } from "./backup-lib";
@@ -103,6 +105,22 @@ async function main() {
     target = new R2Target(config);
   }
 
+  // Disk-space guard: never start a backup/dump when the target disk is under
+  // the configured free-space reserve (protects the HDD from thrashing).
+  const minFreeMb = Math.max(64, Number(process.env.BACKUP_MIN_FREE_MB ?? 512) || 512);
+  try {
+    const fsStats = await statfs(localDir ?? process.cwd());
+    const freeMb = (Number(fsStats.bavail) * Number(fsStats.bsize)) / 1048576;
+    if (Number.isFinite(freeMb) && freeMb < minFreeMb) {
+      throw new Error(
+        `backup aborted: free disk ${Math.round(freeMb)} MiB below ${minFreeMb} MiB guard`,
+      );
+    }
+  } catch (error) {
+    if (String(error).includes("backup aborted")) throw error;
+    // statfs unavailable on this platform: continue without the guard.
+  }
+
   const sql = postgres(databaseUrl, { max: 1, connect_timeout: 15, idle_timeout: 5 });
   const startedAt = new Date();
   const day = startedAt.toISOString().slice(0, 10);
@@ -132,10 +150,20 @@ async function main() {
         ...manifest,
         watermarks: { ...(manifest.watermarks ?? {}), gzipSha256: gzipHash },
       };
+      if (encrypted.byteLength < 32) throw new Error("encrypted artifact is empty");
+      const verification = {
+        encryptedSha256: sha256(encrypted),
+        gzipSha256: gzipHash,
+        schemaVersion: manifest.schemaVersion ?? null,
+        checksumTables: Object.keys(manifest.checksums).length,
+        encryption: "AES-256-GCM",
+      };
       await sql`
         update backup_runs
         set status = 'ok', finished_at = now(), size_bytes = ${encrypted.byteLength},
-            manifest = ${sql.json(manifest as unknown as postgres.JSONValue)}
+            manifest = ${sql.json(manifest as unknown as postgres.JSONValue)},
+            verification = ${sql.json(verification as unknown as postgres.JSONValue)},
+            recoverable = true
         where id = ${run!.id}
       `;
       console.log(
@@ -150,7 +178,9 @@ async function main() {
       await sql`
         update backup_runs
         set status = 'ok', finished_at = now(), size_bytes = ${encrypted.byteLength},
-            manifest = ${sql.json(manifest as unknown as postgres.JSONValue)}
+            manifest = ${sql.json(manifest as unknown as postgres.JSONValue)},
+            verification = ${sql.json({ checkpointManifest: true, schemaVersion: manifest.schemaVersion ?? null } as unknown as postgres.JSONValue)},
+            recoverable = false
         where id = ${run!.id}
       `;
       console.log(

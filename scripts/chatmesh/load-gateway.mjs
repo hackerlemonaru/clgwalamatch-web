@@ -32,6 +32,7 @@ const PUBLISHES = Math.max(1, Number(process.env.LOAD_PUBLISHES ?? 3) || 3);
 const PUBLISH_GAP_MS = Math.max(50, Number(process.env.LOAD_PUBLISH_GAP_MS ?? 400) || 400);
 const RECONNECT = process.env.LOAD_RECONNECT === "1";
 const OUT = process.env.LOAD_OUT ?? "";
+const AUDIENCE = process.env.GATEWAY_AUDIENCE ?? "laptop-ws-gateway";
 
 if (!TOKEN_SECRET || !NODE_SECRET) {
   console.error("CHAT_REALTIME_TOKEN_SECRET and CHATMESH_LAPTOP_NODE_SECRET are required");
@@ -42,6 +43,7 @@ function signToken(userId, ttlSeconds = 3600) {
   const payload = {
     sub: userId,
     ch: [CHANNEL],
+    aud: AUDIENCE,
     exp: Math.floor(Date.now() / 1000) + ttlSeconds,
   };
   const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");

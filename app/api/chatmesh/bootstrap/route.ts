@@ -30,6 +30,7 @@ export async function GET(request: Request) {
   const realtime = await buildRealtimeClientConfig({
     userId: auth.userId,
     conversationId,
+    sessionId: auth.sessionId,
   });
 
   return NextResponse.json(

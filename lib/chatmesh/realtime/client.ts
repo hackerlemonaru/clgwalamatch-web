@@ -1,316 +1,143 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { RealtimeClientConfig, RealtimeClientProvider } from "./client-types";
+import type { RealtimeClientConfig } from "./client-types";
+import {
+  disconnectAllRealtime,
+  getSharedManager,
+  type RealtimeConnectionManager,
+  type RealtimeStatus,
+  type RealtimeSubscription,
+} from "./connection-manager";
 
 /**
- * Unified realtime connection manager.
+ * Unified realtime hook backed by the centralized connection manager.
  *
- * One hook handles every provider adapter: Ably (signed TokenRequest),
- * Supabase Realtime Broadcast (publishable key + opaque channel names), and the
- * laptop gateway (native WebSocket + short-lived HMAC token). Providers are
- * tried in the dynamic order computed by the server; a failed provider falls
- * over to the next one. Hints only trigger a canonical sync call, so a dropped
- * or spoofed hint can never corrupt history.
+ * Thread, ringer and any future feature subscribe through this hook; they all
+ * share ONE underlying provider connection per user per tab (and one per
+ * browser across tabs through BroadcastChannel leader election). The returned
+ * status reflects the true transport state and never reports "connected" after
+ * the socket was lost.
  */
+export type { RealtimeStatus };
 
-export type RealtimeStatus = "disabled" | "connecting" | "connected" | "polling";
-
-type ConnectionHandle = { close: () => void };
-type HintHandler = (payload: unknown) => void;
-
-async function connectAbly(
-  provider: Extract<RealtimeClientProvider, { adapter: "ably" }>,
-  onHint: HintHandler,
-): Promise<ConnectionHandle | null> {
-  // @ably/pubsub-device 3.x is required by Ably accounts on MAU pricing.
-  const { createClient } = await import("@ably/pubsub-device");
-  if (provider.channels.length === 0) return null;
-  const authUrl = new URL(provider.authUrl, window.location.origin).toString();
-  const client = createClient({
-    clientId: provider.clientId,
-    authUrl,
-    authMethod: "GET",
-  });
-  let closed = false;
-  const close = () => {
-    if (closed) return;
-    closed = true;
+function conversationFromConfig(
+  config: RealtimeClientConfig | null | undefined,
+): string | null {
+  for (const provider of config?.providers ?? []) {
+    const raw =
+      provider.adapter === "ably"
+        ? provider.authUrl
+        : provider.adapter === "supabase"
+          ? provider.tokenUrl
+          : (provider.refreshUrl ?? "");
+    if (!raw) continue;
     try {
-      client.close();
+      const url = new URL(raw, "http://localhost");
+      const conversation = url.searchParams.get("conversation");
+      if (conversation) return conversation;
     } catch {
-      // already closed
+      // ignore malformed provider URL
     }
-  };
-  try {
-    const ready = (async () => {
-      await client.connection.once("connected");
-      await Promise.all(
-        provider.channels.map(async (name) => {
-          const channel = client.channels.get(name);
-          await channel.subscribe("hint", (message: { data?: unknown }) => {
-            if (message && typeof message.data !== "undefined") onHint(message.data);
-          });
-        }),
-      );
-    })();
-    const ok = await Promise.race([
-      ready.then(() => true),
-      new Promise<boolean>((resolve) => window.setTimeout(() => resolve(false), 9000)),
-    ]);
-    if (!ok) {
-      close();
-      return null;
-    }
-    return { close };
-  } catch {
-    close();
-    return null;
   }
+  return null;
 }
 
-async function connectSupabase(
-  provider: Extract<RealtimeClientProvider, { adapter: "supabase" }>,
-  onHint: HintHandler,
-): Promise<ConnectionHandle | null> {
-  const { createClient } = await import("@supabase/supabase-js");
-  const client = createClient(provider.url, provider.anonKey, {
-    auth: {
-      persistSession: false,
-      autoRefreshToken: false,
-      detectSessionInUrl: false,
-    },
-    realtime: { params: { eventsPerSecond: 10 } },
-  });
-
-  return new Promise((resolve) => {
-    let settled = false;
-    const channels: ReturnType<typeof client.channel>[] = [];
-    const cleanup = () => {
-      for (const channel of channels) {
-        try {
-          void client.removeChannel(channel);
-        } catch {
-          // ignore
-        }
-      }
-      try {
-        void client.realtime.disconnect();
-      } catch {
-        // ignore
-      }
-    };
-    const finish = (handle: ConnectionHandle | null) => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timer);
-      if (!handle) cleanup();
-      resolve(handle);
-    };
-    const timer = window.setTimeout(() => finish(null), 9000);
-
-    if (provider.channels.length === 0) {
-      finish(null);
-      return;
-    }
-
-    let subscribed = 0;
-    for (const name of provider.channels) {
-      const channel = client
-        .channel(name, { config: { broadcast: { self: false } } })
-        .on("broadcast", { event: "hint" }, (message: { payload?: unknown }) => {
-          if (message && typeof message.payload !== "undefined") onHint(message.payload);
-        });
-      channels.push(channel);
-      channel.subscribe((status: string) => {
-        if (status === "SUBSCRIBED") {
-          subscribed += 1;
-          if (subscribed === provider.channels.length) {
-            finish({ close: cleanup });
-          }
-        } else if (
-          status === "CHANNEL_ERROR" ||
-          status === "TIMED_OUT" ||
-          status === "CLOSED"
-        ) {
-          finish(null);
-        }
-      });
-    }
-  });
-}
-
-function connectWebSocket(
-  provider: Extract<RealtimeClientProvider, { adapter: "websocket" }>,
-  onHint: HintHandler,
-): Promise<ConnectionHandle | null> {
-  return new Promise((resolve) => {
-    let settled = false;
-    let closedByUser = false;
-    let socket: WebSocket | null = null;
-    let retries = 0;
-    let retryTimer: number | null = null;
-    let pingTimer: number | null = null;
-
-    const stopTimers = () => {
-      if (retryTimer !== null) window.clearTimeout(retryTimer);
-      if (pingTimer !== null) window.clearInterval(pingTimer);
-      retryTimer = null;
-      pingTimer = null;
-    };
-    const teardown = () => {
-      closedByUser = true;
-      stopTimers();
-      try {
-        socket?.close();
-      } catch {
-        // ignore
-      }
-    };
-    const timer = window.setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        teardown();
-        resolve(null);
-      }
-    }, 9000);
-
-    const open = () => {
-      if (closedByUser) return;
-      socket = new WebSocket(provider.url);
-      socket.onopen = () => {
-        socket?.send(
-          JSON.stringify({
-            type: "auth",
-            token: provider.token,
-            channels: provider.channels,
-          }),
-        );
-      };
-      socket.onmessage = (event) => {
-        let message: { type?: string; event?: string; payload?: unknown };
-        try {
-          message = JSON.parse(String(event.data)) as typeof message;
-        } catch {
-          return;
-        }
-        if (message.type === "auth.ok") {
-          const first = !settled;
-          settled = true;
-          window.clearTimeout(timer);
-          retries = 0;
-          if (pingTimer !== null) window.clearInterval(pingTimer);
-          pingTimer = window.setInterval(() => {
-            try {
-              socket?.send(JSON.stringify({ type: "ping" }));
-            } catch {
-              // reconnect timer handles this
-            }
-          }, 25_000);
-          if (first) resolve({ close: teardown });
-          return;
-        }
-        if (message.type === "event" && message.event === "hint") {
-          onHint(message.payload);
-        }
-      };
-      socket.onerror = () => {
-        try {
-          socket?.close();
-        } catch {
-          // ignore
-        }
-      };
-      socket.onclose = () => {
-        if (pingTimer !== null) {
-          window.clearInterval(pingTimer);
-          pingTimer = null;
-        }
-        if (closedByUser) return;
-        if (!settled) {
-          settled = true;
-          window.clearTimeout(timer);
-          resolve(null);
-          return;
-        }
-        retries = Math.min(5, retries + 1);
-        retryTimer = window.setTimeout(open, 1000 * 2 ** retries);
-      };
-    };
-
-    open();
-  });
-}
-
-async function connectProvider(
-  provider: RealtimeClientProvider,
-  onHint: HintHandler,
-): Promise<ConnectionHandle | null> {
+async function fetchFreshConfig(
+  config: RealtimeClientConfig | null | undefined,
+): Promise<RealtimeClientConfig | null> {
+  if (typeof fetch === "undefined") return null;
+  const conversation = conversationFromConfig(config);
+  const url = conversation
+    ? `/api/chatmesh/bootstrap?conversation=${encodeURIComponent(conversation)}`
+    : "/api/chatmesh/bootstrap";
   try {
-    if (provider.adapter === "ably") return await connectAbly(provider, onHint);
-    if (provider.adapter === "supabase") return await connectSupabase(provider, onHint);
-    return await connectWebSocket(provider, onHint);
+    const res = await fetch(url, { cache: "no-store", credentials: "same-origin" });
+    if (!res.ok) return null;
+    const body = (await res.json()) as {
+      ok?: boolean;
+      data?: { realtime?: RealtimeClientConfig };
+    };
+    return body.ok && body.data?.realtime ? body.data.realtime : null;
   } catch {
     return null;
   }
 }
 
 /**
- * Connects to the first provider that succeeds. When every provider fails (or
- * none is configured) the status becomes "polling" / "disabled" and callers
- * keep their slow safety polling.
+ * Subscribes to realtime hints through the shared manager. Callers keep their
+ * slow safety polling whenever the status is not "connected".
  */
 export function useRealtimeHint(
   config: RealtimeClientConfig | null | undefined,
-  onHint: HintHandler,
+  onHint: (payload: unknown) => void,
 ): RealtimeStatus {
   const callbackRef = useRef(onHint);
   callbackRef.current = onHint;
   const configRef = useRef(config);
   configRef.current = config;
-
-  const signature = config?.enabled
-    ? config.providers.map((provider) => `${provider.adapter}:${provider.id}`).join("|")
-    : "off";
+  const subscriptionRef = useRef<RealtimeSubscription | null>(null);
+  const scopeKey =
+    config?.scopeKey ??
+    config?.providers.find((provider) => provider.adapter === "ably")?.clientId ??
+    "default";
   const [status, setStatus] = useState<RealtimeStatus>(
     config?.enabled ? "connecting" : "disabled",
   );
 
   useEffect(() => {
-    const current = configRef.current;
-    if (!current?.enabled || current.providers.length === 0) {
-      setStatus("disabled");
+    if (typeof window === "undefined") return;
+    let manager: RealtimeConnectionManager;
+    try {
+      manager = getSharedManager(scopeKey, {
+        refreshConfig: () => fetchFreshConfig(configRef.current),
+      });
+    } catch {
       return;
     }
+    const unsubscribeState = manager.onStateChange((next) => setStatus(next));
+    setStatus(manager.getState());
+    const subscription = manager.subscribe(configRef.current, (payload) =>
+      callbackRef.current(payload),
+    );
+    subscriptionRef.current = subscription;
 
-    let cancelled = false;
-    let handle: ConnectionHandle | null = null;
-    setStatus("connecting");
-
-    void (async () => {
-      for (const provider of current.providers) {
-        if (cancelled) return;
-        const connected = await connectProvider(provider, (payload) =>
-          callbackRef.current(payload),
-        );
-        if (cancelled) {
-          connected?.close();
-          return;
-        }
-        if (connected) {
-          handle = connected;
-          setStatus("connected");
-          return;
-        }
-      }
-      if (!cancelled) setStatus("polling");
-    })();
+    const onOnline = () => manager.handleOnline();
+    const onOffline = () => manager.handleOffline();
+    const onVisibility = () =>
+      manager.handleVisibility(document.visibilityState === "visible");
+    const onPageHide = () => manager.handleOffline();
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("pagehide", onPageHide);
+    document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
-      cancelled = true;
-      handle?.close();
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("pagehide", onPageHide);
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (subscriptionRef.current === subscription) subscriptionRef.current = null;
+      unsubscribeState();
+      subscription();
     };
-  }, [signature]);
+  }, [scopeKey]);
+
+  // Config change (new token, provider list, channels) updates this
+  // subscription; the manager fingerprint detects real changes and only
+  // reconnects when needed.
+  useEffect(() => {
+    try {
+      subscriptionRef.current?.updateConfig(config);
+    } catch {
+      // ignore
+    }
+  }, [config]);
 
   return status;
+}
+
+/** Explicit disconnect for logout/account switching. */
+export function disconnectRealtime(): void {
+  disconnectAllRealtime();
 }

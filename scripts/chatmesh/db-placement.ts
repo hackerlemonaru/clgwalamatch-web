@@ -111,8 +111,12 @@ async function main() {
           dimensions: row.raw.map((item) => ({
             dimension: item.dimension,
             level: item.level,
-            ratio: Math.round(item.usageRatio * 1000) / 1000,
-            usableRemaining: Math.round(item.usableRemaining * 1000) / 1000,
+            ratio:
+              item.usageRatio === null ? null : Math.round(item.usageRatio * 1000) / 1000,
+            usableRemaining:
+              item.usableRemaining === null
+                ? null
+                : Math.round(item.usableRemaining * 1000) / 1000,
           })),
         })),
         plan,

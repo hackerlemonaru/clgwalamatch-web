@@ -4,9 +4,10 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
  * Server-side token helpers.
  *
  * - Ably: a signed TokenRequest (never the API key) scoped to specific
- *   channels and a specific clientId. The client exchanges it with Ably.
- * - Laptop WebSocket gateway: an HMAC token naming the user and the exact
- *   channels this connection may subscribe to.
+ *   channels and a specific clientId.
+ * - Laptop WebSocket gateway: an HMAC token naming the user, the exact
+ *   channels, the audience (gateway node) and the auth session id.
+ * - Supabase: HS256 JWT with the user's channel list for private channels.
  */
 
 export type AblyTokenRequest = {
@@ -31,7 +32,6 @@ export function buildAblyTokenRequest(input: {
   const secret = separator > 0 ? input.apiKey.slice(separator + 1) : "";
   if (!keyName.includes(".") || !secret) throw new Error("invalid_ably_key");
 
-  // Ably canonicalisation: keys and operations sorted lexicographically, no whitespace.
   const sorted: Record<string, string[]> = {};
   for (const channel of Object.keys(input.capability).sort()) {
     sorted[channel] = [...(input.capability[channel] ?? [])].sort();
@@ -62,17 +62,34 @@ export type WsTokenPayload = {
   sub: string;
   ch: string[];
   exp: number;
+  iat?: number;
+  aud?: string;
+  sid?: string;
+  jti?: string;
 };
 
 function wsSecret(): string {
   const key =
     process.env.CHAT_REALTIME_TOKEN_SECRET ??
-    process.env.BETTER_AUTH_SECRET ??
     (process.env.NODE_ENV === "production"
       ? undefined
-      : "chatmesh-local-dev-ws-token-secret");
+      : (process.env.BETTER_AUTH_SECRET ?? "chatmesh-local-dev-ws-token-secret"));
   if (!key) throw new Error("CHAT_REALTIME_TOKEN_SECRET is not configured");
   return key;
+}
+
+/** Separate credential namespace: realtime tokens never share the auth key in production. */
+export function assertSeparatedSigningCredentials(): void {
+  if (process.env.NODE_ENV !== "production") return;
+  const token = process.env.CHAT_REALTIME_TOKEN_SECRET;
+  const channel = process.env.CHAT_CHANNEL_SECRET;
+  const auth = process.env.BETTER_AUTH_SECRET;
+  if (!token || !channel) {
+    throw new Error("CHAT_REALTIME_TOKEN_SECRET and CHAT_CHANNEL_SECRET are required");
+  }
+  if (token === auth || channel === auth || token === channel) {
+    throw new Error("signing credentials must be distinct");
+  }
 }
 
 export function signWsToken(input: {
@@ -80,12 +97,19 @@ export function signWsToken(input: {
   channels: string[];
   ttlSeconds?: number;
   now?: number;
+  audience?: string;
+  sessionId?: string;
 }): string {
+  const nowMs = input.now ?? Date.now();
   const payload: WsTokenPayload = {
     sub: input.userId,
     ch: input.channels,
-    exp: Math.floor((input.now ?? Date.now()) / 1000) + (input.ttlSeconds ?? 3600),
+    exp: Math.floor(nowMs / 1000) + (input.ttlSeconds ?? 3600),
+    iat: Math.floor(nowMs / 1000),
+    jti: randomBytes(8).toString("hex"),
   };
+  if (input.audience) payload.aud = input.audience;
+  if (input.sessionId) payload.sid = input.sessionId;
   const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
   const signature = createHmac("sha256", wsSecret()).update(body).digest("hex");
   return `${body}.${signature}`;
@@ -93,8 +117,12 @@ export function signWsToken(input: {
 
 export function verifyWsToken(
   token: string,
-  nowMs: number = Date.now(),
+  nowOrOptions: number | { nowMs?: number; expectedAudience?: string } = Date.now(),
 ): WsTokenPayload | null {
+  const nowMs =
+    typeof nowOrOptions === "number" ? nowOrOptions : (nowOrOptions.nowMs ?? Date.now());
+  const expectedAudience =
+    typeof nowOrOptions === "object" ? nowOrOptions.expectedAudience : undefined;
   if (typeof token !== "string") return null;
   const dot = token.lastIndexOf(".");
   if (dot <= 0) return null;
@@ -107,11 +135,67 @@ export function verifyWsToken(
     const payload = JSON.parse(
       Buffer.from(body, "base64url").toString("utf8"),
     ) as WsTokenPayload;
-    if (!payload || typeof payload.sub !== "string" || !Array.isArray(payload.ch))
+    if (!payload || typeof payload.sub !== "string" || !Array.isArray(payload.ch)) {
       return null;
+    }
     if (typeof payload.exp !== "number" || payload.exp * 1000 <= nowMs) return null;
     if (!payload.ch.every((item) => typeof item === "string")) return null;
+    if (payload.ch.length > 50) return null;
+    if (typeof payload.iat === "number" && payload.iat * 1000 > nowMs + 120_000)
+      return null;
+    if (expectedAudience !== undefined && payload.aud !== expectedAudience) return null;
     return payload;
+  } catch {
+    return null;
+  }
+}
+
+/** HS256 JWT used for Supabase Realtime private-channel authorization. */
+export function signJwtHs256(payload: Record<string, unknown>, secret: string): string {
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString(
+    "base64url",
+  );
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const signature = createHmac("sha256", secret)
+    .update(`${header}.${body}`)
+    .digest("base64url");
+  return `${header}.${body}.${signature}`;
+}
+
+/**
+ * Mints a short-lived Supabase Realtime JWT restricted to the user's exact
+ * channel list. Returns null when no signing secret is configured; callers
+ * must never fall back to public broadcast channels.
+ */
+export function buildSupabaseRealtimeJwt(input: {
+  userId: string;
+  channels: string[];
+  secret: string;
+  ttlSeconds?: number;
+  now?: number;
+}): string {
+  const nowSec = Math.floor((input.now ?? Date.now()) / 1000);
+  return signJwtHs256(
+    {
+      sub: input.userId,
+      role: "authenticated",
+      aud: "authenticated",
+      iat: nowSec,
+      exp: nowSec + (input.ttlSeconds ?? 600),
+      chatmesh_channels: input.channels,
+    },
+    input.secret,
+  );
+}
+
+export function decodeJwtPayload(token: string): Record<string, unknown> | null {
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    return JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as Record<
+      string,
+      unknown
+    >;
   } catch {
     return null;
   }

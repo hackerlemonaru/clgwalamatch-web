@@ -1,22 +1,28 @@
 import { and, desc, eq, sql } from "drizzle-orm";
 import { createHmac } from "node:crypto";
 import type { Database } from "@/lib/db";
-import { adminAuditLog, providerNodes, providerQuotaSamples } from "@/lib/db/schema";
+import {
+  adminAuditLog,
+  budgetReservations,
+  providerNodes,
+  providerQuotaSamples,
+} from "@/lib/db/schema";
 import {
   assessQuota,
   canTransition,
+  resolveQuotaThresholds,
   type NodeState,
   type QuotaAssessment,
+  type QuotaMetricKind,
   type QuotaSample,
 } from "@/lib/chatmesh/quota/engine";
 
 /**
  * Runtime provider registry.
  *
- * One authoritative registry lives in the core database. Controllers (CF-A,
- * CF-B, laptop) will read/write it through the same contract with CAS on
- * `version`; no controller keeps its own writable copy. Rows contain immutable
- * UUIDs and secret *references* only, never secret values.
+ * One authoritative registry lives in the core database. Controllers read a
+ * signed snapshot through the same contract; no controller keeps a writable
+ * copy. Rows contain immutable UUIDs and secret *references* only.
  */
 
 export type NodeRole =
@@ -50,7 +56,6 @@ function assertSafeEndpoint(endpoint: string | null | undefined): string | null 
   if (url.protocol !== "https:" && url.protocol !== "wss:") {
     throw new Error("registry_invalid_endpoint");
   }
-  // Registration must not become an SSRF pivot into private networks.
   const host = url.hostname.toLowerCase();
   const privateHost =
     host === "localhost" ||
@@ -106,9 +111,70 @@ export async function registerNode(
   return node;
 }
 
+/**
+ * Records independent verification evidence (credential, capability, quota and
+ * connectivity checks). A node cannot move verifying -> healthy without this.
+ */
+export async function verifyNode(
+  db: Executor,
+  input: {
+    id: string;
+    actor: string;
+    checks: string[];
+    evidence?: Record<string, unknown>;
+  },
+) {
+  const [current] = await db
+    .select()
+    .from(providerNodes)
+    .where(eq(providerNodes.id, input.id))
+    .limit(1);
+  if (!current) return { ok: false as const, code: "NOT_FOUND" as const };
+  if (!Array.isArray(input.checks) || input.checks.length === 0) {
+    return { ok: false as const, code: "VERIFICATION_EVIDENCE_REQUIRED" as const };
+  }
+  const verification = {
+    checks: input.checks.map((check) => String(check).slice(0, 80)).slice(0, 24),
+    evidence: input.evidence ?? {},
+    verifiedAt: new Date().toISOString(),
+    verifiedBy: input.actor,
+  };
+  const capabilities = {
+    ...(current.capabilities ?? {}),
+    verification,
+  };
+  const [updated] = await db
+    .update(providerNodes)
+    .set({
+      verifiedAt: new Date(),
+      verifiedBy: input.actor,
+      capabilities,
+      version: current.version + 1,
+    })
+    .where(
+      and(eq(providerNodes.id, input.id), eq(providerNodes.version, current.version)),
+    )
+    .returning();
+  if (!updated) return { ok: false as const, code: "CONFLICT" as const };
+  await db.insert(adminAuditLog).values({
+    adminEmail: input.actor,
+    action: "provider_node.verified",
+    details: { nodeId: input.id, checks: verification.checks },
+  });
+  return { ok: true as const, node: updated };
+}
+
 export type TransitionResult =
   | { ok: true; node: typeof providerNodes.$inferSelect }
-  | { ok: false; code: "NOT_FOUND" | "CONFLICT" | "INVALID_TRANSITION" };
+  | {
+      ok: false;
+      code:
+        | "NOT_FOUND"
+        | "CONFLICT"
+        | "INVALID_TRANSITION"
+        | "VERIFICATION_REQUIRED"
+        | "OPERATOR_OWNER_ONLY";
+    };
 
 /** State change with version CAS; conflicting concurrent changes are rejected. */
 export async function transitionNode(
@@ -131,6 +197,17 @@ export async function transitionNode(
   if (!canTransition(current.state as NodeState, input.to)) {
     return { ok: false, code: "INVALID_TRANSITION" };
   }
+  // A newly added/replacement node must pass explicit verification first.
+  if (input.to === "healthy" && current.state === "verifying" && !current.verifiedAt) {
+    return { ok: false, code: "VERIFICATION_REQUIRED" };
+  }
+  // Telemetry must never override an operator-owned locked state.
+  if (
+    input.actor.startsWith("system:nova-agent") &&
+    ["read_only", "quarantined", "retired"].includes(current.state)
+  ) {
+    return { ok: false, code: "OPERATOR_OWNER_ONLY" };
+  }
 
   const [updated] = await db
     .update(providerNodes)
@@ -138,6 +215,8 @@ export async function transitionNode(
       state: input.to,
       version: current.version + 1,
       lastHealthyAt: input.to === "healthy" ? new Date() : current.lastHealthyAt,
+      quarantineReason:
+        input.to === "quarantined" ? (input.reason.slice(0, 200) ?? null) : null,
     })
     .where(
       and(
@@ -168,13 +247,21 @@ export async function recordQuotaSample(
   nodeId: string,
   sample: QuotaSample,
 ): Promise<void> {
+  const unknown =
+    sample.unknown === true ||
+    sample.source === "unknown" ||
+    sample.used === null ||
+    sample.used === undefined;
   await db.insert(providerQuotaSamples).values({
     nodeId,
     dimension: sample.dimension,
     limitValue: sample.limit,
-    usedValue: sample.used,
+    usedValue: unknown ? null : sample.used,
     reservedValue: sample.reserved,
     source: sample.source,
+    unknown,
+    confidence: sample.confidence ?? null,
+    metricKind: sample.metricKind ?? "cumulative",
     measuredAt: new Date(sample.measuredAt),
     resetsAt: sample.resetsAt ? new Date(sample.resetsAt) : null,
   });
@@ -185,42 +272,185 @@ export async function latestQuotaAssessments(
   nodeId: string,
   now: Date = new Date(),
 ): Promise<QuotaAssessment[]> {
-  const rows = await db
-    .select({
-      dimension: providerQuotaSamples.dimension,
-      limit: providerQuotaSamples.limitValue,
-      used: providerQuotaSamples.usedValue,
-      reserved: providerQuotaSamples.reservedValue,
-      source: providerQuotaSamples.source,
-      measuredAt: providerQuotaSamples.measuredAt,
-      resetsAt: providerQuotaSamples.resetsAt,
-    })
-    .from(providerQuotaSamples)
-    .where(
-      and(
-        eq(providerQuotaSamples.nodeId, nodeId),
-        sql`(${providerQuotaSamples.id} = (
-          select s2.id from provider_quota_samples s2
-          where s2.node_id = ${nodeId} and s2.dimension = ${providerQuotaSamples.dimension}
-          order by s2.measured_at desc limit 1
-        ))`,
+  const rowsRaw = await db.execute(sql`
+    select dimension, limit_value, used_value, reserved_value, source, unknown,
+           confidence, metric_kind, measured_at, resets_at, rn
+    from (
+      select s.*,
+             row_number() over (partition by dimension order by measured_at desc, id desc) as rn
+      from provider_quota_samples s
+      where node_id = ${nodeId}::uuid
+    ) latest
+    where rn <= 2
+    order by dimension, rn asc
+  `);
+  const rows = (
+    Array.isArray(rowsRaw)
+      ? rowsRaw
+      : ((rowsRaw as unknown as { rows?: unknown[] }).rows ?? [])
+  ) as Array<{
+    dimension: string;
+    limit_value: number | string;
+    used_value: number | string | null;
+    reserved_value: number | string;
+    source: string;
+    unknown: boolean;
+    confidence: number | string | null;
+    metric_kind: string;
+    measured_at: Date | string;
+    resets_at: Date | string | null;
+    rn: number | string;
+  }>;
+
+  const byDimension = new Map<string, typeof rows>();
+  for (const row of rows) {
+    const list = byDimension.get(row.dimension) ?? [];
+    list.push(row);
+    byDimension.set(row.dimension, list);
+  }
+  const thresholds = resolveQuotaThresholds();
+  const assessments: QuotaAssessment[] = [];
+  for (const [dimension, list] of byDimension) {
+    const current = list[0]!;
+    const previous = list.find((row) => Number(row.rn) === 2) ?? null;
+    const currentMeasuredAt =
+      current.measured_at instanceof Date
+        ? current.measured_at.toISOString()
+        : new Date(current.measured_at).toISOString();
+    const previousSample =
+      previous && previous.used_value !== null
+        ? {
+            used: Number(previous.used_value),
+            measuredAt:
+              previous.measured_at instanceof Date
+                ? previous.measured_at.toISOString()
+                : new Date(previous.measured_at).toISOString(),
+          }
+        : null;
+    const usedValue =
+      current.unknown || current.used_value === null ? null : Number(current.used_value);
+    assessments.push(
+      assessQuota(
+        {
+          dimension,
+          limit: Number(current.limit_value),
+          used: usedValue,
+          reserved: Number(current.reserved_value),
+          source: current.source as QuotaSample["source"],
+          measuredAt: currentMeasuredAt,
+          resetsAt: current.resets_at
+            ? current.resets_at instanceof Date
+              ? current.resets_at.toISOString()
+              : new Date(current.resets_at).toISOString()
+            : null,
+          unknown: Boolean(current.unknown),
+          confidence: current.confidence === null ? null : Number(current.confidence),
+          metricKind: (current.metric_kind as QuotaMetricKind) ?? "cumulative",
+          previous: previousSample,
+        },
+        now,
+        thresholds,
       ),
     );
+  }
+  return assessments;
+}
 
-  return rows.map((row) =>
-    assessQuota(
-      {
-        dimension: row.dimension,
-        limit: row.limit,
-        used: row.used,
-        reserved: row.reserved,
-        source: row.source as QuotaSample["source"],
-        measuredAt: row.measuredAt.toISOString(),
-        resetsAt: row.resetsAt ? row.resetsAt.toISOString() : null,
-      },
-      now,
-    ),
-  );
+export type ReservationResult =
+  | { ok: true; reservationId: string; remainingAfter: number }
+  | {
+      ok: false;
+      code:
+        | "NOT_FOUND"
+        | "NO_QUOTA_SAMPLE"
+        | "UNKNOWN_USAGE"
+        | "DENIED"
+        | "INSUFFICIENT_BUDGET";
+      level?: string;
+    };
+
+/**
+ * Atomic quota reservation. Locks the (node, dimension) advisory key inside a
+ * transaction, recomputes active reservations and the latest assessment, then
+ * inserts only when the budget (including reserve) actually remains.
+ */
+export async function reserveBudget(
+  db: Database,
+  input: {
+    nodeId: string;
+    dimension: string;
+    amount: number;
+    workload: string;
+    ttlMs?: number;
+  },
+): Promise<ReservationResult> {
+  if (!(input.amount > 0) || !Number.isFinite(input.amount)) {
+    return { ok: false, code: "INSUFFICIENT_BUDGET" };
+  }
+  return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtext(${`quota:${input.nodeId}:${input.dimension}`}))`,
+    );
+    const [node] = await tx
+      .select({ id: providerNodes.id })
+      .from(providerNodes)
+      .where(eq(providerNodes.id, input.nodeId))
+      .limit(1);
+    if (!node) return { ok: false as const, code: "NOT_FOUND" as const };
+    const assessments = await latestQuotaAssessments(
+      tx as unknown as Executor,
+      input.nodeId,
+    );
+    const assessment = assessments.find((item) => item.dimension === input.dimension);
+    if (!assessment) return { ok: false as const, code: "NO_QUOTA_SAMPLE" as const };
+    if (assessment.unknown) return { ok: false as const, code: "UNKNOWN_USAGE" as const };
+    if (
+      assessment.level === "decline" ||
+      assessment.level === "drain" ||
+      assessment.level === "stop"
+    ) {
+      return { ok: false as const, code: "DENIED" as const, level: assessment.level };
+    }
+    const activeRows = await tx.execute(sql`
+      select coalesce(sum(amount), 0)::double precision as reserved
+      from budget_reservations
+      where node_id = ${input.nodeId}::uuid
+        and dimension = ${input.dimension}
+        and expires_at > now()
+    `);
+    const row = (
+      Array.isArray(activeRows)
+        ? activeRows[0]
+        : (activeRows as { rows?: unknown[] }).rows?.[0]
+    ) as { reserved?: number | string } | undefined;
+    const activeReserved = Number(row?.reserved ?? 0);
+    const usable = assessment.usableRemaining;
+    if (usable === null) return { ok: false as const, code: "UNKNOWN_USAGE" as const };
+    // usableRemaining already subtracts sample.reserved (budget_reservations at
+    // sampling time is separate); subtract live active reservations as well so
+    // concurrent reservations cannot double-spend. Cap by the base remaining.
+    const base = usable + 0; // remaining after limit/used/reserve only
+    const remainingAfter = base - activeReserved - input.amount;
+    if (remainingAfter < 0) {
+      return { ok: false as const, code: "INSUFFICIENT_BUDGET" as const };
+    }
+    const expiresAt = new Date(Date.now() + (input.ttlMs ?? 15 * 60_000));
+    const [inserted] = await tx
+      .insert(budgetReservations)
+      .values({
+        nodeId: input.nodeId,
+        dimension: input.dimension,
+        amount: input.amount,
+        workload: input.workload,
+        expiresAt,
+      })
+      .returning({ id: budgetReservations.id });
+    return {
+      ok: true as const,
+      reservationId: inserted!.id,
+      remainingAfter,
+    };
+  });
 }
 
 /** Safe snapshot for controller/gateway caches: no secret references. */

@@ -14,7 +14,7 @@ export async function requireVerifiedUserId(): Promise<string | null> {
 }
 
 export type GuardedUser =
-  | { ok: true; userId: string }
+  | { ok: true; userId: string; sessionId: string | null }
   | {
       ok: false;
       code: "AUTH_UNAUTHENTICATED" | "AUTH_REVOKED" | "AUTH_UNDERAGE" | "UNAVAILABLE";
@@ -25,7 +25,8 @@ export async function requireVerifiedUserDetailed(): Promise<GuardedUser> {
   const session = await getSession();
   if (!session?.user?.id) return { ok: false, code: "AUTH_UNAUTHENTICATED" };
   const state = await accountGate(session.user.id);
-  if (state === "ok") return { ok: true, userId: session.user.id };
+  if (state === "ok")
+    return { ok: true, userId: session.user.id, sessionId: session.session?.id ?? null };
   if (state === "underage") return { ok: false, code: "AUTH_UNDERAGE" };
   if (state === "unavailable") return { ok: false, code: "UNAVAILABLE" };
   return { ok: false, code: "AUTH_REVOKED" };

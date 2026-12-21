@@ -11,6 +11,7 @@ export type HintPublisher = {
 };
 
 const TIMEOUT_MS = 8000;
+const MAX_CACHED_TOKENS = 256;
 
 async function postJson(
   url: string,
@@ -30,6 +31,10 @@ async function postJson(
  * that require an identified client (error 40161), so the server exchanges a
  * signed TokenRequest (clientId "chatmesh-server", publish-only capability for
  * exactly one channel) for a short-lived token and caches it per channel.
+ *
+ * The cache is bounded: expired entries are pruned and the least recently used
+ * entry is evicted beyond MAX_CACHED_TOKENS, so a large channel count cannot
+ * grow memory without bound.
  */
 export class AblyPublisher implements HintPublisher {
   readonly name: string;
@@ -41,9 +46,26 @@ export class AblyPublisher implements HintPublisher {
     this.name = `ably:${label}`;
   }
 
+  private prune(now: number): void {
+    for (const [channel, entry] of this.tokens) {
+      if (entry.expiresAt <= now + 30_000) this.tokens.delete(channel);
+    }
+    while (this.tokens.size > MAX_CACHED_TOKENS) {
+      const oldest = this.tokens.keys().next().value;
+      if (oldest === undefined) break;
+      this.tokens.delete(oldest);
+    }
+  }
+
   private async tokenFor(channel: string): Promise<string> {
+    const now = Date.now();
     const cached = this.tokens.get(channel);
-    if (cached && cached.expiresAt > Date.now() + 60_000) return cached.value;
+    if (cached && cached.expiresAt > now + 60_000) {
+      // Refresh LRU order.
+      this.tokens.delete(channel);
+      this.tokens.set(channel, cached);
+      return cached.value;
+    }
 
     const request = buildAblyTokenRequest({
       apiKey: this.apiKey,
@@ -64,6 +86,7 @@ export class AblyPublisher implements HintPublisher {
     const expiresAt =
       typeof data.expires === "number" ? data.expires : Date.now() + 50 * 60_000;
     this.tokens.set(channel, { value: data.token, expiresAt });
+    this.prune(now);
     return data.token;
   }
 
@@ -78,18 +101,23 @@ export class AblyPublisher implements HintPublisher {
       throw new Error(`ably_publish_${response.status}`);
     }
   }
+
+  /** Test/diagnostic helper: current bounded cache size. */
+  cachedTokenCount(): number {
+    return this.tokens.size;
+  }
 }
 
-/** Supabase Realtime Broadcast REST publisher (public HMAC-named channels). */
+/** Supabase Realtime Broadcast REST publisher (opaque HMAC-named channels). */
 export class SupabasePublisher implements HintPublisher {
   readonly name: string;
   private readonly url: string;
   private readonly key: string;
 
-  constructor(url: string, key: string) {
+  constructor(url: string, key: string, label = "realtime") {
     this.url = url.replace(/\/$/, "");
     this.key = key;
-    this.name = "supabase:realtime";
+    this.name = `supabase:${label}`;
   }
 
   async publish(channel: string, event: string, payload: unknown): Promise<void> {
@@ -110,13 +138,13 @@ export class WebSocketPublisher implements HintPublisher {
   private readonly base: string;
   private readonly nodeSecret: string;
 
-  constructor(endpoint: string, nodeSecret: string) {
+  constructor(endpoint: string, nodeSecret: string, label = "laptop-gateway") {
     this.base = endpoint
       .replace(/\/$/, "")
       .replace(/^wss:/, "https:")
       .replace(/^ws:/, "http:");
     this.nodeSecret = nodeSecret;
-    this.name = "laptop-gateway";
+    this.name = label;
   }
 
   async publish(channel: string, event: string, payload: unknown): Promise<void> {
@@ -137,27 +165,40 @@ export type PublisherNode = {
   config: Record<string, unknown>;
 };
 
-function envValue(name: unknown, fallback: string | null = null): string | null {
-  if (typeof name === "string" && name.length > 0) {
-    const value = process.env[name];
-    if (value) return value;
-  }
-  return fallback ? (process.env[fallback] ?? null) : null;
+/**
+ * Resolves a credential strictly for the named node. A node with a secretRef
+ * must use exactly that variable: never fall back to another account's key.
+ */
+export function nodeCredential(ref: unknown): string | null {
+  if (typeof ref !== "string" || ref.length === 0) return null;
+  const value = process.env[ref];
+  return value && value.length > 0 ? value : null;
 }
 
 /** Builds a publisher for a registry node, or null when it is not a supported realtime kind. */
 export function publisherForNode(node: PublisherNode): HintPublisher | null {
   try {
     if (node.kind === "ably") {
-      const apiKey = envValue(node.secretRef, "CHAT_ABLY_API_KEY");
+      const apiKey = node.secretRef
+        ? nodeCredential(node.secretRef)
+        : (process.env.CHAT_ABLY_API_KEY ?? null);
       if (!apiKey) return null;
       return new AblyPublisher(apiKey, node.name);
     }
     if (node.kind === "supabase") {
-      const url = envValue(node.config.url, "CHAT_SUPABASE_URL");
-      const key = envValue(node.config.keyEnv, "CHAT_SUPABASE_SERVICE_ROLE_KEY");
+      const url =
+        (typeof node.config.url === "string" && node.config.url) ||
+        process.env.CHAT_SUPABASE_URL ||
+        null;
+      const keyEnv =
+        typeof node.config.keyEnv === "string"
+          ? node.config.keyEnv
+          : typeof node.config.serviceRoleKeyEnv === "string"
+            ? node.config.serviceRoleKeyEnv
+            : "CHAT_SUPABASE_SERVICE_ROLE_KEY";
+      const key = nodeCredential(keyEnv);
       if (!url || !key) return null;
-      return new SupabasePublisher(url, key);
+      return new SupabasePublisher(url, key, node.name.replace(/^supabase-/, ""));
     }
     if (
       node.kind === "laptop-gateway" ||
@@ -167,10 +208,13 @@ export function publisherForNode(node: PublisherNode): HintPublisher | null {
       const endpoint =
         (typeof node.config.publishUrl === "string" && node.config.publishUrl) ||
         node.endpoint ||
-        envValue(null, "CHAT_LAPTOP_GATEWAY_URL");
-      const nodeSecret = envValue(node.secretRef, "CHATMESH_LAPTOP_NODE_SECRET");
+        process.env.CHAT_LAPTOP_GATEWAY_URL ||
+        null;
+      const nodeSecret = node.secretRef
+        ? nodeCredential(node.secretRef)
+        : (process.env.CHATMESH_LAPTOP_NODE_SECRET ?? null);
       if (!endpoint || !nodeSecret) return null;
-      return new WebSocketPublisher(endpoint, nodeSecret);
+      return new WebSocketPublisher(endpoint, nodeSecret, "laptop-gateway");
     }
   } catch {
     return null;

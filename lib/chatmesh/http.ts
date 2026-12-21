@@ -30,10 +30,11 @@ export function jsonResult<T>(result: ChatResult<T>) {
 }
 
 export async function requireChatUser(): Promise<
-  { ok: true; userId: string } | { ok: false; response: NextResponse }
+  | { ok: true; userId: string; sessionId: string | null }
+  | { ok: false; response: NextResponse }
 > {
   const gate = await requireVerifiedUserDetailed();
-  if (gate.ok) return { ok: true, userId: gate.userId };
+  if (gate.ok) return { ok: true, userId: gate.userId, sessionId: gate.sessionId };
   if (gate.code === "AUTH_UNAUTHENTICATED") {
     return { ok: false, response: jsonError("AUTH_REQUIRED") };
   }

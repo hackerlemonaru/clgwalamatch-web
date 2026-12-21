@@ -207,8 +207,10 @@ async function collect() {
   const gatewayBody = gateway.body ?? {};
   const networkOnline = latency.ok;
 
+  telemetrySequence = Math.max(telemetrySequence + 1, Math.floor(capturedAt.getTime() / 1000));
   return {
     capturedAt: capturedAt.toISOString(),
+    sequence: telemetrySequence,
     agentVersion: AGENT_VERSION,
     node: NODE_NAME,
     nova: {
@@ -292,12 +294,19 @@ async function send(payload) {
     // ignore non-json
   }
   if (!res.ok) {
-    console.error(`telemetry rejected: HTTP ${res.status} ${JSON.stringify(body).slice(0, 200)}`);
+    // 409 STALE_TELEMETRY / DUPLICATE_TELEMETRY: replay protection; do not
+    // retry the same sequence (the next cycle uses a fresh one).
+    const code = body && typeof body === "object" ? body.code : undefined;
+    console.error(
+      `telemetry rejected: HTTP ${res.status} ${code ?? ""} ${JSON.stringify(body).slice(0, 180)}`,
+    );
     return false;
   }
   return true;
 }
 
+let telemetrySequence = 0;
+let telemetrySequence = 0;
 let stopping = false;
 process.on("SIGTERM", () => {
   stopping = true;

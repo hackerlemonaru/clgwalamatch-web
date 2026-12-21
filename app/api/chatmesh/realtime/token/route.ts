@@ -4,10 +4,15 @@ import { jsonError, requireChatUser } from "@/lib/chatmesh/http";
 import { getDb } from "@/lib/db";
 import { providerNodes } from "@/lib/db/schema";
 import { channelsFor } from "@/lib/chatmesh/realtime/channels";
-import { buildAblyTokenRequest } from "@/lib/chatmesh/realtime/token";
+import {
+  buildAblyTokenRequest,
+  buildSupabaseRealtimeJwt,
+  signWsToken,
+} from "@/lib/chatmesh/realtime/token";
 import { isConversationMember } from "@/lib/chatmesh/realtime/select";
 import { latestQuotaAssessments } from "@/lib/chatmesh/registry";
 import { combineAdmission } from "@/lib/chatmesh/quota/engine";
+import type { RealtimeClientProvider } from "@/lib/chatmesh/realtime/client-types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -26,12 +31,22 @@ function ablyKeyForApp(appId: string): string | null {
   return null;
 }
 
+/** Resolves a credential strictly from the node's own secretRef (no cross-account fallback). */
+function nodeSecret(node: { secretRef: string | null }): string | null {
+  if (!node.secretRef) return null;
+  const value = process.env[node.secretRef];
+  return value && value.length > 0 ? value : null;
+}
+
 /**
- * Fresh Ably TokenRequest for the current user. The browser SDK calls this
- * (authUrl) on connect and again whenever the token needs renewal, so a nonce
- * is never replayed. Capability is limited to the user's own channel and, when
- * supplied, one conversation channel they are a member of. No secrets leave
- * the server: only a signed, short-lived TokenRequest.
+ * Short-lived realtime credentials for the current user:
+ * - Ably: a signed TokenRequest (never the API key) scoped to the user's exact
+ *   channels.
+ * - Supabase: a private-channel HS256 JWT scoped to the exact channels. If the
+ *   project's JWT secret is not configured, no token is issued (never public
+ *   broadcast channels).
+ * - Laptop WebSocket gateway: a signed token with audience, session id and
+ *   channel list, refreshable through this same endpoint.
  */
 export async function GET(request: Request) {
   const auth = await requireChatUser();
@@ -47,52 +62,123 @@ export async function GET(request: Request) {
     if (!member) return jsonError("NOT_FOUND");
     conversationId = conversation;
   }
-
-  let apiKey: string | null = null;
-  if (providerId.startsWith("env:")) {
-    // Fallback mode used only before the registry is seeded.
-    const appId = providerId.slice(4);
-    apiKey = appId ? ablyKeyForApp(appId) : (process.env.CHAT_ABLY_API_KEY ?? null);
-  } else {
-    if (!UUID_RE.test(providerId)) return jsonError("NOT_FOUND");
-    const db = getDb();
-    const [node] = await db
-      .select()
-      .from(providerNodes)
-      .where(eq(providerNodes.id, providerId))
-      .limit(1);
-    if (
-      !node ||
-      node.kind !== "ably" ||
-      !node.ownerApproved ||
-      (node.state !== "healthy" && node.state !== "warning")
-    ) {
-      return jsonError("NOT_FOUND");
-    }
-    const level = combineAdmission(await latestQuotaAssessments(db, node.id));
-    if (level === "decline" || level === "drain" || level === "stop") {
-      return jsonError("NOT_FOUND");
-    }
-    apiKey =
-      (node.secretRef ? process.env[node.secretRef] : undefined) ??
-      process.env.CHAT_ABLY_API_KEY ??
-      null;
-  }
-  if (!apiKey) return jsonError("NOT_FOUND");
-
   const channels = channelsFor({ userId: auth.userId, conversationId });
-  const capability: Record<string, string[]> = {};
-  for (const channel of channels) capability[channel] = ["subscribe"];
 
-  try {
-    const tokenRequest = buildAblyTokenRequest({
-      apiKey,
-      capability,
-      clientId: `user:${auth.userId}`,
-      ttlMs: 60 * 60 * 1000,
-    });
-    return NextResponse.json(tokenRequest, { headers: { "Cache-Control": "no-store" } });
-  } catch {
+  if (providerId.startsWith("env:")) {
+    const appId = providerId.slice(4);
+    const apiKey = appId ? ablyKeyForApp(appId) : (process.env.CHAT_ABLY_API_KEY ?? null);
+    if (!apiKey) return jsonError("NOT_FOUND");
+    try {
+      const tokenRequest = buildAblyTokenRequest({
+        apiKey,
+        capability: Object.fromEntries(
+          channels.map((channel) => [channel, ["subscribe"]]),
+        ),
+        clientId: `user:${auth.userId}`,
+        ttlMs: 60 * 60 * 1000,
+      });
+      return NextResponse.json(tokenRequest, {
+        headers: { "Cache-Control": "no-store" },
+      });
+    } catch {
+      return jsonError("NOT_FOUND");
+    }
+  }
+
+  if (!UUID_RE.test(providerId)) return jsonError("NOT_FOUND");
+  const db = getDb();
+  const [node] = await db
+    .select()
+    .from(providerNodes)
+    .where(eq(providerNodes.id, providerId))
+    .limit(1);
+  if (
+    !node ||
+    !node.ownerApproved ||
+    (node.state !== "healthy" && node.state !== "warning") ||
+    !node.roles.includes("realtime")
+  ) {
     return jsonError("NOT_FOUND");
   }
+  const level = combineAdmission(await latestQuotaAssessments(db, node.id));
+  if (level === "decline" || level === "drain" || level === "stop") {
+    return jsonError("NOT_FOUND");
+  }
+
+  if (node.kind === "ably") {
+    const apiKey = nodeSecret(node);
+    if (!apiKey) return jsonError("NOT_FOUND");
+    try {
+      const tokenRequest = buildAblyTokenRequest({
+        apiKey,
+        capability: Object.fromEntries(
+          channels.map((channel) => [channel, ["subscribe"]]),
+        ),
+        clientId: `user:${auth.userId}`,
+        ttlMs: 60 * 60 * 1000,
+      });
+      return NextResponse.json(tokenRequest, {
+        headers: { "Cache-Control": "no-store" },
+      });
+    } catch {
+      return jsonError("NOT_FOUND");
+    }
+  }
+
+  if (node.kind === "supabase") {
+    const jwtSecretEnv =
+      typeof node.config.jwtSecretEnv === "string"
+        ? node.config.jwtSecretEnv
+        : "CHAT_SUPABASE_JWT_SECRET";
+    const secret = process.env[jwtSecretEnv];
+    if (!secret) return jsonError("NOT_FOUND");
+    const token = buildSupabaseRealtimeJwt({
+      userId: auth.userId,
+      channels,
+      secret,
+      ttlSeconds: 600,
+    });
+    return NextResponse.json(
+      { ok: true, token, expiresAt: Date.now() + 600_000, channels },
+      { headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  if (
+    node.kind === "laptop-gateway" ||
+    node.kind === "websocket" ||
+    node.kind === "laptop-ws" ||
+    node.kind === "cloudflare-do"
+  ) {
+    const audience =
+      (typeof node.config.audience === "string" && node.config.audience) || node.name;
+    try {
+      const token = signWsToken({
+        userId: auth.userId,
+        channels,
+        ttlSeconds: 600,
+        audience,
+        sessionId: auth.sessionId ?? undefined,
+      });
+      const payload = JSON.parse(
+        Buffer.from(token.split(".")[0]!, "base64url").toString("utf8"),
+      ) as { exp?: number };
+      return NextResponse.json(
+        {
+          ok: true,
+          token,
+          expiresAt:
+            typeof payload.exp === "number" ? payload.exp * 1000 : Date.now() + 600_000,
+          channels,
+        },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    } catch {
+      return jsonError("NOT_FOUND");
+    }
+  }
+
+  return jsonError("NOT_FOUND");
 }
+
+export type { RealtimeClientProvider };

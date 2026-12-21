@@ -1,7 +1,15 @@
 /**
  * Quota collector: reads usage from provider APIs where available and writes
- * provider_quota_samples rows. Values that cannot be measured cheaply are
- * recorded with source "estimate" (the engine treats estimates pessimistically).
+ * provider_quota_samples rows.
+ *
+ * Phase 4 rules:
+ * - Unknown usage stays unknown (used = null, source = "unknown"), never 0.
+ * - Actual plan limits are encoded per provider:
+ *   Ably Free (Nov 2026): 500 concurrent connections, 500 concurrent channels,
+ *   500 MAU, 6M messages/month per app.
+ *   Supabase Free: 2 projects/org, 500 MB DB, 5 GB egress, 200 realtime users.
+ *   Neon Free: 100 projects, 10 branches, 100 CU-hours, 1 GB storage/project,
+ *   5 GB egress, 5 min autosuspend.
  *
  * Usage:
  *   DATABASE_URL=postgres://... pnpm tsx scripts/chatmesh/collect-quota.ts
@@ -38,6 +46,24 @@ async function fetchJson(
   }
 }
 
+function unknownSample(
+  dimension: string,
+  limit: number,
+  resetsAt: string | null,
+  metricKind: QuotaSample["metricKind"] = "cumulative",
+): SampleInput {
+  return {
+    dimension,
+    limit,
+    used: null,
+    unknown: true,
+    reserved: 0,
+    source: "unknown",
+    metricKind,
+    resetsAt,
+  };
+}
+
 async function collectAbly(
   config: Record<string, unknown>,
 ): Promise<{ samples: SampleInput[]; measured: boolean }> {
@@ -45,7 +71,12 @@ async function collectAbly(
   const appId = typeof config.appId === "string" ? config.appId : "";
   const tokenEnv = typeof config.accessTokenEnv === "string" ? config.accessTokenEnv : "";
   const token = tokenEnv ? process.env[tokenEnv] : undefined;
-  const base: SampleInput[] = [];
+  const limits = {
+    messages: freeLimits.realtime_messages_month ?? 6_000_000,
+    connections: freeLimits.concurrent_connections ?? 500,
+    channels: freeLimits.concurrent_channels ?? 500,
+    mau: freeLimits.monthly_active_users ?? 500,
+  };
 
   if (token && appId) {
     const stats = (await fetchJson(
@@ -55,47 +86,69 @@ async function collectAbly(
     const entries = stats?.[0]?.entries;
     if (entries) {
       const messages =
-        entries["messages.all.all.billableCount"] ??
-        entries["messages.all.all.count"] ??
-        0;
-      const connections = entries["connections.all.peak"] ?? 0;
-      base.push({
-        dimension: "realtime_messages_month",
-        limit: freeLimits.realtime_messages_month ?? 6_000_000,
-        used: messages,
-        reserved: 0,
-        source: "dashboard",
-        resetsAt: monthEnd(),
-      });
-      base.push({
-        dimension: "concurrent_connections",
-        limit: freeLimits.concurrent_connections ?? 200,
-        used: connections,
-        reserved: 0,
-        source: "dashboard",
-        resetsAt: null,
-      });
-      return { samples: base, measured: true };
+        entries["messages.all.all.billableCount"] ?? entries["messages.all.all.count"];
+      const connections = entries["connections.all.peak"];
+      const channels = entries["channels.peak"] ?? entries["channels.all.peak"];
+      const mau = entries["monthlyActiveUsers"] ?? entries["monthly_active_users"];
+      const samples: SampleInput[] = [
+        typeof messages === "number"
+          ? {
+              dimension: "realtime_messages_month",
+              limit: limits.messages,
+              used: messages,
+              reserved: 0,
+              source: "dashboard",
+              metricKind: "cumulative",
+              resetsAt: monthEnd(),
+            }
+          : unknownSample("realtime_messages_month", limits.messages, monthEnd()),
+        typeof connections === "number"
+          ? {
+              dimension: "concurrent_connections",
+              limit: limits.connections,
+              used: connections,
+              reserved: 0,
+              source: "dashboard",
+              metricKind: "peak",
+              resetsAt: null,
+            }
+          : unknownSample("concurrent_connections", limits.connections, null, "peak"),
+        typeof channels === "number"
+          ? {
+              dimension: "concurrent_channels",
+              limit: limits.channels,
+              used: channels,
+              reserved: 0,
+              source: "dashboard",
+              metricKind: "peak",
+              resetsAt: null,
+            }
+          : unknownSample("concurrent_channels", limits.channels, null, "peak"),
+        typeof mau === "number"
+          ? {
+              dimension: "monthly_active_users",
+              limit: limits.mau,
+              used: mau,
+              reserved: 0,
+              source: "dashboard",
+              metricKind: "cumulative",
+              resetsAt: monthEnd(),
+            }
+          : unknownSample("monthly_active_users", limits.mau, monthEnd()),
+      ];
+      return { samples, measured: true };
     }
   }
-  // No stats available: record conservative limit rows as estimates.
-  base.push({
-    dimension: "realtime_messages_month",
-    limit: freeLimits.realtime_messages_month ?? 6_000_000,
-    used: 0,
-    reserved: 0,
-    source: "estimate",
-    resetsAt: monthEnd(),
-  });
-  base.push({
-    dimension: "concurrent_connections",
-    limit: freeLimits.concurrent_connections ?? 200,
-    used: 0,
-    reserved: 0,
-    source: "estimate",
-    resetsAt: null,
-  });
-  return { samples: base, measured: false };
+  // No stats available: record limits, but keep usage explicitly unknown.
+  return {
+    samples: [
+      unknownSample("realtime_messages_month", limits.messages, monthEnd()),
+      unknownSample("concurrent_connections", limits.connections, null, "peak"),
+      unknownSample("concurrent_channels", limits.channels, null, "peak"),
+      unknownSample("monthly_active_users", limits.mau, monthEnd()),
+    ],
+    measured: false,
+  };
 }
 
 async function collectSupabase(
@@ -112,7 +165,6 @@ async function collectSupabase(
       : "CHAT_SUPABASE_MANAGEMENT_KEY";
   const managementKey = process.env[managementKeyEnv];
   let maxConnections = freeLimits.concurrent_connections ?? 200;
-  const measured = false;
   if (managementKey && projectRef) {
     const realtime = (await fetchJson(
       `https://api.supabase.com/v1/projects/${encodeURIComponent(projectRef)}/config/realtime`,
@@ -122,34 +174,23 @@ async function collectSupabase(
       maxConnections = realtime.max_concurrent_users;
     }
   }
-  // Usage history endpoint is not available on this plan: used = 0, estimate.
+  // Supabase usage history / realtime counters are not exposed on Free:
+  // usage stays explicitly unknown.
   const samples: SampleInput[] = [
-    {
-      dimension: "concurrent_connections",
-      limit: maxConnections,
-      used: 0,
-      reserved: 0,
-      source: "estimate",
-      resetsAt: null,
-    },
-    {
-      dimension: "realtime_messages_month",
-      limit: freeLimits.realtime_messages_month ?? 2_000_000,
-      used: 0,
-      reserved: 0,
-      source: "estimate",
-      resetsAt: monthEnd(),
-    },
-    {
-      dimension: "database_storage_gb",
-      limit: freeLimits.database_storage_gb ?? 0.5,
-      used: 0,
-      reserved: 0,
-      source: "estimate",
-      resetsAt: null,
-    },
+    unknownSample("concurrent_connections", maxConnections, null, "peak"),
+    unknownSample(
+      "realtime_messages_month",
+      freeLimits.realtime_messages_month ?? 2_000_000,
+      monthEnd(),
+    ),
+    unknownSample("database_storage_gb", freeLimits.storage_gb ?? 0.5, null, "current"),
+    unknownSample(
+      "monthly_active_users",
+      freeLimits.monthly_active_users ?? 50_000,
+      monthEnd(),
+    ),
   ];
-  return { samples, measured };
+  return { samples, measured: false };
 }
 
 async function collectNeon(
@@ -161,28 +202,21 @@ async function collectNeon(
     typeof config.apiKeyEnv === "string" ? config.apiKeyEnv : "CHAT_NEON_API_KEY";
   const apiKey = process.env[apiKeyEnv];
   const orgId = typeof config.orgId === "string" ? config.orgId : "";
-  let measured = false;
-  let computeHoursUsed = 0;
-  let storageUsed = 0;
+  const computeLimit = freeLimits.compute_hours_month ?? 100;
+  const storageLimit = freeLimits.storage_gb ?? 1;
   if (!projectId) {
-    // Account candidate without a project: record only the plan limits.
+    // Account candidate without a project yet: limits only, usage unknown.
     return {
       samples: [
-        {
-          dimension: "compute_hours_month",
-          limit: freeLimits.compute_hours_month ?? 100,
-          used: 0,
-          reserved: 0,
-          source: "estimate",
-          resetsAt: monthEnd(),
-        },
+        unknownSample("compute_hours_month", computeLimit, monthEnd()),
+        unknownSample("database_storage_gb", storageLimit, null, "current"),
       ],
       measured: false,
     };
   }
-  if (apiKey && projectId) {
-    // The free plan does not expose consumption history (404 on this API).
-    // Probe it with org_id when available; otherwise keep usage as an estimate.
+  if (apiKey) {
+    // Consumption history needs org_id; the Free plan may return 404. When it
+    // is unavailable, usage remains unknown (not zero).
     const query = orgId ? `org_id=${encodeURIComponent(orgId)}&` : "";
     const history = (await fetchJson(
       `https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}/consumption_history?${query}from=${encodeURIComponent(new Date(Date.now() - 30 * 86_400_000).toISOString())}&granularity=monthly`,
@@ -192,30 +226,37 @@ async function collectNeon(
     } | null;
     const metrics = history?.periods?.[0]?.consumption?.[0]?.metrics;
     if (metrics) {
-      measured = true;
-      computeHoursUsed = Number(metrics.compute_time_seconds ?? 0) / 3600;
-      storageUsed = Number(metrics.synthetic_storage_size_bytes ?? 0) / 1024 ** 3;
+      return {
+        samples: [
+          {
+            dimension: "compute_hours_month",
+            limit: computeLimit,
+            used: Number(metrics.compute_time_seconds ?? 0) / 3600,
+            reserved: 0,
+            source: "dashboard",
+            resetsAt: monthEnd(),
+          },
+          {
+            dimension: "database_storage_gb",
+            limit: storageLimit,
+            used: Number(metrics.synthetic_storage_size_bytes ?? 0) / 1024 ** 3,
+            reserved: 0,
+            source: "dashboard",
+            metricKind: "current",
+            resetsAt: null,
+          },
+        ],
+        measured: true,
+      };
     }
   }
-  const samples: SampleInput[] = [
-    {
-      dimension: "compute_hours_month",
-      limit: freeLimits.compute_hours_month ?? 100,
-      used: computeHoursUsed,
-      reserved: 0,
-      source: measured ? "dashboard" : "estimate",
-      resetsAt: monthEnd(),
-    },
-    {
-      dimension: "database_storage_gb",
-      limit: freeLimits.storage_gb ?? 0.5,
-      used: storageUsed,
-      reserved: 0,
-      source: measured ? "dashboard" : "estimate",
-      resetsAt: null,
-    },
-  ];
-  return { samples, measured };
+  return {
+    samples: [
+      unknownSample("compute_hours_month", computeLimit, monthEnd()),
+      unknownSample("database_storage_gb", storageLimit, null, "current"),
+    ],
+    measured: false,
+  };
 }
 
 async function main() {
@@ -243,7 +284,7 @@ async function main() {
     const assessments = await latestQuotaAssessments(db, node.id);
     console.log(
       `${node.kind}/${node.name}: ${result.samples.length} samples (source=${
-        result.measured ? "measured" : "estimate"
+        result.measured ? "measured" : "unknown/estimate"
       }) admission=${combineAdmission(assessments)}`,
     );
   }

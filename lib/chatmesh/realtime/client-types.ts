@@ -1,8 +1,9 @@
 /**
  * Realtime descriptor shapes shared by the server (bootstrap/config builder)
- * and the browser (unified realtime connection manager). No secrets here:
- * Ably descriptors carry a signed, short-lived TokenRequest; Supabase carries
- * the publishable key; the laptop gateway carries a signed short-lived token.
+ * and the browser (centralized realtime connection manager). No secrets here:
+ * Ably descriptors carry an auth URL; Supabase carries the publishable key and
+ * a private-channel token URL; the laptop gateway carries a signed short-lived
+ * token with an audience and refresh URL.
  */
 
 export type RealtimeHintPayload = {
@@ -29,6 +30,10 @@ export type RealtimeClientProvider =
       url: string;
       anonKey: string;
       channels: string[];
+      /** Private channels only; never public broadcast for private chat. */
+      private: true;
+      /** Same-origin endpoint that mints a short-lived scoped Supabase JWT. */
+      tokenUrl: string;
     }
   | {
       id: string;
@@ -36,10 +41,14 @@ export type RealtimeClientProvider =
       url: string;
       token: string;
       channels: string[];
+      audience?: string;
+      refreshUrl?: string;
     };
 
 export type RealtimeClientConfig = {
   enabled: boolean;
   mode: "realtime" | "polling";
   providers: RealtimeClientProvider[];
+  /** Stable per-user scope for shared connection and tab coordination. */
+  scopeKey?: string;
 };

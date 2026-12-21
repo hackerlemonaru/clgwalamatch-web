@@ -14,6 +14,7 @@ process.env.CHAT_REALTIME_TOKEN_SECRET ??= "dispatch-test-token-secret";
 process.env.TEST_ABLY_KEY = "testapp.key1:dispatch-test-secret";
 process.env.CHAT_SUPABASE_URL ??= "https://example.supabase.co";
 process.env.CHAT_SUPABASE_ANON_KEY ??= "publishable-test-key";
+process.env.CHAT_SUPABASE_JWT_SECRET ??= "supabase-test-jwt-secret";
 
 import { getDb } from "@/lib/db";
 import { matches, outboxEvents, providerNodes, users } from "@/lib/db/schema";
@@ -26,7 +27,12 @@ import {
 import { dispatchOutbox } from "@/lib/chatmesh/realtime/dispatch";
 import { conversationChannel, userChannel } from "@/lib/chatmesh/realtime/channels";
 import type { HintPublisher } from "@/lib/chatmesh/realtime/adapters";
-import { recordQuotaSample, registerNode, transitionNode } from "@/lib/chatmesh/registry";
+import {
+  recordQuotaSample,
+  registerNode,
+  transitionNode,
+  verifyNode,
+} from "@/lib/chatmesh/registry";
 
 const createdUsers: string[] = [];
 const createdMatches: string[] = [];
@@ -89,6 +95,15 @@ async function addNode(input: {
   );
   createdNodes.push(node.id);
   for (const to of ["verifying", "healthy"] as const) {
+    if (to === "healthy") {
+      const verified = await verifyNode(db, {
+        id: node.id,
+        actor: "owner@example.com",
+        checks: ["test"],
+      });
+      if (!verified.ok) throw new Error("verify failed");
+      node = verified.node;
+    }
     const moved = await transitionNode(db, {
       id: node.id,
       to,
@@ -103,9 +118,12 @@ async function addNode(input: {
 }
 
 class MockPublisher implements HintPublisher {
-  name = "mock";
+  name: string;
   sent: { channel: string; event: string; payload: unknown }[] = [];
   fail = false;
+  constructor(name = "mock") {
+    this.name = name;
+  }
   async publish(channel: string, event: string, payload: unknown) {
     if (this.fail) throw new Error("mock_failure");
     this.sent.push({ channel, event, payload });
@@ -214,6 +232,42 @@ describe.skipIf(!hasDb)("realtime dispatch + dynamic selection (local Postgres)"
       .from(outboxEvents)
       .where(eq(outboxEvents.id, pending!.id));
     expect(done?.status).toBe("published");
+  });
+
+  it("tracks per-destination delivery so partial success never republishes to the provider that already succeeded", async () => {
+    const { a, b, matchId } = await makeConversation();
+    await getDb().transaction((tx) =>
+      appendMessage(tx, {
+        matchId,
+        senderId: a,
+        clientId: crypto.randomUUID(),
+        body: "partial success",
+        kind: "text",
+      }),
+    );
+    const ownTargets = new Set([conversationChannel(matchId), userChannel(b)]);
+    const ownSent = (publisher: MockPublisher) =>
+      publisher.sent.filter((entry) => ownTargets.has(entry.channel)).length;
+    const ok = new MockPublisher("p-ok");
+    const bad = new MockPublisher("p-bad");
+    bad.fail = true;
+    const first = await dispatchOutbox({ publishers: [ok, bad] });
+    expect(first.failed).toBeGreaterThanOrEqual(1);
+    expect(ownSent(ok)).toBe(ownTargets.size);
+    const okBefore = ownSent(ok);
+    const badBefore = ownSent(bad);
+
+    // Only this conversation's row should be retried immediately.
+    await getDb()
+      .update(outboxEvents)
+      .set({ availableAt: new Date(Date.now() - 1000) })
+      .where(eq(outboxEvents.conversationId, matchId));
+    bad.fail = false;
+    const second = await dispatchOutbox({ publishers: [ok, bad] });
+    expect(second.published).toBeGreaterThanOrEqual(1);
+    // The successful provider did not receive the same publication again.
+    expect(ownSent(ok)).toBe(okBefore);
+    expect(ownSent(bad)).toBe(badBefore + ownTargets.size);
   });
 
   it("dynamically selects approved, healthy realtime nodes by priority and excludes drained/high-quota nodes", async () => {

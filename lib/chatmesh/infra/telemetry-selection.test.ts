@@ -13,7 +13,12 @@ process.env.TEST_LAPTOP_SECRET = "telemetry-test-node-secret";
 
 import { getDb } from "@/lib/db";
 import { nodeTelemetry, providerNodes, users } from "@/lib/db/schema";
-import { recordQuotaSample, registerNode, transitionNode } from "@/lib/chatmesh/registry";
+import {
+  recordQuotaSample,
+  registerNode,
+  transitionNode,
+  verifyNode,
+} from "@/lib/chatmesh/registry";
 import {
   buildRealtimeClientConfig,
   resetRealtimeConfigCache,
@@ -50,6 +55,15 @@ async function addNode(input: {
   );
   createdNodeIds.push(node.id);
   for (const to of ["verifying", "healthy"] as const) {
+    if (to === "healthy") {
+      const verified = await verifyNode(db, {
+        id: node.id,
+        actor: "owner@example.com",
+        checks: ["test"],
+      });
+      if (!verified.ok) throw new Error(`verify failed: ${verified.code}`);
+      node = verified.node;
+    }
     const moved = await transitionNode(db, {
       id: node.id,
       to,

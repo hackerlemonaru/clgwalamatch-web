@@ -25,8 +25,10 @@ import {
   R2Target,
   parseDump,
   r2ConfigFromEnv,
+  collectSchemaVersion,
   restoreParsedDump,
   verifyRestoredCounts,
+  verifyRestoredIntegrity,
   type DumpManifest,
 } from "./backup-lib";
 
@@ -141,6 +143,14 @@ async function main() {
   const startedAt = new Date();
   const restoredCounts = await restoreParsedDump(target, parsed);
   const verification = await verifyRestoredCounts(target, manifest);
+  // Counts alone can pass with corrupted content: verify critical-table
+  // checksums and schema compatibility against the manifest as well.
+  const integrity = await verifyRestoredIntegrity(target, manifest);
+  const targetSchemaVersion = await collectSchemaVersion(target);
+  const schemaCompatible =
+    manifest.schemaVersion === undefined ||
+    manifest.schemaVersion === null ||
+    (targetSchemaVersion !== null && targetSchemaVersion >= manifest.schemaVersion);
 
   // Preserved records: deletion/revocation tables must match the manifest count.
   const preserved: Record<string, { expected: number; actual: number }> = {};
@@ -154,7 +164,8 @@ async function main() {
   }
   await target.end();
 
-  const status = verification.ok && preservedOk ? "ok" : "failed";
+  const status =
+    verification.ok && preservedOk && integrity.ok && schemaCompatible ? "ok" : "failed";
   const report = {
     sourceArtifact: artifactLabel,
     targetDatabase: targetDb,
@@ -162,6 +173,12 @@ async function main() {
     restoredTables: Object.keys(restoredCounts).length,
     restoredRows: Object.values(restoredCounts).reduce((sum, value) => sum + value, 0),
     countVerification: verification,
+    integrityVerification: integrity,
+    schemaVersion: {
+      manifest: manifest.schemaVersion ?? null,
+      restored: targetSchemaVersion,
+      compatible: schemaCompatible,
+    },
     preservedDeletionRevocationRecords: preserved,
     preservedOk,
     checkedAt: new Date().toISOString(),
@@ -185,6 +202,9 @@ async function main() {
     `restore-test ${status}: ${report.restoredRows} rows across ${report.restoredTables} tables`,
   );
   console.log(`count mismatches: ${verification.mismatches.length}`);
+  console.log(
+    `checksum verification: ${integrity.ok ? "ok" : "mismatch"} (${Object.keys(integrity.checksums).length} critical tables)`,
+  );
   console.log(
     `preserved deletion/revocation records: ${Object.entries(preserved)
       .map(([table, counts]) => `${table}=${counts.actual}`)

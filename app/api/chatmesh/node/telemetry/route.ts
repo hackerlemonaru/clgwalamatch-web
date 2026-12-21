@@ -19,6 +19,7 @@ const bounded = (min: number, max: number) => z.number().finite().min(min).max(m
 const payloadSchema = z
   .object({
     capturedAt: z.string().datetime().optional(),
+    sequence: z.number().int().min(0).max(2_000_000_000).optional(),
     agentVersion: z.string().trim().max(32).optional(),
     node: z.string().trim().min(1).max(128).optional(),
     nova: z
@@ -197,6 +198,33 @@ export async function POST(request: Request) {
   }
   const desired = desiredNodeState(health);
 
+  // Telemetry ordering/replay protection: sequence must increase and an old
+  // capturedAt must not be replayed as fresh state.
+  const [latest] = await db
+    .select({ capturedAt: nodeTelemetry.capturedAt, sequence: nodeTelemetry.sequence })
+    .from(nodeTelemetry)
+    .where(eq(nodeTelemetry.nodeId, node.id))
+    .orderBy(desc(nodeTelemetry.capturedAt))
+    .limit(1);
+  if (latest) {
+    if (capturedAt.getTime() < latest.capturedAt.getTime() - 30_000) {
+      return NextResponse.json(
+        { ok: false, code: "STALE_TELEMETRY" },
+        { status: 409, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    if (
+      typeof body.sequence === "number" &&
+      typeof latest.sequence === "number" &&
+      body.sequence <= latest.sequence
+    ) {
+      return NextResponse.json(
+        { ok: false, code: "DUPLICATE_TELEMETRY" },
+        { status: 409, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+  }
+
   const previous = await db
     .select({ state: nodeTelemetry.state, capturedAt: nodeTelemetry.capturedAt })
     .from(nodeTelemetry)
@@ -222,6 +250,7 @@ export async function POST(request: Request) {
     nodeId: node.id,
     capturedAt,
     reportedAt: now,
+    sequence: body.sequence ?? null,
     state: desired.state,
     payload: storedPayload as unknown as Record<string, unknown>,
   });

@@ -1,13 +1,19 @@
 /**
  * Persistent outbox dispatch worker for the laptop staging node.
  *
- * It drains transactional outbox hints while the local database is awake and
- * backs off when the NOVA memory controller requests deferred work. In
- * production, prefers the request `after()` hook + scheduled maintenance so a
- * always-on worker does not keep Neon compute active.
+ * Phase 4 adaptive scheduling:
+ * - active cycles keep latency low and drop the idle delay on a full batch
+ * - idle cycles back off exponentially up to OUTBOX_MAX_IDLE_MS (default 30s)
+ *   instead of a fixed 2 s poll (which, against a cloud DB, generates up to
+ *   43,200 polling cycles per day and prevents Neon autosuspend)
+ * - a production deployment should NOT run this worker continuously against
+ *   Neon: dispatch runs through the request after() hook plus maintenance, so
+ *   compute can suspend between requests. Point the worker at the always-on
+ *   local/laptop Postgres or run it with --once from a timer.
  *
  * Env:
- *   OUTBOX_POLL_MS        default 2000
+ *   OUTBOX_POLL_MS        base delay (default 2000)
+ *   OUTBOX_MAX_IDLE_MS    max idle backoff (default 30000)
  *   NOVA_STATUS_PATH      default /run/nova-memory/status.json
  */
 import { existsSync, readFileSync } from "node:fs";
@@ -37,6 +43,10 @@ function deferForNova(): { defer: boolean; reason: string } {
 
 const ONCE = process.argv.includes("--once");
 const POLL_MS = Math.max(500, Number(process.env.OUTBOX_POLL_MS ?? 2000) || 2000);
+const MAX_IDLE_MS = Math.max(
+  POLL_MS,
+  Number(process.env.OUTBOX_MAX_IDLE_MS ?? 30_000) || 30_000,
+);
 
 let stopping = false;
 process.on("SIGTERM", () => {
@@ -51,10 +61,13 @@ async function sleep(ms: number) {
 }
 
 async function main() {
-  // Force pool initialization early so a bad DATABASE_URL fails fast.
   getDb();
-  console.log(`outbox-worker started: poll=${POLL_MS}ms once=${ONCE}`);
+  console.log(
+    `outbox-worker started: poll=${POLL_MS}ms maxIdle=${MAX_IDLE_MS}ms once=${ONCE}`,
+  );
   let lastDeferredLog = 0;
+  let idleDelay = POLL_MS;
+  let idleCycles = 0;
   while (!stopping) {
     const started = Date.now();
     const nova = deferForNova();
@@ -70,16 +83,35 @@ async function main() {
     try {
       const result = await dispatchOutbox({ limit: 50 });
       if (result.claimed > 0) {
+        idleDelay = POLL_MS;
+        idleCycles = 0;
         console.log(
           `outbox dispatched: claimed=${result.claimed} published=${result.published} ` +
-            `failed=${result.failed} adapters=${result.adapters}`,
+            `failed=${result.failed} deliveries=${result.deliveries} ` +
+            `skipped=${result.skippedDestinations} adapters=${result.adapters}`,
         );
+        if (ONCE) return;
+        // A full batch means more work is likely waiting: continue promptly.
+        await sleep(
+          result.claimed >= 50 ? 0 : Math.max(0, POLL_MS - (Date.now() - started)),
+        );
+      } else {
+        idleCycles += 1;
+        idleDelay = Math.min(MAX_IDLE_MS, Math.max(POLL_MS, idleDelay * 2));
+        if (ONCE) return;
+        // Add +-10% jitter so multiple workers do not poll in lockstep.
+        const jitter = 0.9 + Math.random() * 0.2;
+        await sleep(Math.max(0, Math.round(idleDelay * jitter) - (Date.now() - started)));
+      }
+      if (idleCycles > 0 && idleCycles % 20 === 0) {
+        console.log(`outbox-worker idle: cycles=${idleCycles} delay=${idleDelay}ms`);
       }
     } catch (error) {
       console.error(`outbox cycle failed: ${String(error).slice(0, 200)}`);
+      if (ONCE) throw error;
+      idleDelay = Math.min(MAX_IDLE_MS, Math.max(POLL_MS, idleDelay * 2));
+      await sleep(idleDelay);
     }
-    if (ONCE) return;
-    await sleep(Math.max(0, POLL_MS - (Date.now() - started)));
   }
 }
 

@@ -128,7 +128,14 @@ export async function checkLimit(
     }
     throw new Error("rate_limit_no_row");
   } catch {
-    // DB down or table not migrated yet: local bucket still protects.
+    // DB down or table not migrated yet. Production fails closed by default
+    // (a per-instance memory bucket is not a shared limit); local/dev keeps
+    // the bounded memory fallback unless RATE_LIMIT_FAIL_CLOSED=1 is set.
+    const failClosed =
+      process.env.RATE_LIMIT_FAIL_CLOSED === "1" ||
+      (process.env.NODE_ENV === "production" &&
+        process.env.RATE_LIMIT_FAIL_CLOSED !== "0");
+    if (failClosed) return false;
     return checkLimitMemory(scope, subject);
   }
 }

@@ -430,6 +430,10 @@ export const outboxEvents = pgTable(
     attempts: integer("attempts").notNull().default(0),
     availableAt: timestamp("available_at", { withTimezone: true }).notNull().defaultNow(),
     leaseUntil: timestamp("lease_until", { withTimezone: true }),
+    /** Ownership token: only the worker holding this lease may update the row. */
+    leaseToken: uuid("lease_token"),
+    dedupeKey: text("dedupe_key"),
+    coalescedCount: integer("coalesced_count").notNull().default(0),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     publishedAt: timestamp("published_at", { withTimezone: true }),
     lastError: text("last_error"),
@@ -439,6 +443,97 @@ export const outboxEvents = pgTable(
     index("outbox_events_created_idx").on(t.createdAt),
   ],
 );
+
+/** Per-destination delivery tracking for partial-success and idempotent retry. */
+export const outboxDeliveries = pgTable(
+  "outbox_deliveries",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    outboxId: uuid("outbox_id")
+      .notNull()
+      .references(() => outboxEvents.id, { onDelete: "cascade" }),
+    /** publisherName + channel */
+    target: text("target").notNull(),
+    status: text("status").notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    lastError: text("last_error"),
+    deliveredAt: timestamp("delivered_at", { withTimezone: true }),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("outbox_deliveries_outbox_target_unique").on(t.outboxId, t.target),
+    index("outbox_deliveries_outbox_status_idx").on(t.outboxId, t.status),
+    check(
+      "outbox_deliveries_status_check",
+      sql`${t.status} in ('pending','delivered','failed')`,
+    ),
+  ],
+);
+
+/** Live realtime session leases: the routing authority for per-user hints. */
+export const realtimeSessions = pgTable(
+  "realtime_sessions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    sessionId: text("session_id"),
+    providerNodeId: uuid("provider_node_id").references(() => providerNodes.id, {
+      onDelete: "set null",
+    }),
+    providerKind: text("provider_kind").notNull(),
+    connectionId: text("connection_id").notNull(),
+    channels: jsonb("channels")
+      .$type<string[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    /** active | closed | revoked | expired */
+    state: text("state").notNull().default("active"),
+    connectedAt: timestamp("connected_at", { withTimezone: true }).notNull().defaultNow(),
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+  },
+  (t) => [
+    uniqueIndex("realtime_sessions_connection_unique").on(t.connectionId),
+    index("realtime_sessions_user_state_idx").on(t.userId, t.state),
+    index("realtime_sessions_provider_state_idx").on(t.providerNodeId, t.state),
+    index("realtime_sessions_expiry_idx").on(t.expiresAt),
+    check(
+      "realtime_sessions_state_check",
+      sql`${t.state} in ('active','closed','revoked','expired')`,
+    ),
+  ],
+);
+
+/** Signed routing snapshots served by the multi-cloud control plane. */
+export const routingSnapshots = pgTable(
+  "routing_snapshots",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    version: bigint("version", { mode: "number" }).notNull(),
+    payload: jsonb("payload")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    signature: text("signature"),
+    issuedAt: timestamp("issued_at", { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("routing_snapshots_version_unique").on(t.version)],
+);
+
+/** Single-writer leader lease for control-plane coordination. */
+export const controlPlaneLeases = pgTable("control_plane_leases", {
+  leaseKey: text("lease_key").primaryKey(),
+  holderId: text("holder_id").notNull(),
+  epoch: bigint("epoch", { mode: "number" }).notNull().default(1),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
 
 /**
  * Durable deletion manifest. Object keys are never forgotten just because an
@@ -1069,6 +1164,11 @@ export const providerNodes = pgTable(
       .default(sql`'{}'::jsonb`),
     version: integer("version").notNull().default(1),
     lastHealthyAt: timestamp("last_healthy_at", { withTimezone: true }),
+    /** Verification evidence: set only after capability/quota/connectivity checks. */
+    verifiedAt: timestamp("verified_at", { withTimezone: true }),
+    verifiedBy: text("verified_by"),
+    replacesNodeId: uuid("replaces_node_id"),
+    quarantineReason: text("quarantine_reason"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .notNull()
@@ -1094,10 +1194,17 @@ export const providerQuotaSamples = pgTable(
       .references(() => providerNodes.id, { onDelete: "cascade" }),
     dimension: text("dimension").notNull(),
     limitValue: doublePrecision("limit_value").notNull(),
-    usedValue: doublePrecision("used_value").notNull(),
+    /** NULL is allowed: unknown usage must never be represented as zero. */
+    usedValue: doublePrecision("used_value"),
     reservedValue: doublePrecision("reserved_value").notNull().default(0),
     /** dashboard | meter | estimate */
     source: text("source").notNull().default("estimate"),
+    /** True when the provider API could not report this metric. */
+    unknown: boolean("unknown").notNull().default(false),
+    confidence: doublePrecision("confidence"),
+    /** cumulative | peak | current | estimated */
+    metricKind: text("metric_kind").notNull().default("cumulative"),
+    notes: text("notes"),
     measuredAt: timestamp("measured_at", { withTimezone: true }).notNull().defaultNow(),
     resetsAt: timestamp("resets_at", { withTimezone: true }),
   },
@@ -1164,6 +1271,12 @@ export const backupRuns = pgTable(
       .$type<Record<string, unknown>>()
       .notNull()
       .default(sql`'{}'::jsonb`),
+    verification: jsonb("verification")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    /** True only when this artifact can actually restore data (not a manifest). */
+    recoverable: boolean("recoverable").notNull().default(false),
     error: text("error"),
   },
   (t) => [index("backup_runs_kind_started_idx").on(t.kind, sql`${t.startedAt} desc`)],
@@ -1185,6 +1298,8 @@ export const nodeTelemetry = pgTable(
     reportedAt: timestamp("reported_at", { withTimezone: true }).notNull().defaultNow(),
     /** Raw observed recommendation for this sample: healthy | warning | draining. */
     state: text("state").notNull().default("healthy"),
+    /** Monotonic per-node sample sequence used to reject replays. */
+    sequence: bigint("sequence", { mode: "number" }),
     payload: jsonb("payload")
       .$type<Record<string, unknown>>()
       .notNull()
@@ -1219,6 +1334,11 @@ export const databasePlacements = pgTable(
       { onDelete: "set null" },
     ),
     routeEpoch: integer("route_epoch").notNull().default(1),
+    /** Fencing token: a writer must present the active epoch to write. */
+    ownershipEpoch: bigint("ownership_epoch", { mode: "number" }).notNull().default(1),
+    fencingToken: text("fencing_token"),
+    lastValidatedAt: timestamp("last_validated_at", { withTimezone: true }),
+    failoverEligible: boolean("failover_eligible").notNull().default(false),
     /** unknown | pending | streaming | caught_up | verified | failed */
     replicationState: text("replication_state").notNull().default("unknown"),
     /** steady | planning | copying | syncing | verifying | fencing | cutover | rollback */

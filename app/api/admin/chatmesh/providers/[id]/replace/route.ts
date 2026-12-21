@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { adminApiGuard, getAdminSession } from "@/lib/admin/access";
 import { getDb } from "@/lib/db";
-import { registerNode, transitionNode } from "@/lib/chatmesh/registry";
+import { registerNode, transitionNode, verifyNode } from "@/lib/chatmesh/registry";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -36,6 +36,17 @@ const schema = z.object({
   expectedVersion: z.number().int().min(1),
   reason: z.string().trim().min(3).max(500),
   replacement: replacementSchema,
+  /**
+   * Real verification evidence (credential check, capability discovery, quota
+   * inspection, minimal connectivity test). Without it the replacement stays
+   * in `verifying` and never receives traffic automatically.
+   */
+  verification: z
+    .object({
+      checks: z.array(z.string().trim().min(1).max(80)).min(1).max(24),
+      evidence: z.record(z.string(), z.unknown()).optional(),
+    })
+    .optional(),
 });
 
 /**
@@ -93,16 +104,36 @@ export async function POST(
         session.user.email,
         `replacement for ${id}: ${input.reason}`,
       );
-      for (const to of ["verifying", "healthy"] as const) {
-        const moved = await transitionNode(tx, {
+      const verifying = await transitionNode(tx, {
+        id: replacement.id,
+        to: "verifying",
+        expectedVersion: replacement.version,
+        actor: session.user.email,
+        reason: `replacement for ${id}: ${input.reason}`,
+      });
+      if (!verifying.ok) throw new Error(`transition_${verifying.code}`);
+      replacement = verifying.node;
+
+      // Never become healthy without evidence. With valid verification input
+      // the replacement moves to healthy; otherwise it waits in verifying.
+      if (input.verification) {
+        const verified = await verifyNode(tx, {
           id: replacement.id,
-          to,
+          actor: session.user.email,
+          checks: input.verification.checks,
+          evidence: input.verification.evidence,
+        });
+        if (!verified.ok) throw new Error(`verify_${verified.code}`);
+        replacement = verified.node;
+        const promoted = await transitionNode(tx, {
+          id: replacement.id,
+          to: "healthy",
           expectedVersion: replacement.version,
           actor: session.user.email,
-          reason: `replacement for ${id}: ${input.reason}`,
+          reason: `verified replacement for ${id}: ${input.reason}`,
         });
-        if (!moved.ok) throw new Error(`transition_${moved.code}`);
-        replacement = moved.node;
+        if (!promoted.ok) throw new Error(`transition_${promoted.code}`);
+        replacement = promoted.node;
       }
       return { ok: true as const, drained: drained.node, replacement };
     });

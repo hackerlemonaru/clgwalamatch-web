@@ -1,0 +1,250 @@
+# ChatMesh Final Capacity Report
+
+Date: 2026-12-21
+Scope: staging hardening branch `feat/chatmesh`; production untouched; extra spend ₹0.
+Evidence: `.secrets/capacity-inputs.json`, `.secrets/nova-quota-latest.raw`, `.secrets/final-load-full.json` (local load/soak, corrected integrity fields), `.secrets/load-integrity-corrected.json` (exact SQL and results), `.secrets/outbox-before.json`, `.secrets/outbox-after.json`, `.secrets/outbox-test.log`, `.secrets/nova-load-result.json` (NOVA bounded smoke), `.secrets/ably-fullstats.json`, `.secrets/ably-incident-report.txt`, Phase 4C query-count measurements.
+
+## Status labels
+
+| Category         | Meaning in this report                                                    |
+| ---------------- | ------------------------------------------------------------------------- |
+| Implemented      | Code/migration exists in the branch.                                      |
+| Local-tested     | Measured on loopback Postgres 17 (`127.0.0.1:56432`) with the final code. |
+| Staging-deployed | Deployed to NOVA staging on 2026-12-21.                                   |
+| Staging-verified | Observed against running NOVA staging.                                    |
+| Estimated        | Calculated from code paths/query counts; not a live mesh measurement.     |
+| Unknown          | Not measured; **never treated as zero**.                                  |
+
+## 1. Measured Workload Baseline
+
+### 1.1 Distinct-user local HTTP load (staging-sized app, loopback DB)
+
+All users were distinct synthetic accounts (`load-<runId>-*`); each user authenticated, read inbox, sent a message, replayed an offline queued message, synced, read history and wrote delivered/read receipts. Capacity targets: **50 / 100 / 200 / 500 concurrent users**, 8 s stage, 300 ms think time. Local server `127.0.0.1:3100` with loopback Postgres; this is a functional/server-side capacity test, not a cloud-quota measurement.
+
+| Stage          | Attempted |    OK | 429 | 5xx | Message commits/s |      p50 |      p95 |      p99 |
+| -------------- | --------: | ----: | --: | --: | ----------------: | -------: | -------: | -------: |
+| 50 concurrent  |     1,200 | 1,200 |   0 |   0 |             15.20 |   381 ms |   542 ms |   602 ms |
+| 100 concurrent |     1,600 | 1,600 |   0 |   0 |             16.99 |   655 ms |   974 ms | 1,146 ms |
+| 200 concurrent |     1,600 | 1,600 |   0 |   0 |             17.71 | 1,266 ms | 1,997 ms | 2,028 ms |
+| 500 concurrent |     4,000 | 4,000 |   0 |   0 |             15.47 | 3,515 ms | 5,996 ms | 6,764 ms |
+
+Queue growth (`outbox_events` pending) under the **pre-fix** code: 1,623→1,934 (50 stage), →2,168 (100), →2,368 (200), →3,040 (500), then →13,045 during the 60-minute soak (+10,005 for 5,559 messages, ~1.8 pending rows/message). Synthetic recipients had no live realtime session; old code inserted duplicate pending hints whenever prior hints were in backoff. **Post-fix local HTTP smoke on the rebuilt server** (`cd6330a`, `.secrets/after-load-smoke.json`, 50 users, 5 s stage): 750/750 OK, 0 429/0 5xx, 50 auth checks total (1/user), 100 messages committed, pending 1→51 (+50), **exactly 1 pending hint per 51 recipients (max=min=1)**. **Unit-style offline test:** 2,000 offline messages → 1 pending hint (`coalesced_count=1,999`), 2,000 canonical messages/events preserved, 0 offline dispatch claims, 10 sync pages recovered all 2,000, reconnect produced 1 publication (`.secrets/outbox-after.json`). Published/stale hints are pruned after 7 days. This is bounded notification storage, not message loss.
+
+Integrity (corrected run-wide SQL, `.secrets/load-integrity-corrected.json`, run `mxxcdx6m` stages+soak): **250 conversations, 5,559 messages, 16,677 events** (5,559 `message.created` + 5,559 `receipt.delivered` + 5,559 `receipt.read`); 0 duplicate canonical IDs, 0 duplicate client IDs, 0 event sequence gaps, 0 missing event sequences, 0 stream mismatches, 0 missing/orphan message-created events, 0 duplicate receipts, 0 receipt watermark regressions, 0 inbox projection mismatches (500/500 inbox rows), 5,559 captured message inserts. The harness initially compared message-only sequence numbers while receipt events share the conversation event sequence, producing false gaps; corrected verification uses `message_events`. Invalid legacy fields in `.secrets/final-load-full.json` were set to 0 with an `integrityCorrection` note.
+
+### 1.2 60-minute soak (local)
+
+Command: `final-load.ts --soak-seconds=3600 --soak-users=50 --soak-think-ms=35000` (50 distinct users, each loop exercises auth, inbox, send, offline replay, sync, history, delivered/read receipts).
+
+- Result file: `.secrets/final-load-full.json` / `.secrets/final-load-full.log`.
+- **Result: 40,472 attempted; 40,422 OK; 50 HTTP 429 (all `auth_session`); 0 HTTP 5xx; 0 other failures; success rate 99.88%; p50 32 ms, p95 487 ms, p99 737 ms; 5,559 messages committed; harness RSS max 299 MiB; no safety stop.**
+- **429 cause:** Better Auth's default in-memory rolling window (100 requests/60 s per IP+path) was hit by the harness calling `GET /api/auth/get-session` every ~35 s; each user reached 101 calls near minute 57. Production limiter unchanged; harness now checks once at start and every 5 minutes. No 5xx occurred.
+- Replication lag target measurement: **Unknown** in this local single-DB run (no remote target configured). `replication_changes` capture rows are measured (5,559 message inserts captured for the run); target apply lag is covered by local dbmesh replication tests, not by this soak.
+
+### 1.3 NOVA staging bounded smoke
+
+50 distinct users, 3 s stage, 800 ms think time, against `http://127.0.0.1:3101` on NOVA; auto-stop thresholds active (available memory <450 MiB, CPU PSI ≥60, IO PSI ≥70, memory PSI ≥30).
+
+| Metric                          | Observed                                                                                                                                                |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Auth setup                      | 50/50 OK, 0 429, 4.38 s                                                                                                                                 |
+| Attempted / OK                  | 400 / 400                                                                                                                                               |
+| 429 / 5xx                       | 0 / 0                                                                                                                                                   |
+| Message commits/s               | 4.47                                                                                                                                                    |
+| p50 / p95 / p99                 | 1,046 ms / 2,720 ms / 2,960 ms                                                                                                                          |
+| Available memory before → after | 2,474 MiB → 2,388 MiB (min during run ~2,301 MiB)                                                                                                       |
+| Swap used                       | 0 MiB before and after                                                                                                                                  |
+| Temperature                     | 38–40 °C                                                                                                                                                |
+| CPU/IO/memory PSI (10 s)        | max 5.06 / 13.72 / 0.00                                                                                                                                 |
+| Message capture                 | 50 run messages committed; 0 duplicate client IDs; `replication_changes` messages-table rows 75; `replicationTargetsConfigured=0`; lag **unknown/null** |
+| Outbox queue                    | pending 0 → 133 after the pre-fix smoke; at final 0021 deploy precheck pending 0; unique pending-dedupe index present                                   |
+| Services after                  | `chatmesh-pg`, `chatmesh-api`, `chatmesh-gateway`, `chatmesh-outbox-worker`, `chatmesh-agent`, `nova-cloudflared` active; health/ready OK               |
+
+NOVA remains single-DB (`CHATMESH_APP_MESH` unset), so this proves the laptop can serve the bounded staging smoke without memory/swap pressure; it does **not** validate multi-target mesh replication lag.
+
+### 1.4 Measured query counts per logical operation (local, Phase 4C final code)
+
+| Operation         | Before optimization | Final measured | Notes                                                                             |
+| ----------------- | ------------------: | -------------: | --------------------------------------------------------------------------------- |
+| Message send      |                  14 |         **11** | Message insert, stream counter, events, inbox, idempotency, outbox in transaction |
+| Receipt (each)    |                  15 |         **10** | Delivered/read event + inbox/outbox update                                        |
+| Sync              |                   3 |          **2** | Cursor-based event read + metadata                                                |
+| Outbox dispatch   |                  10 |          **4** | Claim, publish attempt, ack/backoff                                               |
+| Backup checkpoint |                 127 |         **15** | Manifest/checkpoint path                                                          |
+
+These are single-database query counts; distributed DatabaseMesh adds the overhead in §2.
+
+## 2. DatabaseMesh Overhead (separate from single-DB counts)
+
+Implemented in `lib/chatmesh/dbmesh/*`; local-tested with dbmesh tests; not live-enabled on NOVA (`CHATMESH_APP_MESH` unset; replication scheduler deployed but idle). Therefore all mesh overhead below is **Estimated** unless marked measured.
+
+| Overhead source                        | Cost model                                                                                                          | Status/evidence                                                                                                                                                                                                                         |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Placement lookup / authority read      | 1–2 cached control-plane or DB reads per conversation open/auth; amortized across sends                             | Implemented, local-tested; stale-epoch/fencing tests pass                                                                                                                                                                               |
+| Global auth + block/eligibility        | 1–2 DB reads per message send                                                                                       | Implemented; counted as post-baseline addition, estimated                                                                                                                                                                               |
+| Replication capture trigger            | 1 extra row per changed replicated row                                                                              | **Measured local:** 42,585 `replication_changes` rows for 2,674 messages (~15.9 change rows/message across messages, events, receipts, inbox, outbox); NOVA smoke: 75 messages-table capture rows for 50 new messages + receipt updates |
+| Replication apply on designated target | 2–3 DB ops per captured batch/row; at most one required standby by default (B91)                                    | Implemented, local-tested; not staging-enabled                                                                                                                                                                                          |
+| Target ack + checkpoint                | 2–5 ops per batch; checkpoint timer writes manifest                                                                 | Local-tested; NOVA backup checkpoints OK                                                                                                                                                                                                |
+| Reservation / capacity lease           | 3–5 ops per provider allocation/refresh, not per message                                                            | Implemented; local-tested                                                                                                                                                                                                               |
+| Reconciliation / maintenance           | Periodic prune/scan; event-driven except timers                                                                     | Local-tested; no idle provider polling unconditionally                                                                                                                                                                                  |
+| Offsite backup                         | Daily encrypted dump + manifest/checkpoint; NOVA measured backup 565,623 bytes encrypted for 9,096 rows / 16 tables | Staging-verified restore test PASS                                                                                                                                                                                                      |
+
+**Estimated per-message DB query envelope** (writer + receipts + sync/outbox, excluding async backup): single-DB measured components sum to ~39–50 queries per send loop (send 11 + 2 receipts ×10 + sync 2 + outbox 4 + inbox/history/auth ~2–8). Add mesh/global-auth ~4–7 writer queries and ~3–5 target queries per replicated change batch. Treat ~55–70 writer-equivalent queries per send loop as an **estimate**, not a measurement; cloud provider overhead and actual mesh lag remain **unknown** until a multi-node target is enabled.
+
+### Replication-induced compute and idle behavior
+
+- B91 policy designates **at most one** required standby by default (`standby`/`nova-recovery`/`offsite-backup`/`none` modes; 0–2 targets max), preferring non-Neon eligible targets. This removes earlier unconditional replication to every active DB and its wakeups.
+- Local replication tests confirm only the designated target is contacted and no unconditional idle polling timers run. **Local-tested.**
+- Earlier Phase 4C live Neon check observed compute autosuspend after ~315 s idle; this pass did **not** re-run a live Neon idle-suspend/compute measurement because NOVA staging is single-DB and no cloud chat-store target is enabled. Current-month Neon usage/consumption is **undefined in quota samples (unknown)** — not zero.
+- Neon free plan: 100 CU-hours/project/month, 1 GB storage/project (20 GB/account), 5 GB public transfer, 5-minute scale-to-zero. With a 25% reserve, usable compute is 75 CU-hours/project/month. At 0.25 CU average, that is ~300 active hours/project/month (~10 h/day); two chat-store projects provide ~600 active hours/month before reserve. If a workload keeps a project awake longer or uses more than 0.25 CU, exhaustion occurs earlier. Actual CU usage depends on query volume and awake hours — **unknown** without live activity.
+- Exhaustion behavior: when provider quota/capacity is exhausted or unknown, the quota/admission layer marks the provider unavailable/unknown, stops new allocations, and existing clients fall back via placement/failover; API-level per-user limits return HTTP 429; outbox delivery retries with backoff. Unknown is never zero, so the admission controller does not assume headroom. Staging shows `laptop-ws-gateway` state `warning` in the registry snapshot while the gateway health endpoint itself reports 0 connections/0 pending; placement should prefer healthy providers until resolved.
+
+## 3. Provider/Service Quota Limits and 100/250/500 DAU Consumption
+
+Assumptions: 30-day month; light = 5 messages/user/day, moderate = 20, heavy = 60. Each message produces 1 created + 2 receipt events (3 events/message, measured 16,677 events for 5,559 messages). App loop = ~7 non-auth HTTP ops/message (measured 8 before auth fix; ~7 after) plus session checks. Auth model: 12 `get-session` checks per active hour; active windows 8/12/16 h/day for light/moderate/heavy (auto-suspend after 5 min idle); DAU × 12 × active-hours × 30. DB queries ≈45/message loop (send 11 + 2 receipts×10 + sync 2 + inbox/history/auth/outbox ≈12; several are amortized; compare 55–70 mesh estimate in §2). Realtime: 1 personal channel/user; online fractions 20%/50%/100% (light/mod/heavy); 1 hint publication per online message recipient (coalesced under slack); Ably billable messages conservatively 2 per publication (in+out). Cloud usage below is **estimated**; actual provider usage is **unknown** where not reliably exposed.
+
+DAU workload table:
+
+| DAU | Messages/mo (light/mod/heavy) | Avg msg/s (heavy) | 10× peak msg/s (heavy) |
+| --: | ----------------------------- | ----------------: | ---------------------: |
+| 100 | 15,000 / 60,000 / 180,000     |              0.07 |                    0.7 |
+| 250 | 37,500 / 150,000 / 450,000    |              0.17 |                    1.7 |
+| 500 | 75,000 / 300,000 / 900,000    |              0.35 |                    3.5 |
+
+Measured local capacity was 15.2–17.7 message commits/s sustained with 50–200 concurrent users; even 500 DAU heavy at 10× peak (~3.5 msg/s) is well inside that measured envelope. Provider quotas, not single-node throughput, are the binding constraint.
+
+### 3.0 Combined monthly workload model (estimated)
+
+| DAU / band | Messages/mo | Events/mo | HTTP ops/mo (incl. auth) | Auth checks/mo | DB queries/mo | Active-only storage growth (per DB if split 50/50) | With unpruned replication log (per DB) |
+| ---------- | ----------: | --------: | -----------------------: | -------------: | ------------: | -------------------------------------------------: | -------------------------------------: |
+| 100 light  |      15,000 |    45,000 |                  393,000 |        288,000 |       675,000 |                               0.02 GB (0.04 total) |                   0.11 GB (0.22 total) |
+| 100 mod    |      60,000 |   180,000 |                  852,000 |        432,000 |     2,700,000 |                               0.09 GB (0.18 total) |                   0.43 GB (0.87 total) |
+| 100 heavy  |     180,000 |   540,000 |                1,836,000 |        576,000 |     8,100,000 |                               0.27 GB (0.54 total) |                   1.30 GB (2.61 total) |
+| 250 light  |      37,500 |   112,500 |                  982,500 |        720,000 |     1,687,500 |                               0.06 GB (0.11 total) |                   0.27 GB (0.54 total) |
+| 250 mod    |     150,000 |   450,000 |                2,130,000 |      1,080,000 |     6,750,000 |                               0.23 GB (0.45 total) |                   1.09 GB (2.18 total) |
+| 250 heavy  |     450,000 | 1,350,000 |                4,590,000 |      1,440,000 |    20,250,000 |                               0.68 GB (1.35 total) |                   3.26 GB (6.53 total) |
+| 500 light  |      75,000 |   225,000 |                1,965,000 |      1,440,000 |     3,375,000 |                               0.11 GB (0.23 total) |                   0.54 GB (1.09 total) |
+| 500 mod    |     300,000 |   900,000 |                4,260,000 |      2,160,000 |    13,500,000 |                               0.45 GB (0.90 total) |                   2.18 GB (4.35 total) |
+| 500 heavy  |     900,000 | 2,700,000 |                9,180,000 |      2,880,000 |    40,500,000 |                               1.35 GB (2.70 total) |                  6.53 GB (13.05 total) |
+
+Storage uses measured ~3 KB/message active rows and ~11.5 KB/message unpruned capture log (30 MB / 42,585 `replication_changes` rows local; ~720 B/row). Sign-ins add DAU×30/month (3,000 / 7,500 / 15,000), negligible versus auth checks. Average DB query rate at 500 heavy = 40.5M/2.592M s ≈ 15.6 qps; measured local stage sustained ~124 HTTP ops/s (~17.7 msg/s).
+
+### 3.1 Ably (two free apps: `ably-clgwalamatch-1`, `ably-clgwalamatch-2`)
+
+Each app: 500 MAU/month, 500 concurrent connections, 500 concurrent channels, 500 msg/s, 6,000,000 realtime messages/month. Treat each app independently; split users across apps.
+
+| DAU | Online @ light/mod/heavy | MAU/app split 50/50 | Connections/app @ heavy (100% online) | Channels/app @ heavy | Billable msgs/app @ heavy (2× online pubs, split 2) | Share of 6M/app | Billable msgs/mo total (split across apps, heavy) |
+| --: | ------------------------ | ------------------: | ------------------------------------: | -------------------: | --------------------------------------------------: | --------------: | ------------------------------------------------: |
+| 100 | 20 / 50 / 100            |                  50 |                                    25 |                   25 |                                                 90k |            1.5% |                                              180k |
+| 250 | 50 / 125 / 250           |                 125 |                                    63 |                   63 |                                                225k |           3.75% |                                              450k |
+| 500 | 100 / 250 / 500          |                 250 |                                   125 |                  125 |                                                450k |            7.5% |                                              900k |
+
+Reserve margins (500 DAU heavy, 50/50 split): each app uses 250 MAU (50% reserve), 125 connections/channels at 100% online or 63 at 50% online (≥75% reserve), and 900k billable messages at 100% online (15% of 6M, 85% reserve) or 450k at 50% online. If all 500 DAU land on one app, MAU reaches 100% (0 reserve) and 100% online connections/channels reach 500/500 (0 reserve); balanced placement is mandatory. **Binding Ably limit is 500 MAU/app; two apps give 1,000 MAU only with balanced placement.** Message quota is not binding at any modelled band.
+
+**93% alert investigation:** Ably day stats for 2026-12-20 show `channels.opened` 1,316 (app1) and 1,305 (app2), `channels.peak` 878 and 868, while `connections.all.peak` was 1 and 2 and `channels.mean` was ~1.32. That pattern is synthetic probe traffic creating many short-lived/new channels (about 1,210 token requests/app, token refusals 5–6, messages refused 122–132 of ~1,819), not user growth. The alert reflected a transient channel count nearing/crossing the free 500-channel allowance during test probing. Final minimal realtime verification reused scoped single channels and passed on both Ably apps; current control-plane sample shows 1–2 connections and low cumulative message counts (141/1,819 on the latest samples). Mitigation: no high-volume live Ably tests, reuse channels in probes, detach/close cleanly, balance placement across both apps, and keep a 20% channel reserve alert threshold.
+
+### 3.2 Supabase (free projects)
+
+Observed projects: `supabase-clgwalamatch-realtime` (primary), `supabase-chatmesh-3` (project_3, private-only Broadcast), plus inactive SIH/tracker projects not used. Free limits: ~200 concurrent realtime connections/project (internal project cap 500 DB MB; org 1 GB storage, 5 GB egress, 2M realtime messages/month). Project_3 is private-only: public Broadcast denied 403; private scoped JWT (ES256) works and was verified live.
+
+Scopes that must **not** be added across projects: egress 5 GB, storage 1 GB and active-project cap 2 are **organization-wide shared quotas** for the org owner (currently both the primary and project_3 are active; the 2-active-project limit is already reached). Only per-project realtime connections (200), realtime messages (2M/month), and project DB size (500 MB each) are per-project; the 500 MB DB is not used for canonical chat storage.
+
+| DAU | Online @ light/mod/heavy | Connections/project if split 50/50 (heavy 100% online) | Peak realtime msgs/mo total heavy (2× pubs, 100% online) | Per-project share of 2M | Org egress estimate (text only) |
+| --: | ------------------------ | -----------------------------------------------------: | -------------------------------------------------------: | ----------------------: | ------------------------------: |
+| 100 | 20 / 50 / 100            |                                                     50 |                                                     360k |                      9% |                          ~27 MB |
+| 250 | 50 / 125 / 250           |                                                    125 |                                                     900k |                   22.5% |                          ~68 MB |
+| 500 | 100 / 250 / 500          |                                                    250 |                                                     1.8M |                     45% |                         ~135 MB |
+
+At 500 DAU heavy 100% online, 50/50 split gives 125 connections/project (62.5% of 200; 37.5% reserve) and 900k messages/project (45%; 55% reserve) under the conservative 2× accounting; at 50% online, 63 connections and 450k messages/project. Unsplit at 500 simultaneous users exceeds 200/project (needs both projects, splitting; 2×200=400 <500, so 500 simultaneous realtime connections require NOVA gateway or another provider). Org egress 5 GB is shared with other app traffic/media; chat text at ~135 MB/mo is small, but actual org egress is **unknown**. Exhaustion behavior: realtime connection/Broadcast is refused (401/403/429 depending on cause); app falls back to polling and registry reassignment.
+
+### 3.3 Neon (free projects)
+
+Known projects: `neon-chatmesh-a2`, `neon-chatmesh-a3b` (chat-store candidates); dev/other accounts exist but are not counted as production capacity. Free limits per project: 100 CU-h/month, 1 GB storage, 5 GB public transfer, 10 branches; account 20 GB storage, 100 projects. No live Neon workload was run this pass; cloud compute usage is **unknown**.
+
+Scopes: per-project 100 CU-h/month, 1 GB storage, 5 GB public transfer, 10 branches; **account storage 20 GB is shared** across all projects (do not sum 1 GB limits as separate account pools). Two active chat-store projects (`a2`, `a3b`); dev/other projects not counted as capacity.
+
+**Storage growth and exhaustion (per project, traffic split 50/50; estimated):**
+
+| DAU / band | Active-only/project/mo | Time to 1 GB (active only) | Time to 0.75 GB reserve (active only) | With unpruned log/project/mo | Time to 1 GB (unpruned) |
+| ---------- | ---------------------: | -------------------------- | ------------------------------------- | ---------------------------: | ----------------------- |
+| 100 light  |                0.02 GB | >12 months                 | >12 months                            |                      0.11 GB | ~9.1 months             |
+| 100 mod    |                0.09 GB | ~11 months                 | ~8.3 months                           |                      0.43 GB | ~2.3 months             |
+| 100 heavy  |                0.27 GB | ~3.7 months                | ~2.8 months                           |                      1.30 GB | <1 month (~23 days)     |
+| 250 light  |                0.06 GB | ~16 months                 | >12 months                            |                      0.27 GB | ~3.7 months             |
+| 250 mod    |                0.23 GB | ~4.4 months                | ~3.3 months                           |                      1.09 GB | <1 month (~28 days)     |
+| 250 heavy  |                0.68 GB | ~1.5 months                | ~33 days                              |                      3.26 GB | <1 month (~9 days)      |
+| 500 light  |                0.11 GB | ~9 months                  | ~6.8 months                           |                      0.54 GB | ~1.9 months             |
+| 500 mod    |                0.45 GB | ~2.2 months                | ~50 days                              |                      2.18 GB | <1 month (~14 days)     |
+| 500 heavy  |                1.35 GB | <1 month (~22 days)        | ~17 days                              |                      6.53 GB | <1 month (~5 days)      |
+
+Storage uses measured ~3 KB/message active rows and ~11.5 KB/message unpruned capture log. Measured evidence: NOVA DB 20 MB total for 950 messages/1,050 events/1,033 outbox rows (messages 712 kB, events 720 kB, outbox 856 kB ≈ 2.4 KB/message); local `cwm_final` messages 1.65 MB/2,672 rows (~617 B/row), events 3.57 MB/8,022 (~445 B/row), outbox 4.45 MB/5,997 (~742 B/row), and `replication_changes` 30 MB/42,585 rows (~720 B/row) — the unpruned capture log is the largest storage term and must be pruned after target ack. **500 DAU heavy exceeds free project storage within one month even with active-only rows**; free Neon is not sufficient for 500 heavy without more storage/partition expansion or paid plan.
+
+**Compute-active duration/exhaustion (per project; estimated, actual CU usage unknown):** Active window 8/12/16 h/day (light/mod/heavy, kept awake by request cadence; 5-minute auto-suspend), average CU 0.25 at 100 DAU, 0.35 at 250, 0.50 at 500; two projects assumed awake together while traffic is split.
+
+| DAU / band | Project hours/mo | Avg CU | CU-h/project/mo | % of 100 CU-h | Reserve status (75 CU-h usable with 25%) | Exhaustion forecast (at 100 CU-h)                        |
+| ---------- | ---------------: | -----: | --------------: | ------------: | ---------------------------------------- | -------------------------------------------------------- |
+| 100 light  |              240 |   0.25 |              60 |           60% | 15 CU-h spare reserve (20%)              | none                                                     |
+| 100 mod    |              360 |   0.25 |              90 |           90% | reserve breached (usable 75)             | ~day 33 (not in month at 0.25; at 0.3 CU = 108 → day 28) |
+| 100 heavy  |              480 |   0.25 |             120 |          120% | breached                                 | ~day 25                                                  |
+| 250 light  |              240 |   0.25 |              60 |           60% | OK                                       | none                                                     |
+| 250 mod    |              360 |   0.35 |             126 |          126% | breached                                 | ~day 24                                                  |
+| 250 heavy  |              480 |   0.35 |             168 |          168% | breached                                 | ~day 18                                                  |
+| 500 light  |              240 |   0.25 |              60 |           60% | OK                                       | none                                                     |
+| 500 mod    |              360 |   0.50 |             180 |          180% | breached                                 | ~day 17                                                  |
+| 500 heavy  |              480 |   0.50 |             240 |          240% | breached                                 | ~day 12–13                                               |
+
+If only one project is awake at a time, use its full DAU load with same hours/CU proportional (not lower hours); splitting traffic across both does not reduce project-hours when both are awake. Actual CU usage depends on query volume and awake hours — **unknown** without live activity. Exhaustion stops compute/writes until quota reset/upgrade; admission treats unknown/exhausted as unavailable and stops assigning new conversations. Prior Phase 4C observed ~315 s idle suspend; not re-measured under final code.
+
+### 3.4 Cloudflare Workers + Durable Objects
+
+**Shared account scope:** Workers A (`chatmesh-control-plane-staging`) and B (`chatmesh-control-plane-staging-b`) are both deployed under the same `jc-bose.workers.dev` Cloudflare account and therefore **share one free quota**, not two. Free account limits (recorded 2026-12-21): 100k Worker requests/day, 100k DO requests/day, 5M DO SQLite rows read/day, 100k rows written/day, 13,000 GB-s DO duration/day, 5 GB SQLite storage; C is undeployed (health 404) and cannot count as capacity. Actual account usage is **unknown** (28/34 quota samples unknown).
+
+Control-plane traffic is placement/authority snapshots and signed epoch operations, not per-message. Model 20 Worker+DO requests per DAU/day (auth/placement/open/cached refresh; status/observer overhead negligible):
+
+| DAU | Worker requests/day (shared account) | % of 100k/day | DO requests/day (shared) | % of 100k/day | DO rows read/day @20/req | % of 5M/day | Reserve |
+| --: | -----------------------------------: | ------------- | -----------------------: | ------------- | -----------------------: | ----------- | ------- |
+| 100 |                                2,000 | 2%            |                    2,000 | 2%            |                   40,000 | 0.8%        | 98%     |
+| 250 |                                5,000 | 5%            |                    5,000 | 5%            |                  100,000 | 2%          | 95%     |
+| 500 |                               10,000 | 10%           |                   10,000 | 10%           |                  200,000 | 4%          | 90%     |
+
+DO writes (placement/epoch changes, not messages) estimated ~1,000/day at 500 DAU (1% of 100k/day); DO duration <0.5% of 13,000 GB-s/day; SQLite control state <100 MB of 5 GB. Even 50 requests/DAU/day at 500 DAU (25k/day) stays at 25%. **500 DAU heavy chat is not routed to control plane per message**; if future design did, 900k msgs/mo ≈30k/day would add ~30% of the shared account quota. Exhaustion returns 429/5xx from Worker/DO; app falls back to another signed controller or cached placement with epoch fencing. **Controller snapshot (2026-12-21T15:40Z):** A standby epoch 3 lease inactive version 6; B observer/fenced-only version `99d06129-cc50-459b-b837-e9d73ef9d740`, standby epoch 2 lease inactive version 2; C undeployed (404). Observer mode is not automatic failover.
+
+### 3.5 R2 and backups
+
+Free R2 account: 10 GB storage (shared with profile/media bucket; operation limits not collected → **unknown**). Measured encrypted backup compression ~2.8% (565,623 bytes encrypted for 9,096 rows / ~20 MB raw NOVA DB); checkpoint/manifests are tiny (~few KB; 60 backup runs recorded: daily + checkpoints + restore tests).
+
+**Backup/retention estimate (daily full encrypted backup, active-only DB growth):**
+
+| DAU / band | Month-end raw DB | Compressed backup size | 7-day rotation peak | 30 unrotated copies (rough cumulative) |
+| ---------- | ---------------: | ---------------------: | ------------------: | -------------------------------------: |
+| 100 light  |          0.04 GB |                ~1.1 MB |               ~8 MB |                                 ~17 MB |
+| 100 heavy  |          0.54 GB |                 ~15 MB |             ~106 MB |                                ~233 MB |
+| 250 heavy  |          1.35 GB |                 ~38 MB |             ~265 MB |                                ~583 MB |
+| 500 heavy  |          2.70 GB |                 ~76 MB |             ~530 MB |                               ~1.17 GB |
+
+With unpruned replication log at 500 heavy (13.05 GB/mo raw), compressed month-end ~365 MB, 7-day peak ~2.55 GB and 30 unrotated copies ~5.66 GB — already >50% of the 10 GB R2 account before media. Therefore **prune replication capture after target ack and rotate backups**; actual R2 growth is **unknown** until a longer staging period. Offsite restore drill passed with 5,258 ms RTO / 22,466 ms RPO on a fixture (no zero-loss claim).
+
+**Pending outbox/hint retention (post-fix):** pending hints ≤1 per recipient with pending work ≈ DAU rows (~1 KB each; <1 MB at 500 DAU); published hints retained 7 days worst-case 1 online hint/message: 500 heavy 7/30 × 900k = 210k rows × ~0.75 KB ≈ 158 MB plus delivery rows ~40 MB ≈ 200 MB peak before maintenance prune. If the maintenance cron does not run, published hints accumulate linearly; 500 heavy month ≈ 900k × 0.75 KB ≈ 675 MB before prune. Pre-fix pending backlog grew +10,005 rows in 1 h for 50 offline users without bound; post-fix measured 2,000 messages → 1 hint.
+
+### 3.6 NOVA laptop workload capacity
+
+- **Verified envelope:** 50 concurrent distinct users, 400 HTTP operations, 0 429/5xx, p95 2,720 ms, 4.47 msg commits/s, available memory 2,474 → min 2,301 → 2,388 MiB, swap 0, temp 38–40 °C, auto-stop guard not triggered. At final 0021 deploy available memory was 2,467 MiB, swap 0 B, ZRAM 676 KiB unchanged.
+- **Hardware:** 3.3 GiB RAM laptop, loopback Postgres + API + gateway + agents on one host. It runs staging/recovery roles only; it is **not** a production capacity pool for 100/250/500 DAU. Keep concurrent staging load ≤50 users and no long heavy soak; 500 DAU heavy (≈3.5 msg/s at 10× peak) is not validated on NOVA even though the gateway plan cap is 750 connections. Disk/DB storage on NOVA also shares the laptop filesystem; check free disk before any larger staging dataset.
+
+## 4. Unknowns (Explicitly Not Zero)
+
+- Cloud provider **used/remaining** values: 28 of 34 latest quota samples in `.secrets/capacity-inputs.json` have `used: null, unknown: true` (Neon compute/storage, Supabase connections/messages/MAU/egress/storage, Ably MAU, Cloudflare usage, R2 storage/ops). Only Ably daily stats and Supabase capacity-derived connection limits were measured.
+- NOVA replication target lag in single-DB staging (`null`); multi-node replication not enabled. Cloudflare A/B authority snapshot shows both standby, leases inactive; no live multi-controller failover.
+- Actual live Neon compute consumption/idle suspend under final code was not re-measured (prior Phase 4C ~315 s); all Neon CU-h/storage forecasts above are estimates from measured row sizes/query counts.
+- Live monthly billing counters for Ably/Supabase/Cloudflare/R2 were not queried; plan limits come from vendor limits recorded 2026-12-21. Cloudflare A and B share one account quota; Supabase org egress/storage/2-active-project quotas are shared across projects.
+- Physical Android device capacity, browser memory beyond the E2E check, and 24-hour soak are not measured (60-minute soak only). NOVA optional outbox dispatch is deferred by host memory policy (`defer_optional_jobs=true`).
+
+## 5. Reserve/Exhaustion Summary
+
+- Keep ≥20% free reserve on every provider dimension; admission treats unknown as unavailable capacity, not infinite. Warnings: 100 DAU moderate/heavy and 250/500 moderate/heavy breach Neon 25% reserve or 100 CU-h quota on estimated continuous awake windows; 500 heavy exceeds Neon 1 GB project storage in <1 month (active-only) and must be pruned/expanded.
+- Outbox/auth: after fix, offline pending hints ≤1/recipient; published hints pruned after 7 days. Run maintenance on schedule and alert if pending >DAU or published rows >7-day bound. Auth checks now ≤12/hour/user; production limit 100/60 s per IP+path stays; shared-IP sign-in 10/min remains a risk for campus NAT bursts — monitor 429s rather than weakening limits.
+- Ably: 500 DAU heavy needs 50/50 split across two apps (50% MAU reserve; 85% message reserve at 100% online; 50% connection/channel reserve). Enforce channel hygiene and alert at 20% free channel threshold (synthetic peak 878/868 vs 500 caused the 93% alert; steady state ~1–2).
+- Supabase: split across both active projects; 500 DAU heavy 100% online uses 125/200 connections and 900k/2M messages per project (37.5%/55% reserve); unsplit 500 simultaneous exceeds 200/project. Shared org egress 5 GB/storage 1 GB/2-active-project cap are already tight/shared; no third active project under this owner.
+- Cloudflare: A and B share one 100k/day Worker/DO account quota; model uses 10% at 500 DAU (90% reserve). Do not assume A+B double quota; C undeployed. Observer/fenced-only is not automatic failover.
+- R2: 10 GB shared with media; rotate daily backups (7 copies ≈530 MB at 500 heavy active-only) and keep unpruned replication log off backups to avoid >50% consumption; actual R2 usage unknown.
+- NOVA: 3.3 GiB RAM laptop serves bounded ≤50-concurrent staging only (verified); not production-sized for 500 DAU. Outbox dispatch currently deferred by memory policy.

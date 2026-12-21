@@ -1,6 +1,6 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { getDb } from "@/lib/db";
-import { outboxDeliveries, outboxEvents, providerNodes } from "@/lib/db/schema";
+import { matches, outboxDeliveries, outboxEvents, providerNodes } from "@/lib/db/schema";
 import { claimOutboxBatch } from "@/lib/chatmesh/core/chat";
 import { latestQuotaAssessments } from "@/lib/chatmesh/registry";
 import {
@@ -10,14 +10,10 @@ import {
   worstUsageRatio,
 } from "@/lib/chatmesh/quota/engine";
 import { logger } from "@/lib/observability/logger";
-import { conversationChannel, userChannel } from "./channels";
-import { envPublishers, publisherForNode, type HintPublisher } from "./adapters";
+import { userChannel } from "./channels";
+import { publisherForNode, type HintPublisher } from "./adapters";
 import type { RealtimeHintPayload } from "./client-types";
-import {
-  countActiveRealtimeSessions,
-  providersForChannel,
-  providersForUser,
-} from "./session";
+import { countActiveRealtimeSessions, providersForUser } from "./session";
 
 export type DispatchResult = {
   claimed: number;
@@ -31,7 +27,6 @@ export type DispatchResult = {
 type PublisherCacheEntry = { publisher: HintPublisher; expiresAt: number };
 const globalForPublishers = globalThis as unknown as {
   __cwmPublisherCache?: Map<string, PublisherCacheEntry>;
-  __cwmPublisherNodes?: Map<string, { nodeId: string; publisher: HintPublisher }>;
 };
 function publisherCache(): Map<string, PublisherCacheEntry> {
   if (!globalForPublishers.__cwmPublisherCache) {
@@ -58,22 +53,14 @@ export type ActivePublisher = {
 export async function activePublisherEntries(): Promise<ActivePublisher[]> {
   const db = getDb();
   const nodes = await db.select().from(providerNodes);
-  if (nodes.length === 0) {
-    return envPublishers().map((publisher, index) => ({
-      nodeId: `env:${publisher.name}`,
-      name: publisher.name,
-      priority: 100 - index,
-      admissionRank: 0,
-      worstUsage: 0,
-      publisher,
-    }));
-  }
+  if (nodes.length === 0) return [];
 
   const candidates = nodes
     .filter(
       (node) =>
         node.roles.includes("realtime") &&
         node.ownerApproved &&
+        node.verifiedAt !== null &&
         (node.state === "healthy" || node.state === "warning"),
     )
     .sort((a, b) => b.priority - a.priority);
@@ -191,16 +178,15 @@ function backoffMs(attempts: number): number {
 }
 
 /**
- * Session-aware target resolution.
+ * Session-aware target resolution (B51, Task 3).
  *
+ * - One personal notification channel per recipient user; no conversation
+ *   channels are created or published by dispatch.
+ * - Offline users get NO publication; they recover through durable cursor sync.
+ * - Only providers currently serving a live session for the recipient receive
+ *   the hint.
  * - When the caller injects publishers (tests/simulator), every injected
- *   publisher gets the conversation + recipient channels.
- * - In normal operation the realtime_sessions leases are authoritative: a user
- *   channel is published only through providers currently serving that user's
- *   session; a conversation channel only through providers serving a live
- *   session subscribed to it. If there are no live sessions at all (fresh
- *   deployment or clients that have not registered yet), one best eligible
- *   provider is used as a compatibility fallback.
+ *   publisher gets the recipient's user channel.
  */
 async function resolveTargets(input: {
   conversationId: string | null;
@@ -208,31 +194,46 @@ async function resolveTargets(input: {
   entries: ActivePublisher[];
   injected: boolean;
 }): Promise<{ publisher: HintPublisher; channel: string }[]> {
-  const channels: string[] = [];
-  if (input.conversationId) channels.push(conversationChannel(input.conversationId));
-  if (input.recipientId) channels.push(userChannel(input.recipientId));
-  if (channels.length === 0 || input.entries.length === 0) return [];
+  if (input.entries.length === 0) return [];
 
   if (input.injected) {
+    let recipientIds: string[] = input.recipientId ? [input.recipientId] : [];
+    if (recipientIds.length === 0 && input.conversationId) {
+      const [match] = await getDb()
+        .select({ userA: matches.userA, userB: matches.userB })
+        .from(matches)
+        .where(eq(matches.id, input.conversationId))
+        .limit(1);
+      if (match) recipientIds = [match.userA, match.userB];
+    }
     const out: { publisher: HintPublisher; channel: string }[] = [];
     for (const entry of input.entries) {
-      for (const channel of channels) out.push({ publisher: entry.publisher, channel });
+      for (const userId of recipientIds) {
+        out.push({ publisher: entry.publisher, channel: userChannel(userId) });
+      }
     }
     return out;
   }
 
   const db = getDb();
   const activeTotal = await countActiveRealtimeSessions(db);
-  if (activeTotal === 0) {
-    const best = input.entries[0]!;
-    return channels.map((channel) => ({ publisher: best.publisher, channel }));
-  }
+  if (activeTotal === 0) return [];
 
+  let recipientIds: string[] = input.recipientId ? [input.recipientId] : [];
+  if (recipientIds.length === 0 && input.conversationId) {
+    const [match] = await db
+      .select({ userA: matches.userA, userB: matches.userB })
+      .from(matches)
+      .where(eq(matches.id, input.conversationId))
+      .limit(1);
+    if (match) recipientIds = [match.userA, match.userB];
+  }
   const allowedNodes = new Map(input.entries.map((entry) => [entry.nodeId, entry]));
   const targets: { publisher: HintPublisher; channel: string }[] = [];
   const seen = new Set<string>();
-  const addChannel = async (channel: string, nodeIds: string[]) => {
-    for (const nodeId of nodeIds) {
+  for (const userId of recipientIds) {
+    const channel = userChannel(userId);
+    for (const nodeId of await providersForUser(db, userId)) {
       const entry = allowedNodes.get(nodeId);
       if (!entry) continue;
       const key = `${entry.publisher.name}|${channel}`;
@@ -240,29 +241,43 @@ async function resolveTargets(input: {
       seen.add(key);
       targets.push({ publisher: entry.publisher, channel });
     }
-  };
-  if (input.recipientId) {
-    await addChannel(
-      userChannel(input.recipientId),
-      await providersForUser(db, input.recipientId),
-    );
-  }
-  if (input.conversationId) {
-    const channel = conversationChannel(input.conversationId);
-    await addChannel(channel, await providersForChannel(db, channel));
   }
   return targets;
+}
+
+async function leaseStillOwned(
+  db: ReturnType<typeof getDb>,
+  outboxId: string,
+  leaseToken: string | null,
+  status: "pending" | "leased",
+): Promise<boolean> {
+  const now = new Date();
+  const rows = await db
+    .select({ id: outboxEvents.id })
+    .from(outboxEvents)
+    .where(
+      and(
+        eq(outboxEvents.id, outboxId),
+        eq(outboxEvents.status, status),
+        leaseToken
+          ? eq(outboxEvents.leaseToken, leaseToken)
+          : sql`${outboxEvents.leaseToken} is null`,
+        gt(outboxEvents.leaseUntil, now),
+      ),
+    )
+    .limit(1);
+  return rows.length > 0;
 }
 
 /**
  * Drains pending outbox rows with per-destination delivery tracking.
  *
- * - Lease ownership is enforced on every update: an expired/stale worker that
- *   lost its lease can never mark a row published or overwrite its state.
- * - Each (publisher, channel) destination is tracked in outbox_deliveries. A
- *   partial failure retries only failed destinations; already-delivered
- *   providers never receive the same publication again.
- * - Session-aware routing avoids fan-out to providers with no serving session.
+ * B49: the worker re-checks lease ownership immediately before every external
+ * publication; an expired worker stops publishing instead of doing
+ * unnecessary work and failing the final update.
+ * B50: destination rows are claimed with the worker's lease token before
+ * publishing and updates are conditional on that claim. Hints carry an
+ * idempotency key; external side effects remain at-least-once.
  */
 export async function dispatchOutbox(
   options: {
@@ -328,6 +343,38 @@ export async function dispatchOutbox(
       const seq = typeof payload.sequence === "number" ? payload.sequence : 0;
       const recipientId =
         typeof payload.recipientId === "string" ? payload.recipientId : null;
+      const idempotencyKey = `${row.id}:${typeof payload.eventId === "string" ? payload.eventId : row.id}`;
+
+      if (!(await leaseStillOwned(db, row.id, leaseToken, "leased"))) {
+        // Lease was lost before any external side effect: stop quietly.
+        continue;
+      }
+
+      if (entries.length === 0) {
+        // No eligible provider exists; do not spin. Keep row pending for retry
+        // only when providers can return, unless this is a deliberate skip.
+        const updated = await db
+          .update(outboxEvents)
+          .set({
+            status: "pending",
+            leaseUntil: null,
+            leaseToken: null,
+            lastError: "no_eligible_realtime_provider",
+            availableAt: new Date(Date.now() + backoffMs(row.attempts + 1)),
+          })
+          .where(
+            and(
+              eq(outboxEvents.id, row.id),
+              leaseToken
+                ? eq(outboxEvents.leaseToken, leaseToken)
+                : eq(outboxEvents.status, "leased"),
+              eq(outboxEvents.status, "leased"),
+            ),
+          )
+          .returning({ id: outboxEvents.id });
+        if (updated.length > 0) failed += 1;
+        continue;
+      }
 
       const hint: RealtimeHintPayload = {
         v: 1,
@@ -335,6 +382,7 @@ export async function dispatchOutbox(
         conversationId: conversationId ?? undefined,
         seq,
         at: new Date().toISOString(),
+        idempotencyKey,
       };
       const targets = await resolveTargets({
         conversationId,
@@ -343,54 +391,128 @@ export async function dispatchOutbox(
         injected,
       });
       if (targets.length === 0) {
+        // Offline recipient or no serving session: no external publication.
+        // Durable cursor sync will recover the client when it returns.
         skippedDestinations += 1;
+        const updated = await db
+          .update(outboxEvents)
+          .set({
+            status: "published",
+            publishedAt: new Date(),
+            leaseUntil: null,
+            leaseToken: null,
+            lastError: null,
+          })
+          .where(
+            and(
+              eq(outboxEvents.id, row.id),
+              eq(outboxEvents.status, "leased"),
+              leaseToken
+                ? eq(outboxEvents.leaseToken, leaseToken)
+                : sql`${outboxEvents.leaseToken} is null`,
+            ),
+          )
+          .returning({ id: outboxEvents.id });
+        if (updated.length > 0) published += 1;
+        continue;
       }
 
-      // Ensure a delivery row exists per target and load current status.
-      if (targets.length > 0) {
-        await db
-          .insert(outboxDeliveries)
-          .values(
-            targets.map((target) => ({
-              outboxId: row.id,
-              target: `${target.publisher.name}|${target.channel}`,
-            })),
-          )
-          .onConflictDoNothing();
-      }
-      const existing = targets.length
-        ? await db
-            .select()
-            .from(outboxDeliveries)
-            .where(eq(outboxDeliveries.outboxId, row.id))
-        : [];
-      const deliveredKeys = new Set(
-        existing.filter((item) => item.status === "delivered").map((item) => item.target),
+      const targetKeys = targets.map(
+        (target) => `${target.publisher.name}|${target.channel}`,
       );
-      const pendingTargets = targets.filter(
-        (target) => !deliveredKeys.has(`${target.publisher.name}|${target.channel}`),
-      );
+      await db
+        .insert(outboxDeliveries)
+        .values(
+          targets.map((target) => ({
+            outboxId: row.id,
+            target: `${target.publisher.name}|${target.channel}`,
+            idempotencyKey,
+          })),
+        )
+        .onConflictDoNothing();
 
       const failures: string[] = [];
       await Promise.all(
-        pendingTargets.map(async (target) => {
+        targets.map(async (target) => {
           const targetKey = `${target.publisher.name}|${target.channel}`;
+          const now = new Date();
+          // Destination-level claim (B50): only one worker may publish this
+          // destination at a time, and delivered rows are never re-claimed.
+          const claimed = await db
+            .update(outboxDeliveries)
+            .set({
+              claimedBy: leaseToken as never,
+              claimedUntil: new Date(now.getTime() + 60_000),
+              attempts: sql`${outboxDeliveries.attempts} + 1`,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(outboxDeliveries.outboxId, row.id),
+                eq(outboxDeliveries.target, targetKey),
+                inArray(outboxDeliveries.status, ["pending", "failed"]),
+                or(
+                  isNull(outboxDeliveries.claimedUntil),
+                  lte(outboxDeliveries.claimedUntil, now),
+                ),
+              ),
+            )
+            .returning({ id: outboxDeliveries.id });
+          if (claimed.length === 0) {
+            const [existing] = await db
+              .select({ status: outboxDeliveries.status })
+              .from(outboxDeliveries)
+              .where(
+                and(
+                  eq(outboxDeliveries.outboxId, row.id),
+                  eq(outboxDeliveries.target, targetKey),
+                ),
+              )
+              .limit(1);
+            if (existing?.status !== "delivered") {
+              failures.push(`${targetKey}: not_claimed`);
+            }
+            return;
+          }
+
+          // Re-check the parent lease immediately before publishing (B49).
+          if (!(await leaseStillOwned(db, row.id, leaseToken, "leased"))) {
+            await db
+              .update(outboxDeliveries)
+              .set({ claimedBy: null, claimedUntil: null, updatedAt: new Date() })
+              .where(
+                and(
+                  eq(outboxDeliveries.outboxId, row.id),
+                  eq(outboxDeliveries.target, targetKey),
+                  leaseToken
+                    ? eq(outboxDeliveries.claimedBy, leaseToken as never)
+                    : sql`${outboxDeliveries.claimedBy} is null`,
+                ),
+              );
+            failures.push(`${targetKey}: lease_lost`);
+            return;
+          }
+
           try {
-            await target.publisher.publish(target.channel, "hint", hint);
+            await target.publisher.publish(target.channel, "hint", hint, idempotencyKey);
             deliveries += 1;
             await db
               .update(outboxDeliveries)
               .set({
                 status: "delivered",
                 deliveredAt: new Date(),
-                attempts: sql`${outboxDeliveries.attempts} + 1`,
                 lastError: null,
+                claimedBy: null,
+                claimedUntil: null,
                 updatedAt: new Date(),
               })
               .where(
                 and(
                   eq(outboxDeliveries.outboxId, row.id),
                   eq(outboxDeliveries.target, targetKey),
+                  leaseToken
+                    ? eq(outboxDeliveries.claimedBy, leaseToken as never)
+                    : sql`${outboxDeliveries.claimedBy} is null`,
                 ),
               );
           } catch (error) {
@@ -400,22 +522,35 @@ export async function dispatchOutbox(
               .update(outboxDeliveries)
               .set({
                 status: "failed",
-                attempts: sql`${outboxDeliveries.attempts} + 1`,
                 lastError: message,
+                claimedBy: null,
+                claimedUntil: null,
                 updatedAt: new Date(),
               })
               .where(
                 and(
                   eq(outboxDeliveries.outboxId, row.id),
                   eq(outboxDeliveries.target, targetKey),
+                  leaseToken
+                    ? eq(outboxDeliveries.claimedBy, leaseToken as never)
+                    : sql`${outboxDeliveries.claimedBy} is null`,
                 ),
               );
           }
         }),
       );
 
-      // Every required target is either already delivered or just succeeded.
-      const ok = failures.length === 0;
+      // Confirm against persisted destination state so another worker's
+      // successful delivery is never treated as our failure.
+      const currentDeliveries = await db
+        .select({ target: outboxDeliveries.target, status: outboxDeliveries.status })
+        .from(outboxDeliveries)
+        .where(eq(outboxDeliveries.outboxId, row.id));
+      const incomplete = targetKeys.filter((key) => {
+        const delivery = currentDeliveries.find((item) => item.target === key);
+        return delivery?.status !== "delivered";
+      });
+      const ok = failures.length === 0 && incomplete.length === 0;
       const leaseWhere = leaseToken
         ? and(eq(outboxEvents.id, row.id), eq(outboxEvents.leaseToken, leaseToken))
         : and(eq(outboxEvents.id, row.id), eq(outboxEvents.status, "leased"));
@@ -441,13 +576,11 @@ export async function dispatchOutbox(
             status: "pending",
             leaseUntil: null,
             leaseToken: null,
-            lastError: failures.join("; ").slice(0, 500),
+            lastError: (failures.join("; ") || "incomplete_delivery").slice(0, 500),
             availableAt: new Date(Date.now() + backoffMs(row.attempts + 1)),
           })
           .where(and(leaseWhere, eq(outboxEvents.status, "leased")))
           .returning({ id: outboxEvents.id });
-        // A stale worker that lost its lease does not count as a failed row
-        // owned by this worker.
         if (updated.length > 0) failed += 1;
       }
     }
@@ -466,7 +599,8 @@ export async function dispatchOutbox(
 
 /**
  * Immediate user-channel hint (e.g. incoming call). Session-aware: published
- * only through providers currently serving that user, never to every account.
+ * only through providers currently serving that user, never to every account
+ * and never for an offline user.
  */
 export async function publishUserHint(
   userId: string,
@@ -475,14 +609,10 @@ export async function publishUserHint(
   const entries = await activePublisherEntries();
   if (entries.length === 0) return;
   const db = getDb();
-  let targets: ActivePublisher[] = [];
   const activeTotal = await countActiveRealtimeSessions(db);
-  if (activeTotal === 0) {
-    targets = [entries[0]!];
-  } else {
-    const nodeIds = new Set(await providersForUser(db, userId));
-    targets = entries.filter((entry) => nodeIds.has(entry.nodeId));
-  }
+  if (activeTotal === 0) return;
+  const nodeIds = new Set(await providersForUser(db, userId));
+  const targets = entries.filter((entry) => nodeIds.has(entry.nodeId));
   if (targets.length === 0) return;
   const payload: RealtimeHintPayload = {
     v: 1,
@@ -491,7 +621,14 @@ export async function publishUserHint(
   };
   const channel = userChannel(userId);
   await Promise.allSettled(
-    targets.map((entry) => entry.publisher.publish(channel, "hint", payload)),
+    targets.map((entry) =>
+      entry.publisher.publish(
+        channel,
+        "hint",
+        payload,
+        data.callId ? `call:${data.callId}` : undefined,
+      ),
+    ),
   );
 }
 
@@ -514,24 +651,38 @@ export function allowTypingHint(
   return true;
 }
 
-/** Publishes a coalesced typing hint to serving providers only. */
+/**
+ * Publishes a coalesced typing hint to serving providers of the other member
+ * only, on that member's single personal channel. No channel is opened for an
+ * offline member.
+ */
 export async function publishTypingHint(
   userId: string,
   conversationId: string,
 ): Promise<void> {
   if (!allowTypingHint(userId, conversationId)) return;
-  const channel = conversationChannel(conversationId);
   const entries = await activePublisherEntries();
   if (entries.length === 0) return;
   const db = getDb();
-  const nodeIds = new Set(await providersForChannel(db, channel));
+  const activeTotal = await countActiveRealtimeSessions(db);
+  if (activeTotal === 0) return;
+  const [match] = await db
+    .select({ userA: matches.userA, userB: matches.userB })
+    .from(matches)
+    .where(eq(matches.id, conversationId))
+    .limit(1);
+  if (!match) return;
+  const otherId = match.userA === userId ? match.userB : match.userA;
+  const nodeIds = new Set(await providersForUser(db, otherId));
   const targets = entries.filter((entry) => nodeIds.has(entry.nodeId));
+  if (targets.length === 0) return;
   const payload: RealtimeHintPayload = {
     v: 1,
-    kind: "sync",
+    kind: "typing",
     conversationId,
     at: new Date().toISOString(),
   };
+  const channel = userChannel(otherId);
   await Promise.allSettled(
     targets.map((entry) => entry.publisher.publish(channel, "hint", payload)),
   );

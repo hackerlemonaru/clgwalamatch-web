@@ -8,10 +8,12 @@
 
 export type RealtimeHintPayload = {
   v: 1;
-  kind: "sync" | "call";
+  kind: "sync" | "call" | "typing";
   conversationId?: string;
   seq?: number;
   at: string;
+  /** Idempotency key for at-least-once external delivery. */
+  idempotencyKey?: string;
 };
 
 export type RealtimeClientProvider =

@@ -154,7 +154,7 @@ describe.skipIf(!hasDb)("realtime dispatch + dynamic selection (local Postgres)"
     resetRealtimeConfigCache();
   });
 
-  it("publishes content-free hints to conversation + recipient channels and marks the outbox row published", async () => {
+  it("publishes content-free hints only to the online recipient's personal channel and marks the outbox row published", async () => {
     const { a, b, matchId } = await makeConversation();
     const sent = await getDb().transaction((tx) =>
       appendMessage(tx, {
@@ -173,14 +173,12 @@ describe.skipIf(!hasDb)("realtime dispatch + dynamic selection (local Postgres)"
     expect(result.failed).toBe(0);
 
     const targets = publisher.sent.map((entry) => entry.channel);
-    expect(targets).toContain(conversationChannel(matchId));
     expect(targets).toContain(userChannel(b));
+    expect(targets).not.toContain(conversationChannel(matchId));
     expect(publisher.sent.every((entry) => entry.event === "hint")).toBe(true);
     // Other suites share the test database and may add outbox rows while this
     // test runs, so assert on this conversation's channel rather than index 0.
-    const ownHint = publisher.sent.find(
-      (entry) => entry.channel === conversationChannel(matchId),
-    );
+    const ownHint = publisher.sent.find((entry) => entry.channel === userChannel(b));
     expect(ownHint).toBeDefined();
     const payload = JSON.stringify(ownHint?.payload);
     expect(payload).toContain('"kind":"sync"');
@@ -245,7 +243,7 @@ describe.skipIf(!hasDb)("realtime dispatch + dynamic selection (local Postgres)"
         kind: "text",
       }),
     );
-    const ownTargets = new Set([conversationChannel(matchId), userChannel(b)]);
+    const ownTargets = new Set([userChannel(b)]);
     const ownSent = (publisher: MockPublisher) =>
       publisher.sent.filter((entry) => ownTargets.has(entry.channel)).length;
     const ok = new MockPublisher("p-ok");
@@ -321,8 +319,8 @@ describe.skipIf(!hasDb)("realtime dispatch + dynamic selection (local Postgres)"
         `/api/chatmesh/realtime/token?provider=${ably.id}&conversation=${matchId}`,
       );
       expect(JSON.stringify(ablyProvider)).not.toContain("dispatch-test-secret");
-      expect(ablyProvider.channels).toContain(conversationChannel(matchId));
       expect(ablyProvider.channels).toContain(userChannel(a));
+      expect(ablyProvider.channels).not.toContain(conversationChannel(matchId));
     }
     const supabaseProvider = config.providers[1];
     expect(supabaseProvider?.adapter).toBe("supabase");
@@ -334,7 +332,12 @@ describe.skipIf(!hasDb)("realtime dispatch + dynamic selection (local Postgres)"
     expect(laptopProvider?.adapter).toBe("websocket");
     if (laptopProvider?.adapter === "websocket") {
       expect(laptopProvider.url).toBe("wss://laptop.example.com/ws");
-      expect(laptopProvider.token).toMatch(/^[A-Za-z0-9_-]+\.[0-9a-f]{64}$/);
+      // B47: bootstrap never pre-mints an un-reserved websocket token; the
+      // manager allocates a slot and fetches the scoped token via refreshUrl.
+      expect(laptopProvider.token).toBe("");
+      expect(laptopProvider.refreshUrl).toContain(
+        `/api/chatmesh/realtime/token?provider=${laptop.id}`,
+      );
     }
 
     // Quota guard: 95% usage on Ably excludes it from new connections.

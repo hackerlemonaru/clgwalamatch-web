@@ -1,0 +1,197 @@
+import { createHash } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
+import path from "node:path";
+import postgres from "postgres";
+import { drizzle } from "drizzle-orm/postgres-js";
+import type { Database } from "@/lib/db";
+import * as schema from "@/lib/db/schema";
+
+export type DatabaseNodeConfig = {
+  id: string;
+  name?: string;
+  url: string;
+  maxPool?: number;
+};
+
+/**
+ * Dedicated per-node connection adapter (Task 4). Each DatabaseMesh node gets
+ * its own pool; no query can accidentally use another node's DATABASE_URL.
+ */
+export class DatabaseNodeAdapter {
+  readonly id: string;
+  readonly name: string;
+  readonly url: string;
+  readonly sql: ReturnType<typeof postgres>;
+  readonly db: Database;
+
+  constructor(config: DatabaseNodeConfig) {
+    this.id = config.id;
+    this.name = config.name ?? config.id;
+    this.url = config.url;
+    this.sql = postgres(config.url, {
+      max: config.maxPool ?? 5,
+      connect_timeout: 10,
+      idle_timeout: 6,
+      prepare: false,
+      onnotice: () => undefined,
+      connection: {
+        statement_timeout: 30_000,
+        idle_in_transaction_session_timeout: 60_000,
+      },
+    });
+    this.db = drizzle(this.sql, { schema, casing: "snake_case" }) as unknown as Database;
+  }
+
+  async ping(): Promise<boolean> {
+    const rows = await this.sql`select 1 as ok`;
+    return Number(rows[0]?.ok) === 1;
+  }
+
+  /** Current fence epoch of a partition (null when no row exists). */
+  async readFenceEpoch(partitionKey: string): Promise<number | null> {
+    const rows = await this.sql<{ active_epoch: string }[]>`
+      select active_epoch::text as active_epoch
+      from writer_fences where partition_key = ${partitionKey}
+    `;
+    return rows[0] ? Number(rows[0].active_epoch) : null;
+  }
+
+  /**
+   * Fences/promotes this node for a partition by compare-and-swap on a strictly
+   * higher epoch. Exclusive within this database: only one caller can advance
+   * the row from a given epoch.
+   */
+  async setFenceEpoch(
+    partitionKey: string,
+    newEpoch: number,
+    actor: string,
+  ): Promise<{ previousEpoch: number | null; created: boolean }> {
+    return this.sql.begin(async (tx) => {
+      const updated = await tx<{ previous_epoch: string | null }[]>`
+        update writer_fences
+           set previous_epoch = active_epoch,
+               active_epoch = ${newEpoch}::bigint,
+               fenced_at = now(),
+               fenced_by = ${actor},
+               updated_at = now()
+         where partition_key = ${partitionKey}
+           and active_epoch < ${newEpoch}::bigint
+         returning previous_epoch::text as previous_epoch
+      `;
+      if (updated[0]) {
+        return { previousEpoch: Number(updated[0].previous_epoch ?? 0), created: false };
+      }
+      const existing = await tx<{ active_epoch: string }[]>`
+        select active_epoch::text as active_epoch from writer_fences
+         where partition_key = ${partitionKey}
+      `;
+      if (existing[0]) {
+        throw new Error(
+          `chatmesh_epoch_not_advanced: partition=${partitionKey} active=${existing[0].active_epoch} requested=${newEpoch}`,
+        );
+      }
+      await tx`
+        insert into writer_fences (partition_key, active_epoch, fenced_at, fenced_by, updated_at)
+        values (${partitionKey}, ${newEpoch}::bigint, now(), ${actor}, now())
+      `;
+      return { previousEpoch: null, created: true };
+    });
+  }
+
+  async close(): Promise<void> {
+    await this.sql.end({ timeout: 3 }).catch(() => undefined);
+  }
+}
+
+export function quoteIdent(name: string): string {
+  if (!/^[a-z_][a-z0-9_]*$/i.test(name)) throw new Error(`unsafe identifier: ${name}`);
+  return `"${name}"`;
+}
+
+export function loadMigrations(dir = path.join(process.cwd(), "drizzle")): {
+  tag: string;
+  sql: string;
+  hash: string;
+  when: number;
+}[] {
+  const journalPath = path.join(dir, "meta", "_journal.json");
+  const journal = JSON.parse(readFileSync(journalPath, "utf8")) as {
+    entries: { tag: string; when: number }[];
+  };
+  const files = new Set(
+    readdirSync(dir)
+      .filter((name) => name.endsWith(".sql"))
+      .map((name) => name.replace(/\.sql$/, "")),
+  );
+  const entries: { tag: string; sql: string; hash: string; when: number }[] = [];
+  for (const entry of journal.entries) {
+    if (!files.has(entry.tag)) continue;
+    const sql = readFileSync(path.join(dir, `${entry.tag}.sql`), "utf8");
+    entries.push({
+      tag: entry.tag,
+      sql,
+      hash: createHash("sha256").update(sql).digest("hex"),
+      when: entry.when,
+    });
+  }
+  return entries;
+}
+
+/**
+ * Applies missing Drizzle migrations from a plain SQL URL. Used for fresh
+ * DatabaseMesh nodes and isolated staging databases.
+ */
+export async function applyMigrationsToUrl(
+  url: string,
+  dir = path.join(process.cwd(), "drizzle"),
+): Promise<{ applied: number; skipped: number }> {
+  const sql = postgres(url, {
+    max: 1,
+    connect_timeout: 15,
+    prepare: false,
+    onnotice: () => undefined,
+  });
+  try {
+    await sql`create schema if not exists drizzle`;
+    await sql`
+      create table if not exists drizzle.__drizzle_migrations (
+        id serial primary key,
+        hash text not null,
+        created_at bigint
+      )
+    `;
+    const rows = await sql<
+      { hash: string }[]
+    >`select hash from drizzle.__drizzle_migrations`;
+    const appliedHashes = new Set(rows.map((row) => row.hash));
+    let applied = 0;
+    let skipped = 0;
+    for (const entry of loadMigrations(dir)) {
+      if (appliedHashes.has(entry.hash)) {
+        skipped += 1;
+        continue;
+      }
+      const statements = entry.sql
+        .split("--> statement-breakpoint")
+        .map((statement) => statement.trim())
+        .filter(Boolean);
+      for (const statement of statements) {
+        try {
+          await sql.unsafe(statement);
+        } catch (error) {
+          throw new Error(
+            `migration ${entry.tag} failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+      await sql`
+        insert into drizzle.__drizzle_migrations (hash, created_at)
+        values (${entry.hash}, ${entry.when})
+      `;
+      applied += 1;
+    }
+    return { applied, skipped };
+  } finally {
+    await sql.end({ timeout: 3 }).catch(() => undefined);
+  }
+}

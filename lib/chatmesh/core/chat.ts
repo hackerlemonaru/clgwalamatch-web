@@ -20,6 +20,7 @@ import type {
   ReceiptState,
   SyncPage,
 } from "@/lib/chatmesh/contracts";
+import { effectiveWriterContext } from "@/lib/chatmesh/dbmesh/context";
 
 export type Tx = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
@@ -169,18 +170,26 @@ async function enqueueOutbox(
   tx: Tx,
   input: { conversationId: string; topic: string; payload: Record<string, unknown> },
 ): Promise<void> {
-  const dedupeKey = `${input.conversationId}:sync`;
+  // Event coalescing per recipient on the single personal user channel: while
+  // an unleased pending sync hint for the same recipient exists, a newer hint
+  // updates it in place instead of creating another publication.
+  const recipientId =
+    typeof input.payload.recipientId === "string" ? input.payload.recipientId : null;
+  const dedupeKey = recipientId
+    ? `user:${recipientId}:sync`
+    : `${input.conversationId}:sync`;
   const now = new Date();
   const [coalesced] = await tx
     .update(outboxEvents)
     .set({
+      conversationId: input.conversationId,
+      topic: input.topic,
       payload: input.payload,
       availableAt: now,
       coalescedCount: sql`${outboxEvents.coalescedCount} + 1`,
     })
     .where(
       and(
-        eq(outboxEvents.conversationId, input.conversationId),
         eq(outboxEvents.dedupeKey, dedupeKey),
         eq(outboxEvents.status, "pending"),
         isNull(outboxEvents.leaseUntil),
@@ -197,15 +206,18 @@ async function enqueueOutbox(
   });
 }
 
-/** Fencing guard inside mutating transactions: a stale writer epoch is rejected. */
+/**
+ * Fencing guard inside mutating transactions: a stale writer epoch is rejected.
+ * The SQL function takes a FOR SHARE lock on the fence row, so an ownership
+ * transfer (epoch bump) serializes with in-flight transactions: either the
+ * transaction committed before the transfer, or it started after the transfer
+ * and fails this assertion. A pre-transfer transaction cannot commit
+ * conflicting rows after ownership moves (B56).
+ */
 async function assertWriterAuthority(tx: Tx): Promise<void> {
-  const partition = process.env.CHATMESH_PARTITION ?? "default";
-  const epoch = Math.max(
-    1,
-    Math.trunc(Number(process.env.CHATMESH_WRITER_EPOCH ?? 1) || 1),
-  );
+  const context = effectiveWriterContext();
   await tx.execute(
-    sql`select chatmesh_assert_writer_epoch(${partition}, ${epoch}::bigint)`,
+    sql`select chatmesh_assert_writer_epoch(${context.partitionKey}, ${context.epoch}::bigint)`,
   );
 }
 
@@ -531,6 +543,7 @@ export async function editMessage(
   if (!locked.ok) {
     return { status: locked.code === "SAFETY_BLOCKED" ? "safety_blocked" : "not_found" };
   }
+  const match = locked.match;
 
   const [row] = await tx
     .select()
@@ -597,6 +610,7 @@ export async function editMessage(
       conversationId: row.matchId,
       sequence,
       messageId: row.id,
+      recipientId: match.otherId,
     },
   });
 
@@ -619,6 +633,7 @@ export async function deleteMessage(
   if (!locked.ok) {
     return { status: locked.code === "SAFETY_BLOCKED" ? "safety_blocked" : "not_found" };
   }
+  const match = locked.match;
 
   const [row] = await tx
     .select()
@@ -685,6 +700,7 @@ export async function deleteMessage(
       conversationId: row.matchId,
       sequence,
       messageId: row.id,
+      recipientId: match.otherId,
     },
   });
 
@@ -707,6 +723,7 @@ export async function hideMessage(
     allowBlocked: true,
   });
   if (!locked.ok) return { status: "not_found" };
+  const match = locked.match;
 
   const [row] = await tx
     .select()
@@ -804,6 +821,7 @@ export async function hideMessage(
       conversationId: row.matchId,
       sequence,
       messageId: row.id,
+      recipientId: match.otherId,
     },
   });
 
@@ -1242,8 +1260,9 @@ export async function rebuildInboxForMatch(tx: Tx, matchId: string): Promise<voi
 /** Exposed for the cleanup worker and tests. */
 export async function claimOutboxBatch(
   limit = 50,
+  dbOverride?: Database,
 ): Promise<(typeof outboxEvents.$inferSelect)[]> {
-  const db = getDb();
+  const db = dbOverride ?? getDb();
   const now = new Date();
   return db.transaction(async (tx) => {
     const rows = await tx

@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
-import { eq } from "drizzle-orm";
+import { and, eq, gt, isNull } from "drizzle-orm";
 import { jsonError, requireChatUser } from "@/lib/chatmesh/http";
 import { getDb } from "@/lib/db";
-import { providerNodes } from "@/lib/db/schema";
+import { budgetReservations } from "@/lib/db/schema";
 import { channelsFor } from "@/lib/chatmesh/realtime/channels";
 import {
   buildAblyTokenRequest,
@@ -10,8 +10,8 @@ import {
   signWsToken,
 } from "@/lib/chatmesh/realtime/token";
 import { isConversationMember } from "@/lib/chatmesh/realtime/select";
-import { latestQuotaAssessments } from "@/lib/chatmesh/registry";
-import { combineAdmission } from "@/lib/chatmesh/quota/engine";
+import { verifyAssignmentGrant } from "@/lib/chatmesh/realtime/grant";
+import { eligibleRealtimeNode } from "@/lib/chatmesh/realtime/allocation";
 import type { RealtimeClientProvider } from "@/lib/chatmesh/realtime/client-types";
 
 export const runtime = "nodejs";
@@ -19,41 +19,89 @@ export const dynamic = "force-dynamic";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function ablyKeyForApp(appId: string): string | null {
-  for (const candidate of [
-    process.env.CHAT_ABLY_API_KEY,
-    process.env.CHAT_ABLY_API_KEY_2,
-  ]) {
-    if (!candidate) continue;
-    const candidateApp = candidate.split(".")[0]?.split(":")[0] ?? "";
-    if (!appId || candidateApp === appId) return candidate;
+// Bounded per-user token request limiter: token minting is a quota-protected
+// operation, never an unlimited credential oracle (Task 3).
+const TOKEN_LIMIT_PER_MINUTE = Math.max(
+  5,
+  Number(process.env.CHAT_REALTIME_TOKENS_PER_MINUTE ?? 30) || 30,
+);
+const tokenWindows = new Map<string, { windowStart: number; count: number }>();
+function allowTokenRequest(userId: string, now = Date.now()): boolean {
+  const entry = tokenWindows.get(userId);
+  if (!entry || now - entry.windowStart >= 60_000) {
+    if (tokenWindows.size > 5000) {
+      for (const [key, value] of tokenWindows) {
+        if (now - value.windowStart >= 60_000) tokenWindows.delete(key);
+      }
+      while (tokenWindows.size > 5000) {
+        const oldest = tokenWindows.keys().next().value;
+        if (oldest === undefined) break;
+        tokenWindows.delete(oldest);
+      }
+    }
+    tokenWindows.set(userId, { windowStart: now, count: 1 });
+    return true;
   }
-  return null;
+  if (entry.count >= TOKEN_LIMIT_PER_MINUTE) return false;
+  entry.count += 1;
+  return true;
 }
 
-/** Resolves a credential strictly from the node's own secretRef (no cross-account fallback). */
+/** Resolves a credential strictly from the node's own secretRef (no fallback). */
 function nodeSecret(node: { secretRef: string | null }): string | null {
   if (!node.secretRef) return null;
   const value = process.env[node.secretRef];
   return value && value.length > 0 ? value : null;
 }
 
+function supabaseSigningFromNode(config: Record<string, unknown>): {
+  privateJwk?: string;
+  secret?: string;
+  kid?: string;
+  issuer?: string;
+} {
+  const privateJwkEnv =
+    typeof config.jwtPrivateJwkEnv === "string"
+      ? config.jwtPrivateJwkEnv
+      : "CHAT_SUPABASE_JWT_PRIVATE_JWK";
+  const kidEnv =
+    typeof config.jwtKidEnv === "string" ? config.jwtKidEnv : "CHAT_SUPABASE_JWT_KID";
+  const secretEnv =
+    typeof config.jwtSecretEnv === "string"
+      ? config.jwtSecretEnv
+      : "CHAT_SUPABASE_JWT_SECRET";
+  return {
+    privateJwk: process.env[privateJwkEnv] || undefined,
+    secret: process.env[secretEnv] || undefined,
+    kid: process.env[kidEnv] || (typeof config.kid === "string" ? config.kid : undefined),
+    issuer:
+      process.env.CHAT_SUPABASE_JWT_ISSUER ||
+      (typeof config.issuer === "string" ? config.issuer : undefined),
+  };
+}
+
 /**
- * Short-lived realtime credentials for the current user:
- * - Ably: a signed TokenRequest (never the API key) scoped to the user's exact
- *   channels.
- * - Supabase: a private-channel HS256 JWT scoped to the exact channels. If the
- *   project's JWT secret is not configured, no token is issued (never public
- *   broadcast channels).
- * - Laptop WebSocket gateway: a signed token with audience, session id and
- *   channel list, refreshable through this same endpoint.
+ * Short-lived realtime credentials for the current user.
+ *
+ * B46: the legacy `env:` provider path was removed. Every token request must
+ * name a registered, approved, verified, healthy realtime node AND carry a
+ * valid signed allocation grant with an active quota reservation (B47).
  */
 export async function GET(request: Request) {
   const auth = await requireChatUser();
   if (!auth.ok) return auth.response;
 
+  if (!allowTokenRequest(auth.userId)) {
+    return NextResponse.json(
+      { ok: false, code: "RATE_LIMITED" },
+      { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": "60" } },
+    );
+  }
+
   const params = new URL(request.url).searchParams;
   const providerId = params.get("provider") ?? "";
+  const allocationId = params.get("allocation") ?? "";
+  const grantToken = params.get("grant") ?? "";
   const conversation = params.get("conversation");
   let conversationId: string | null = null;
   if (conversation) {
@@ -64,45 +112,43 @@ export async function GET(request: Request) {
   }
   const channels = channelsFor({ userId: auth.userId, conversationId });
 
-  if (providerId.startsWith("env:")) {
-    const appId = providerId.slice(4);
-    const apiKey = appId ? ablyKeyForApp(appId) : (process.env.CHAT_ABLY_API_KEY ?? null);
-    if (!apiKey) return jsonError("NOT_FOUND");
-    try {
-      const tokenRequest = buildAblyTokenRequest({
-        apiKey,
-        capability: Object.fromEntries(
-          channels.map((channel) => [channel, ["subscribe"]]),
-        ),
-        clientId: `user:${auth.userId}`,
-        ttlMs: 60 * 60 * 1000,
-      });
-      return NextResponse.json(tokenRequest, {
-        headers: { "Cache-Control": "no-store" },
-      });
-    } catch {
-      return jsonError("NOT_FOUND");
-    }
+  if (!UUID_RE.test(providerId) || !allocationId || !grantToken) {
+    return jsonError("NOT_FOUND");
   }
-
-  if (!UUID_RE.test(providerId)) return jsonError("NOT_FOUND");
-  const db = getDb();
-  const [node] = await db
-    .select()
-    .from(providerNodes)
-    .where(eq(providerNodes.id, providerId))
-    .limit(1);
+  const grant = verifyAssignmentGrant(grantToken, { expectedUserId: auth.userId });
   if (
-    !node ||
-    !node.ownerApproved ||
-    (node.state !== "healthy" && node.state !== "warning") ||
-    !node.roles.includes("realtime")
+    !grant ||
+    grant.pid !== providerId ||
+    grant.aid !== allocationId ||
+    grant.ch.length !== channels.length ||
+    !grant.ch.every((channel) => channels.includes(channel))
   ) {
     return jsonError("NOT_FOUND");
   }
-  const level = combineAdmission(await latestQuotaAssessments(db, node.id));
-  if (level === "decline" || level === "drain" || level === "stop") {
-    return jsonError("NOT_FOUND");
+
+  const db = getDb();
+  const eligible = await eligibleRealtimeNode(db, providerId);
+  if (!eligible.ok) return jsonError("NOT_FOUND");
+  const node = eligible.node;
+
+  const activeReservation = await db
+    .select({ id: budgetReservations.id })
+    .from(budgetReservations)
+    .where(
+      and(
+        eq(budgetReservations.ref, allocationId),
+        eq(budgetReservations.nodeId, node.id),
+        eq(budgetReservations.dimension, "concurrent_connections"),
+        isNull(budgetReservations.releasedAt),
+        gt(budgetReservations.expiresAt, new Date()),
+      ),
+    )
+    .limit(1);
+  if (activeReservation.length === 0) {
+    return NextResponse.json(
+      { ok: false, code: "ALLOCATION_EXPIRED" },
+      { status: 403, headers: { "Cache-Control": "no-store" } },
+    );
   }
 
   if (node.kind === "ably") {
@@ -126,22 +172,32 @@ export async function GET(request: Request) {
   }
 
   if (node.kind === "supabase") {
-    const jwtSecretEnv =
-      typeof node.config.jwtSecretEnv === "string"
-        ? node.config.jwtSecretEnv
-        : "CHAT_SUPABASE_JWT_SECRET";
-    const secret = process.env[jwtSecretEnv];
-    if (!secret) return jsonError("NOT_FOUND");
-    const token = buildSupabaseRealtimeJwt({
-      userId: auth.userId,
-      channels,
-      secret,
-      ttlSeconds: 600,
-    });
-    return NextResponse.json(
-      { ok: true, token, expiresAt: Date.now() + 600_000, channels },
-      { headers: { "Cache-Control": "no-store" } },
-    );
+    const signing = supabaseSigningFromNode(node.config);
+    if (!signing.privateJwk && !signing.secret) return jsonError("NOT_FOUND");
+    try {
+      const token = buildSupabaseRealtimeJwt({
+        userId: auth.userId,
+        channels,
+        secret: signing.secret,
+        privateJwk: signing.privateJwk,
+        kid: signing.kid,
+        issuer: signing.issuer,
+        ttlSeconds: 600,
+        allocationId,
+      });
+      return NextResponse.json(
+        {
+          ok: true,
+          token,
+          expiresAt: Date.now() + 600_000,
+          channels,
+          allocationId,
+        },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    } catch {
+      return jsonError("NOT_FOUND");
+    }
   }
 
   if (
@@ -159,6 +215,7 @@ export async function GET(request: Request) {
         ttlSeconds: 600,
         audience,
         sessionId: auth.sessionId ?? undefined,
+        allocationId,
       });
       const payload = JSON.parse(
         Buffer.from(token.split(".")[0]!, "base64url").toString("utf8"),
@@ -167,6 +224,7 @@ export async function GET(request: Request) {
         {
           ok: true,
           token,
+          allocationId,
           expiresAt:
             typeof payload.exp === "number" ? payload.exp * 1000 : Date.now() + 600_000,
           channels,

@@ -7,7 +7,13 @@ import { buildAblyTokenRequest } from "./token";
  */
 export type HintPublisher = {
   name: string;
-  publish(channel: string, event: string, payload: unknown): Promise<void>;
+  /** `idempotencyKey` is stable across retries; delivery is at-least-once. */
+  publish(
+    channel: string,
+    event: string,
+    payload: unknown,
+    idempotencyKey?: string,
+  ): Promise<void>;
 };
 
 const TIMEOUT_MS = 8000;
@@ -90,12 +96,21 @@ export class AblyPublisher implements HintPublisher {
     return data.token;
   }
 
-  async publish(channel: string, event: string, payload: unknown): Promise<void> {
+  async publish(
+    channel: string,
+    event: string,
+    payload: unknown,
+    idempotencyKey?: string,
+  ): Promise<void> {
     const token = await this.tokenFor(channel);
     const response = await postJson(
       `https://rest.ably.io/channels/${encodeURIComponent(channel)}/messages`,
       { authorization: `Bearer ${token}` },
-      { name: event, data: payload },
+      {
+        name: event,
+        data: payload,
+        ...(idempotencyKey ? { id: `cwm-${idempotencyKey.slice(0, 180)}` } : {}),
+      },
     );
     if (response.status !== 200 && response.status !== 201) {
       throw new Error(`ably_publish_${response.status}`);
@@ -120,11 +135,25 @@ export class SupabasePublisher implements HintPublisher {
     this.name = `supabase:${label}`;
   }
 
-  async publish(channel: string, event: string, payload: unknown): Promise<void> {
+  async publish(
+    channel: string,
+    event: string,
+    payload: unknown,
+    idempotencyKey?: string,
+  ): Promise<void> {
     const response = await postJson(
       `${this.url}/realtime/v1/api/broadcast`,
       { apikey: this.key, authorization: `Bearer ${this.key}` },
-      { messages: [{ topic: channel, event, payload }] },
+      {
+        messages: [
+          {
+            topic: channel,
+            event,
+            payload,
+            ...(idempotencyKey ? { private: true, idempotency_key: idempotencyKey } : {}),
+          },
+        ],
+      },
     );
     if (!response.ok && response.status !== 202) {
       throw new Error(`supabase_publish_${response.status}`);
@@ -147,11 +176,16 @@ export class WebSocketPublisher implements HintPublisher {
     this.name = label;
   }
 
-  async publish(channel: string, event: string, payload: unknown): Promise<void> {
+  async publish(
+    channel: string,
+    event: string,
+    payload: unknown,
+    idempotencyKey?: string,
+  ): Promise<void> {
     const response = await postJson(
       `${this.base}/publish`,
       { authorization: `Bearer ${this.nodeSecret}` },
-      { channel, event, payload },
+      { channel, event, payload, ...(idempotencyKey ? { idempotencyKey } : {}) },
     );
     if (!response.ok) throw new Error(`ws_gateway_publish_${response.status}`);
   }

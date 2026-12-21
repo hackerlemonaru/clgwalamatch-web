@@ -89,9 +89,18 @@ describe("opaque channel names", () => {
     expect(channelDigest("conv:" + convId)).toHaveLength(32);
     expect(userChannel("user-1")).not.toContain("user-1");
 
+    // Task 3: realtime allocation uses one personal notification channel per
+    // user; a conversation channel is opt-in only when explicitly required.
     const channels = channelsFor({ userId: "user-1", conversationId: convId });
-    expect(channels).toEqual([userChannel("user-1"), conversationChannel(convId)]);
+    expect(channels).toEqual([userChannel("user-1")]);
     expect(channelsFor({ userId: "user-1" })).toEqual([userChannel("user-1")]);
+    expect(
+      channelsFor({
+        userId: "user-1",
+        conversationId: convId,
+        includeConversation: true,
+      }),
+    ).toEqual([userChannel("user-1"), conversationChannel(convId)]);
   });
 
   if (previous !== undefined) {

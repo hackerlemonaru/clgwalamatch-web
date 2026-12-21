@@ -10,12 +10,21 @@
  *
  * Pure JS (no pg_dump), so it works anywhere Node runs.
  */
-import { createGzip, gunzipSync } from "node:zlib";
+import { createGzip, createGunzip, gunzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { createReadStream, createWriteStream } from "node:fs";
+import { Readable, Transform } from "node:stream";
+import type { ReadableStream as WebReadableStream } from "node:stream/web";
+import { pipeline } from "node:stream/promises";
+import os from "node:os";
 import path from "node:path";
 import type postgres from "postgres";
 import { AwsClient } from "aws4fetch";
+import {
+  createBackupDecryptStream,
+  createBackupEncryptStream,
+} from "@/lib/chatmesh/backup/crypto";
 
 export type Sql = ReturnType<typeof postgres>;
 
@@ -129,6 +138,8 @@ async function chunkedRows<T>(
   query: (tx: postgres.TransactionSql) => Promise<T>,
 ): Promise<T> {
   return sql.begin("isolation level repeatable read read only", async (tx) => {
+    // Canonical checksums must not depend on the server/session timezone.
+    await tx.unsafe("set local timezone = 'UTC'");
     return query(tx as unknown as postgres.TransactionSql);
   }) as Promise<T>;
 }
@@ -140,7 +151,7 @@ export async function computeTableChecksum(
   const result = await chunkedRows(sql, async (tx) => {
     const rows = await tx<{ count: string; hash: string }[]>`
       select count(*)::text as count,
-             md5(coalesce(string_agg(t::text, '|' order by t::text), '')) as hash
+             md5(coalesce(string_agg(to_jsonb(t)::text, '|' order by to_jsonb(t)::text), '')) as hash
       from ${tx(table)} t
     `;
     return rows[0]!;
@@ -288,7 +299,7 @@ export async function buildDailyDump(
       tableCounts.push({ name: table, rows: tableRows });
       if (CRITICAL_TABLES.includes(table)) {
         const agg = await tx<{ hash: string }[]>`
-          select md5(coalesce(string_agg(t::text, '|' order by t::text), '')) as hash
+          select md5(coalesce(string_agg(to_jsonb(t)::text, '|' order by to_jsonb(t)::text), '')) as hash
           from ${tx(table)} t
         `;
         checksums[table] = agg[0]!.hash;
@@ -492,6 +503,14 @@ export function r2ConfigFromEnv(
 export type BackupTarget = {
   put(key: string, body: Buffer, contentType: string): Promise<void>;
   get(key: string): Promise<Buffer | null>;
+  /** Streaming upload (bounded memory). Returns number of bytes uploaded. */
+  putStream?(
+    key: string,
+    body: Readable,
+    contentType: string,
+  ): Promise<{ bytes: number }>;
+  /** Streaming download; null when the object does not exist. */
+  getStream?(key: string): Promise<Readable | null>;
   list(prefix: string): Promise<{ key: string; lastModified?: Date; size?: number }[]>;
   delete(key: string): Promise<void>;
   describe(key: string): string;
@@ -534,6 +553,40 @@ export class R2Target implements BackupTarget {
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`r2_get_${res.status}`);
     return Buffer.from(await res.arrayBuffer());
+  }
+  async putStream(
+    key: string,
+    body: Readable,
+    contentType: string,
+  ): Promise<{ bytes: number }> {
+    // Spool to a temporary file with bounded memory, then upload the file as a
+    // stream with an exact Content-Length.
+    const tmp = path.join(os.tmpdir(), `cwm-backup-${process.pid}-${Date.now()}.tmp`);
+    try {
+      await pipeline(body, createWriteStream(tmp));
+      const info = await stat(tmp);
+      const webStream = Readable.toWeb(createReadStream(tmp)) as unknown as BodyInit;
+      const res = await this.client.fetch(this.url(key), {
+        method: "PUT",
+        body: webStream,
+        duplex: "half",
+        headers: {
+          "Content-Type": contentType,
+          "Content-Length": String(info.size),
+          "Cache-Control": "private, no-store",
+        },
+      } as unknown as RequestInit);
+      if (!res.ok) throw new Error(`r2_put_${res.status}`);
+      return { bytes: info.size };
+    } finally {
+      await unlink(tmp).catch(() => undefined);
+    }
+  }
+  async getStream(key: string): Promise<Readable | null> {
+    const res = await this.client.fetch(this.url(key), { method: "GET" });
+    if (res.status === 404) return null;
+    if (!res.ok || !res.body) throw new Error(`r2_get_${res.status}`);
+    return Readable.fromWeb(res.body as unknown as WebReadableStream);
   }
   async list(
     prefix: string,
@@ -608,6 +661,31 @@ export class LocalDirTarget implements BackupTarget {
       return null;
     }
   }
+  async putStream(
+    key: string,
+    body: Readable,
+    contentType?: string,
+  ): Promise<{ bytes: number }> {
+    void contentType;
+    const file = this.file(key);
+    await mkdir(path.dirname(file), { recursive: true });
+    const tmp = `${file}.part`;
+    await pipeline(body, createWriteStream(tmp));
+    const info = await stat(tmp);
+    await unlink(file).catch(() => undefined);
+    const { rename } = await import("node:fs/promises");
+    await rename(tmp, file);
+    return { bytes: info.size };
+  }
+  async getStream(key: string): Promise<Readable | null> {
+    const file = this.file(key);
+    try {
+      await stat(file);
+    } catch {
+      return null;
+    }
+    return createReadStream(file);
+  }
   async list(
     prefix: string,
   ): Promise<{ key: string; lastModified?: Date; size?: number }[]> {
@@ -645,4 +723,289 @@ export class LocalDirTarget implements BackupTarget {
 
 export function sha256(data: Buffer | string): string {
   return createHash("sha256").update(data).digest("hex");
+}
+
+/* ------------------- streaming backup + restore (B61) ------------------- */
+
+function hashTap(algorithm: "sha256" | "sha1" = "sha256") {
+  const hash = createHash(algorithm);
+  const tap = new Transform({
+    transform(
+      chunk: Buffer,
+      _enc: BufferEncoding,
+      cb: (err: Error | null, data?: Buffer) => void,
+    ) {
+      hash.update(chunk);
+      cb(null, chunk);
+    },
+  });
+  return {
+    tap,
+    digest: () => hash.digest("hex"),
+  };
+}
+
+/**
+ * Streams a full logical dump as gzipped JSON-lines with a bounded buffer.
+ * Yields the header line, chunk lines (500 rows) in FK-safe table order, and
+ * the manifest line. A dedicated reserved connection holds a repeatable-read
+ * read-only snapshot so the dump is consistent.
+ */
+export async function* streamDailyDumpLines(
+  sql: Sql,
+  createdAt = new Date(),
+): AsyncGenerator<string, void, void> {
+  const tables = await orderTablesByDependency(sql, await listTables(sql));
+  const reserved = await sql.reserve();
+  let inTransaction = false;
+  let released = false;
+  const releaseReserved = () => {
+    if (released) return;
+    released = true;
+    reserved.release();
+  };
+  try {
+    await reserved.unsafe("begin isolation level repeatable read read only");
+    await reserved.unsafe("set local timezone = 'UTC'");
+    inTransaction = true;
+    yield `${JSON.stringify({
+      format: "chatmesh-dump",
+      version: 1,
+      kind: "daily",
+      createdAt: createdAt.toISOString(),
+    })}\n`;
+
+    const tableCounts: DumpTable[] = [];
+    const checksums: Record<string, string> = {};
+    for (const table of tables) {
+      let offset = 0;
+      let tableRows = 0;
+      const chunk = 500;
+      for (;;) {
+        const rows = await reserved<{ rows: unknown[] }[]>`
+          select coalesce(jsonb_agg(to_jsonb(t)), '[]'::jsonb) as rows
+          from (
+            select * from ${reserved(table)} order by ctid limit ${chunk} offset ${offset}
+          ) t
+        `;
+        const batch = rows[0]?.rows ?? [];
+        if (batch.length === 0) break;
+        yield `${JSON.stringify({ table, rows: batch })}\n`;
+        tableRows += batch.length;
+        offset += batch.length;
+        if (batch.length < chunk) break;
+      }
+      tableCounts.push({ name: table, rows: tableRows });
+      if (CRITICAL_TABLES.includes(table)) {
+        const agg = await reserved<{ hash: string }[]>`
+          select md5(coalesce(string_agg(to_jsonb(t)::text, '|' order by to_jsonb(t)::text), '')) as hash
+          from ${reserved(table)} t
+        `;
+        checksums[table] = agg[0]!.hash;
+      }
+    }
+    await reserved.unsafe("commit");
+    inTransaction = false;
+    // Release the only pooled connection before manifest queries: the pool can
+    // be max=1 (backup script), so holding it would deadlock these queries.
+    releaseReserved();
+    const manifest: DumpManifest = {
+      format: "chatmesh-backup",
+      version: 1,
+      kind: "daily",
+      createdAt: createdAt.toISOString(),
+      schemaVersion: await collectSchemaVersion(sql),
+      tables: tableCounts,
+      checksums,
+      watermarks: await collectWatermarks(sql),
+      totalRows: tableCounts.reduce((sum, entry) => sum + entry.rows, 0),
+      encryption: "AES-256-GCM",
+    };
+    yield `${JSON.stringify({ _manifest: manifest })}\n`;
+  } finally {
+    if (inTransaction) {
+      await reserved.unsafe("rollback").catch(() => undefined);
+    }
+    releaseReserved();
+  }
+}
+
+export type StreamingBackupResult = {
+  manifest: DumpManifest;
+  encryptedBytes: number;
+  encryptedSha256: string;
+  gzipSha256: string;
+};
+
+/**
+ * Streams dump -> gzip -> chunked authenticated encryption -> identical-length
+ * ciphertext target with bounded buffers (64 KiB chunks). Returns the manifest
+ * and both content digests.
+ */
+export async function streamDailyBackup(input: {
+  sql: Sql;
+  target: BackupTarget;
+  objectKey: string;
+  key: Buffer;
+  createdAt?: Date;
+}): Promise<StreamingBackupResult> {
+  const createdAt = input.createdAt ?? new Date();
+  let manifest: DumpManifest | null = null;
+  async function* linesWithManifest() {
+    for await (const line of streamDailyDumpLines(input.sql, createdAt)) {
+      if (line.includes('"_manifest"')) {
+        try {
+          manifest = (JSON.parse(line) as { _manifest: DumpManifest })._manifest;
+        } catch {
+          // keep streaming; restore will validate
+        }
+      }
+      yield line;
+    }
+  }
+  const source = Readable.from(linesWithManifest());
+  const gzip = createGzip({ level: 6 });
+  const gzipHash = hashTap();
+  const encrypt = createBackupEncryptStream(input.key);
+  const cipherHash = hashTap();
+
+  const body = source.pipe(gzip).pipe(gzipHash.tap).pipe(encrypt).pipe(cipherHash.tap);
+  let encryptedBytes = 0;
+  if (input.target.putStream) {
+    const result = await input.target.putStream(
+      input.objectKey,
+      body,
+      "application/octet-stream",
+    );
+    encryptedBytes = result.bytes;
+  } else {
+    const chunks: Buffer[] = [];
+    for await (const chunk of body) chunks.push(chunk as Buffer);
+    const buffer = Buffer.concat(chunks);
+    await input.target.put(input.objectKey, buffer, "application/octet-stream");
+    encryptedBytes = buffer.length;
+  }
+  if (!manifest) throw new Error("streaming backup finished without a manifest");
+  return {
+    manifest,
+    encryptedBytes,
+    encryptedSha256: cipherHash.digest(),
+    gzipSha256: gzipHash.digest(),
+  };
+}
+
+/**
+ * Streaming restore: decrypt -> gunzip -> parse JSON lines -> insert rows in
+ * bounded batches inside one transaction. Memory stays bounded by one chunk
+ * (500 rows) plus stream buffers.
+ */
+export async function restoreEncryptedStream(input: {
+  encrypted: Readable;
+  key: Buffer;
+  targetSql: Sql;
+  /** Clear migrated seed rows (e.g. default writer_fences) before restoring. */
+  truncateTarget?: boolean;
+}): Promise<{
+  manifest: DumpManifest;
+  restoredCounts: Record<string, number>;
+}> {
+  const decrypt = createBackupDecryptStream(input.key);
+  const gunzip = createGunzip();
+  const plain = input.encrypted.pipe(decrypt).pipe(gunzip);
+  let lineBuffer = "";
+  let header: { format?: string; version?: number } | null = null;
+  let manifest: DumpManifest | null = null;
+  const restoredCounts: Record<string, number> = {};
+  const columnCache = new Map<string, { columnList: string; overriding: string }>();
+
+  const handleLine = async (tx: postgres.TransactionSql, line: string): Promise<void> => {
+    if (!line.trim()) return;
+    const parsed = JSON.parse(line) as Record<string, unknown>;
+    if (!header) {
+      header = parsed as { format?: string; version?: number };
+      if (header.format !== "chatmesh-dump" || header.version !== 1) {
+        throw new Error("unsupported dump format");
+      }
+      return;
+    }
+    if (parsed._manifest) {
+      manifest = parsed._manifest as DumpManifest;
+      return;
+    }
+    const table = typeof parsed.table === "string" ? parsed.table : "";
+    const rows = Array.isArray(parsed.rows)
+      ? (parsed.rows as Record<string, unknown>[])
+      : [];
+    if (!table || !/^[a-z_][a-z0-9_]*$/.test(table)) {
+      throw new Error("invalid table chunk in dump");
+    }
+    let meta = columnCache.get(table);
+    if (!meta) {
+      const columns = await tx<
+        { column_name: string; is_generated: string; is_identity: string }[]
+      >`
+        select column_name, is_generated, is_identity
+        from information_schema.columns
+        where table_schema = 'public' and table_name = ${table}
+        order by ordinal_position
+      `;
+      const insertable = columns.filter((column) => column.is_generated !== "ALWAYS");
+      meta = {
+        columnList: insertable
+          .map((column) => `"${column.column_name.replace(/"/g, '""')}"`)
+          .join(", "),
+        overriding: insertable.some((column) => column.is_identity === "ALWAYS")
+          ? "overriding system value "
+          : "",
+      };
+      columnCache.set(table, meta);
+    }
+    for (const row of rows) {
+      await tx.unsafe(
+        `insert into "${table}" (${meta.columnList}) ${meta.overriding}select ${meta.columnList} from jsonb_populate_record(null::"${table}", $1::text::jsonb)`,
+        [JSON.stringify(row)],
+      );
+    }
+    restoredCounts[table] = (restoredCounts[table] ?? 0) + rows.length;
+  };
+
+  try {
+    await input.targetSql.begin(async (tx) => {
+      await tx.unsafe("set local timezone = 'UTC'");
+      if (input.truncateTarget) {
+        const tables = await tx<{ tablename: string }[]>`
+          select tablename from pg_tables where schemaname = 'public'
+        `;
+        if (tables.length > 0) {
+          const list = tables
+            .map((row) => `"${row.tablename.replace(/"/g, '""')}"`)
+            .join(", ");
+          await tx.unsafe(`truncate table ${list} cascade`);
+        }
+      }
+      for await (const chunk of plain) {
+        lineBuffer += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+        let newline = lineBuffer.indexOf("\n");
+        while (newline >= 0) {
+          const line = lineBuffer.slice(0, newline);
+          lineBuffer = lineBuffer.slice(newline + 1);
+          await handleLine(tx as unknown as postgres.TransactionSql, line);
+          newline = lineBuffer.indexOf("\n");
+        }
+      }
+      if (lineBuffer.trim()) {
+        await handleLine(tx as unknown as postgres.TransactionSql, lineBuffer);
+        lineBuffer = "";
+      }
+    });
+  } catch (error) {
+    throw new Error(
+      `streaming restore failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!manifest) throw new Error("dump manifest missing");
+  if ((manifest as DumpManifest).kind !== "daily") {
+    throw new Error("restore requires a daily backup artifact");
+  }
+  return { manifest: manifest as DumpManifest, restoredCounts };
 }

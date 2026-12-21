@@ -10,15 +10,24 @@ export type RealtimeSessionInput = {
   providerNodeId?: string | null;
   providerKind: string;
   connectionId: string;
+  allocationId?: string | null;
   channels: string[];
   ttlSeconds?: number;
 };
 
-/** Registers or refreshes one live connection lease. */
+/**
+ * Registers or refreshes one live connection lease.
+ *
+ * B52: connection ownership is bound to the authenticated user. A conflicting
+ * write from a different user never updates the existing row; it returns null
+ * so callers reject the assignment instead of silently taking over another
+ * user's connection record.
+ */
 export async function registerRealtimeSession(db: Executor, input: RealtimeSessionInput) {
-  const ttl = Math.max(30, Math.min(86_400, input.ttlSeconds ?? 3600));
+  const ttl = Math.max(30, Math.min(3600, input.ttlSeconds ?? 900));
   const expiresAt = new Date(Date.now() + ttl * 1000);
   const channels = [...new Set(input.channels)].slice(0, 32);
+  const now = new Date();
   const [row] = await db
     .insert(realtimeSessions)
     .values({
@@ -27,28 +36,36 @@ export async function registerRealtimeSession(db: Executor, input: RealtimeSessi
       providerNodeId: input.providerNodeId ?? null,
       providerKind: input.providerKind,
       connectionId: input.connectionId,
+      allocationId: input.allocationId ?? null,
       channels,
       state: "active",
-      lastSeenAt: new Date(),
+      confirmedAt: now,
+      lastSeenAt: now,
+      lastRenewedAt: now,
+      attachCount: 1,
       expiresAt,
     })
     .onConflictDoUpdate({
       target: realtimeSessions.connectionId,
       set: {
-        userId: input.userId,
         sessionId: input.sessionId ?? null,
         providerNodeId: input.providerNodeId ?? null,
         providerKind: input.providerKind,
         channels,
         state: "active",
-        lastSeenAt: new Date(),
+        lastSeenAt: now,
+        lastRenewedAt: now,
         expiresAt,
         endedAt: null,
         revokedAt: null,
       },
+      where: and(
+        eq(realtimeSessions.userId, input.userId),
+        eq(realtimeSessions.providerKind, input.providerKind),
+      ),
     })
     .returning();
-  return row!;
+  return row ?? null;
 }
 
 export async function touchRealtimeSession(

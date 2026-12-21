@@ -24,6 +24,9 @@ install -m 0755 "$STAGE"/bin/nova-node-agent.mjs /opt/chatmesh/bin/nova-node-age
 install -m 0755 "$STAGE"/bin/chatmesh-backup.mjs /opt/chatmesh/bin/chatmesh-backup.mjs
 install -m 0755 "$STAGE"/bin/chatmesh-quota.mjs /opt/chatmesh/bin/chatmesh-quota.mjs
 install -m 0755 "$STAGE"/bin/chatmesh-outbox-worker.mjs /opt/chatmesh/bin/chatmesh-outbox-worker.mjs
+if [ -f "$STAGE/bin/chatmesh-aux-controller.mjs" ]; then
+  install -m 0755 "$STAGE"/bin/chatmesh-aux-controller.mjs /opt/chatmesh/bin/chatmesh-aux-controller.mjs
+fi
 install -m 0755 "$STAGE"/bin/hardware-probe.sh /opt/chatmesh/bin/hardware-probe.sh
 
 # Prebuilt Next.js standalone app. Wipe the old app tree, keep the cache dir.

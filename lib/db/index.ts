@@ -1,6 +1,7 @@
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { markDbAttempt } from "./health";
+import { recordDbQuery } from "./metrics";
 import { poolSettings } from "./pool-config";
 import * as schema from "./schema";
 
@@ -59,6 +60,7 @@ function createDb() {
      */
     debug: () => {
       markDbAttempt();
+      recordDbQuery();
     },
   });
 

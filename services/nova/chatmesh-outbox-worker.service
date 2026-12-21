@@ -12,6 +12,7 @@ Slice=novachatmesh-background.slice
 EnvironmentFile=/etc/chatmesh/chatmesh.env
 Environment=NODE_ENV=production
 Environment=OUTBOX_POLL_MS=2000
+Environment=OUTBOX_IDLE_EXIT_MS=0
 WorkingDirectory=/var/lib/chatmesh
 ExecStart=/usr/bin/node /opt/chatmesh/bin/chatmesh-outbox-worker.mjs
 Restart=on-failure

@@ -12,25 +12,71 @@
  *
  * The target server must be a loopback Postgres (safety guard).
  */
-import { spawnSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { open, readFile } from "node:fs/promises";
+import { Readable } from "node:stream";
 import postgres from "postgres";
 import { loadChatmeshEnv } from "./env";
 
 loadChatmeshEnv();
 
-import { backupEncryptionKey, decryptBackup } from "@/lib/chatmesh/backup/crypto";
+import {
+  backupEncryptionKey,
+  decryptBackup,
+  isStreamingEnvelope,
+} from "@/lib/chatmesh/backup/crypto";
+import { applyMigrationsToUrl } from "@/lib/chatmesh/dbmesh/adapters";
 import {
   PRESERVED_RECORD_TABLES,
   R2Target,
   parseDump,
   r2ConfigFromEnv,
   collectSchemaVersion,
+  restoreEncryptedStream,
   restoreParsedDump,
   verifyRestoredCounts,
   verifyRestoredIntegrity,
   type DumpManifest,
 } from "./backup-lib";
+
+/** Splits a stream into its first N bytes and a stream of the remainder. */
+async function peekStream(
+  stream: Readable,
+  bytes: number,
+): Promise<{ head: Buffer; rest: Readable }> {
+  const iterator = stream[Symbol.asyncIterator]();
+  const kept: Buffer[] = [];
+  let keptBytes = 0;
+  let done = false;
+  while (keptBytes < bytes && !done) {
+    const next = await iterator.next();
+    if (next.done) {
+      done = true;
+      break;
+    }
+    const chunk = Buffer.isBuffer(next.value)
+      ? next.value
+      : Buffer.from(next.value as string);
+    kept.push(chunk);
+    keptBytes += chunk.length;
+  }
+  const merged = Buffer.concat(kept);
+  const head = merged.subarray(0, bytes);
+  const leftover = merged.subarray(bytes);
+  const rest = Readable.from(
+    (async function* () {
+      if (leftover.length > 0) yield leftover;
+      if (!done) {
+        for (;;) {
+          const next = await iterator.next();
+          if (next.done) break;
+          yield next.value;
+        }
+      }
+    })(),
+  );
+  return { head, rest };
+}
 
 function arg(name: string, fallback: string | null = null): string | null {
   const prefix = `--${name}=`;
@@ -70,13 +116,24 @@ async function main() {
   const key = backupEncryptionKey();
 
   // Locate the encrypted artifact: local file, --from-r2 (latest daily), or R2 key.
-  let encrypted: Buffer;
+  // New artifacts use the CWM2 streaming envelope (bounded memory); CWM1
+  // artifacts are still restorable through the legacy buffered path.
+  let encryptedStream: Readable | null = null;
+  let encryptedBuffer: Buffer | null = null;
   let artifactLabel: string;
   const file = arg("file");
   const r2Key = arg("r2-key");
   if (file) {
-    encrypted = await readFile(file);
+    const handle = await open(file, "r");
+    const head = Buffer.alloc(4);
+    const read = await handle.read(head, 0, 4, 0);
+    await handle.close();
     artifactLabel = file;
+    if (read.bytesRead >= 4 && isStreamingEnvelope(head)) {
+      encryptedStream = createReadStream(file);
+    } else {
+      encryptedBuffer = await readFile(file);
+    }
   } else {
     const prefix = (process.env.CHAT_BACKUP_PREFIX ?? "backups/chatmesh").replace(
       /\/$/,
@@ -92,29 +149,25 @@ async function main() {
       chosenKey = objects[0]?.key ?? null;
     }
     if (!chosenKey) throw new Error("no daily backup found in R2");
-    const body = await target.get(chosenKey);
-    if (!body) throw new Error(`backup object not found: ${chosenKey}`);
-    encrypted = body;
     artifactLabel = target.describe(chosenKey);
+    const rawStream = await target.getStream?.(chosenKey);
+    if (rawStream) {
+      const peeked = await peekStream(rawStream, 4);
+      if (isStreamingEnvelope(peeked.head)) {
+        encryptedStream = peeked.rest;
+      } else {
+        const chunks: Buffer[] = [peeked.head];
+        for await (const chunk of peeked.rest) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        encryptedBuffer = Buffer.concat(chunks);
+      }
+    } else {
+      const body = await target.get(chosenKey);
+      if (!body) throw new Error(`backup object not found: ${chosenKey}`);
+      encryptedBuffer = body;
+    }
   }
-
-  const gzipped = decryptBackup(encrypted, key);
-  // Checkpoints are manifests only; the restore drill needs a daily dump.
-  let parsed: ReturnType<typeof parseDump>;
-  try {
-    parsed = parseDump(gzipped);
-  } catch (error) {
-    const text = gzipped.toString("utf8");
-    throw new Error(
-      `artifact is not a daily dump (${error instanceof Error ? error.message : "parse error"}). ` +
-        (text.includes('"checkpoint"')
-          ? "This is a checkpoint manifest; pass a daily backup."
-          : ""),
-    );
-  }
-  const manifest: DumpManifest = parsed.manifest;
-  if (manifest.kind !== "daily")
-    throw new Error("restore-test requires a daily backup artifact");
 
   // Recreate the target database.
   const admin = postgres(adminUrl.toString(), { max: 1 });
@@ -123,25 +176,42 @@ async function main() {
   await admin.end();
 
   // Apply migrations to the fresh database.
-  const migrate = spawnSync(
-    process.platform === "win32" ? "pnpm.cmd" : "pnpm",
-    ["exec", "drizzle-kit", "migrate"],
-    {
-      cwd: process.cwd(),
-      env: { ...process.env, DATABASE_URL: targetUrlRaw },
-      encoding: "utf8",
-      shell: process.platform === "win32",
-    },
-  );
-  if (migrate.status !== 0) {
-    throw new Error(
-      `migration of restore database failed: ${migrate.stderr || migrate.stdout}`,
-    );
-  }
+  await applyMigrationsToUrl(targetUrlRaw);
 
   const target = postgres(targetUrlRaw, { max: 1, connect_timeout: 15 });
   const startedAt = new Date();
-  const restoredCounts = await restoreParsedDump(target, parsed);
+  let manifest: DumpManifest;
+  let restoredCounts: Record<string, number>;
+  if (encryptedStream) {
+    const restored = await restoreEncryptedStream({
+      encrypted: encryptedStream,
+      key,
+      targetSql: target,
+      truncateTarget: true,
+    });
+    manifest = restored.manifest;
+    restoredCounts = restored.restoredCounts;
+  } else {
+    const encrypted = encryptedBuffer!;
+    const gzipped = decryptBackup(encrypted, key);
+    // Checkpoints are manifests only; the restore drill needs a daily dump.
+    let parsed: ReturnType<typeof parseDump>;
+    try {
+      parsed = parseDump(gzipped);
+    } catch (error) {
+      const text = gzipped.toString("utf8");
+      throw new Error(
+        `artifact is not a daily dump (${error instanceof Error ? error.message : "parse error"}). ` +
+          (text.includes('"checkpoint"')
+            ? "This is a checkpoint manifest; pass a daily backup."
+            : ""),
+      );
+    }
+    manifest = parsed.manifest;
+    if (manifest.kind !== "daily")
+      throw new Error("restore-test requires a daily backup artifact");
+    restoredCounts = await restoreParsedDump(target, parsed);
+  }
   const verification = await verifyRestoredCounts(target, manifest);
   // Counts alone can pass with corrupted content: verify critical-table
   // checksums and schema compatibility against the manifest as well.

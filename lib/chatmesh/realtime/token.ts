@@ -1,4 +1,10 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  createHmac,
+  createPrivateKey,
+  randomBytes,
+  sign as cryptoSign,
+  timingSafeEqual,
+} from "node:crypto";
 
 /**
  * Server-side token helpers.
@@ -66,6 +72,8 @@ export type WsTokenPayload = {
   aud?: string;
   sid?: string;
   jti?: string;
+  /** Server allocation id bound to the quota reservation (B54). */
+  aid?: string;
 };
 
 function wsSecret(): string {
@@ -99,6 +107,7 @@ export function signWsToken(input: {
   now?: number;
   audience?: string;
   sessionId?: string;
+  allocationId?: string;
 }): string {
   const nowMs = input.now ?? Date.now();
   const payload: WsTokenPayload = {
@@ -110,6 +119,7 @@ export function signWsToken(input: {
   };
   if (input.audience) payload.aud = input.audience;
   if (input.sessionId) payload.sid = input.sessionId;
+  if (input.allocationId) payload.aid = input.allocationId;
   const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
   const signature = createHmac("sha256", wsSecret()).update(body).digest("hex");
   return `${body}.${signature}`;
@@ -163,29 +173,64 @@ export function signJwtHs256(payload: Record<string, unknown>, secret: string): 
 }
 
 /**
+ * ES256 JWT (Supabase asymmetric signing key / third-party JWT mechanism).
+ * The private JWK stays in the server environment; Supabase verifies tokens
+ * through the project's signing keys or a registered JWKS endpoint.
+ */
+export function signJwtEs256(
+  payload: Record<string, unknown>,
+  privateJwk: string | Record<string, unknown>,
+  kid?: string,
+): string {
+  const header: Record<string, unknown> = { alg: "ES256", typ: "JWT" };
+  if (kid) header.kid = kid;
+  const headerB64 = Buffer.from(JSON.stringify(header)).toString("base64url");
+  const bodyB64 = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const key = createPrivateKey({
+    key: typeof privateJwk === "string" ? JSON.parse(privateJwk) : privateJwk,
+    format: "jwk",
+  });
+  const signature = cryptoSign("sha256", Buffer.from(`${headerB64}.${bodyB64}`), {
+    key,
+    dsaEncoding: "ieee-p1363",
+  }).toString("base64url");
+  return `${headerB64}.${bodyB64}.${signature}`;
+}
+
+/**
  * Mints a short-lived Supabase Realtime JWT restricted to the user's exact
- * channel list. Returns null when no signing secret is configured; callers
- * must never fall back to public broadcast channels.
+ * channel list. Prefers the modern ES256 asymmetric signing key when a
+ * private JWK is configured (kid required for JWKS verification); falls back
+ * to the legacy HS256 secret only when explicitly configured. Never falls back
+ * to public broadcast channels.
  */
 export function buildSupabaseRealtimeJwt(input: {
   userId: string;
   channels: string[];
-  secret: string;
+  secret?: string;
+  privateJwk?: string | Record<string, unknown>;
+  kid?: string;
+  issuer?: string;
   ttlSeconds?: number;
   now?: number;
+  allocationId?: string;
 }): string {
   const nowSec = Math.floor((input.now ?? Date.now()) / 1000);
-  return signJwtHs256(
-    {
-      sub: input.userId,
-      role: "authenticated",
-      aud: "authenticated",
-      iat: nowSec,
-      exp: nowSec + (input.ttlSeconds ?? 600),
-      chatmesh_channels: input.channels,
-    },
-    input.secret,
-  );
+  const claims: Record<string, unknown> = {
+    sub: input.userId,
+    role: "authenticated",
+    aud: "authenticated",
+    iat: nowSec,
+    exp: nowSec + (input.ttlSeconds ?? 600),
+    chatmesh_channels: input.channels,
+  };
+  if (input.issuer) claims.iss = input.issuer;
+  if (input.allocationId) claims.chatmesh_allocation = input.allocationId;
+  if (input.privateJwk) {
+    return signJwtEs256(claims, input.privateJwk, input.kid);
+  }
+  if (input.secret) return signJwtHs256(claims, input.secret);
+  throw new Error("SUPABASE_SIGNING_NOT_CONFIGURED");
 }
 
 export function decodeJwtPayload(token: string): Record<string, unknown> | null {

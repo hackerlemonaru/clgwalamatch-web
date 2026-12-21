@@ -18,11 +18,7 @@ import { loadChatmeshEnv } from "./env";
 
 loadChatmeshEnv();
 
-import {
-  backupEncryptionKey,
-  encryptBackup,
-  sha256Hex,
-} from "@/lib/chatmesh/backup/crypto";
+import { backupEncryptionKey, encryptBackup } from "@/lib/chatmesh/backup/crypto";
 import {
   backupDateFromKey,
   selectCheckpointDeletions,
@@ -32,9 +28,8 @@ import {
   LocalDirTarget,
   R2Target,
   buildCheckpointManifest,
-  buildDailyDump,
   r2ConfigFromEnv,
-  sha256,
+  streamDailyBackup,
   type BackupTarget,
   type DumpManifest,
 } from "./backup-lib";
@@ -138,29 +133,34 @@ async function main() {
 
   try {
     let manifest: DumpManifest;
-    let plainSize: number;
     if (kind === "daily") {
-      const dump = await buildDailyDump(sql, startedAt);
-      manifest = dump.manifest;
-      plainSize = dump.gzipped.byteLength;
-      const encrypted = encryptBackup(dump.gzipped, key);
-      const gzipHash = sha256Hex(dump.gzipped);
-      await target.put(objectKey, encrypted, "application/octet-stream");
+      // True streaming pipeline: dump -> gzip -> chunked AES-256-GCM -> target.
+      // Memory is bounded by one chunk (64 KiB ciphertext / 500-row dump chunk).
+      const streamed = await streamDailyBackup({
+        sql,
+        target,
+        objectKey,
+        key,
+        createdAt: startedAt,
+      });
+      manifest = streamed.manifest;
+      const gzipHash = streamed.gzipSha256;
       manifest = {
         ...manifest,
         watermarks: { ...(manifest.watermarks ?? {}), gzipSha256: gzipHash },
       };
-      if (encrypted.byteLength < 32) throw new Error("encrypted artifact is empty");
+      if (streamed.encryptedBytes < 20) throw new Error("encrypted artifact is empty");
       const verification = {
-        encryptedSha256: sha256(encrypted),
+        encryptedSha256: streamed.encryptedSha256,
         gzipSha256: gzipHash,
         schemaVersion: manifest.schemaVersion ?? null,
         checksumTables: Object.keys(manifest.checksums).length,
-        encryption: "AES-256-GCM",
+        encryption: "AES-256-GCM-chunked-v2",
+        streaming: true,
       };
       await sql`
         update backup_runs
-        set status = 'ok', finished_at = now(), size_bytes = ${encrypted.byteLength},
+        set status = 'ok', finished_at = now(), size_bytes = ${streamed.encryptedBytes},
             manifest = ${sql.json(manifest as unknown as postgres.JSONValue)},
             verification = ${sql.json(verification as unknown as postgres.JSONValue)},
             recoverable = true
@@ -168,7 +168,7 @@ async function main() {
       `;
       console.log(
         `${kind} ok: ${manifest.totalRows} rows, ${manifest.tables.length} tables, ` +
-          `${encrypted.byteLength} bytes encrypted (gzip ${plainSize}), ${target.describe(objectKey)}`,
+          `${streamed.encryptedBytes} bytes encrypted (streaming chunked), ${target.describe(objectKey)}`,
       );
     } else {
       manifest = await buildCheckpointManifest(sql, startedAt);

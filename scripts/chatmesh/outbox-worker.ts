@@ -14,6 +14,7 @@
  * Env:
  *   OUTBOX_POLL_MS        base delay (default 2000)
  *   OUTBOX_MAX_IDLE_MS    max idle backoff (default 30000)
+ *   OUTBOX_IDLE_EXIT_MS   clean exit after idle since last work (default 300000; 0 disables for local Postgres)
  *   NOVA_STATUS_PATH      default /run/nova-memory/status.json
  */
 import { existsSync, readFileSync } from "node:fs";
@@ -47,6 +48,11 @@ const MAX_IDLE_MS = Math.max(
   POLL_MS,
   Number(process.env.OUTBOX_MAX_IDLE_MS ?? 30_000) || 30_000,
 );
+// B55: a 30s idle poll still wakes a cloud database 2,880 times/day and blocks
+// Neon autosuspend. After this idle window the worker exits cleanly (code 0)
+// so an external scheduler can re-invoke `--once` only when work exists.
+// Set OUTBOX_IDLE_EXIT_MS=0 for always-on local/laptop Postgres.
+const IDLE_EXIT_MS = Math.max(0, Number(process.env.OUTBOX_IDLE_EXIT_MS ?? 300_000) || 0);
 
 let stopping = false;
 process.on("SIGTERM", () => {
@@ -68,6 +74,7 @@ async function main() {
   let lastDeferredLog = 0;
   let idleDelay = POLL_MS;
   let idleCycles = 0;
+  let lastWorkAt = Date.now();
   while (!stopping) {
     const started = Date.now();
     const nova = deferForNova();
@@ -85,6 +92,7 @@ async function main() {
       if (result.claimed > 0) {
         idleDelay = POLL_MS;
         idleCycles = 0;
+        lastWorkAt = Date.now();
         console.log(
           `outbox dispatched: claimed=${result.claimed} published=${result.published} ` +
             `failed=${result.failed} deliveries=${result.deliveries} ` +
@@ -99,9 +107,24 @@ async function main() {
         idleCycles += 1;
         idleDelay = Math.min(MAX_IDLE_MS, Math.max(POLL_MS, idleDelay * 2));
         if (ONCE) return;
+        if (IDLE_EXIT_MS > 0 && Date.now() - lastWorkAt >= IDLE_EXIT_MS) {
+          console.log(
+            `outbox-worker idle exit after ${Date.now() - lastWorkAt}ms without work (idleExit=${IDLE_EXIT_MS}ms)`,
+          );
+          return;
+        }
         // Add +-10% jitter so multiple workers do not poll in lockstep.
         const jitter = 0.9 + Math.random() * 0.2;
-        await sleep(Math.max(0, Math.round(idleDelay * jitter) - (Date.now() - started)));
+        const sleepMs = Math.max(
+          0,
+          Math.round(idleDelay * jitter) - (Date.now() - started),
+        );
+        // Never sleep past the idle-exit deadline.
+        const boundedSleep =
+          IDLE_EXIT_MS > 0
+            ? Math.min(sleepMs, Math.max(0, lastWorkAt + IDLE_EXIT_MS - Date.now()))
+            : sleepMs;
+        await sleep(boundedSleep);
       }
       if (idleCycles > 0 && idleCycles % 20 === 0) {
         console.log(`outbox-worker idle: cycles=${idleCycles} delay=${idleDelay}ms`);

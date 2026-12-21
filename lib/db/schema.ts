@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import {
   bigint,
+  bigserial,
   boolean,
   check,
   date,
@@ -458,11 +459,16 @@ export const outboxDeliveries = pgTable(
     attempts: integer("attempts").notNull().default(0),
     lastError: text("last_error"),
     deliveredAt: timestamp("delivered_at", { withTimezone: true }),
+    /** Destination-level claim token (the claiming worker's lease token). */
+    claimedBy: uuid("claimed_by"),
+    claimedUntil: timestamp("claimed_until", { withTimezone: true }),
+    idempotencyKey: text("idempotency_key"),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
     uniqueIndex("outbox_deliveries_outbox_target_unique").on(t.outboxId, t.target),
     index("outbox_deliveries_outbox_status_idx").on(t.outboxId, t.status),
+    index("outbox_deliveries_claim_idx").on(t.outboxId, t.status, t.claimedUntil),
     check(
       "outbox_deliveries_status_check",
       sql`${t.status} in ('pending','delivered','failed')`,
@@ -484,6 +490,8 @@ export const realtimeSessions = pgTable(
     }),
     providerKind: text("provider_kind").notNull(),
     connectionId: text("connection_id").notNull(),
+    /** Server-generated allocation id that this lease is bound to. */
+    allocationId: text("allocation_id"),
     channels: jsonb("channels")
       .$type<string[]>()
       .notNull()
@@ -492,12 +500,18 @@ export const realtimeSessions = pgTable(
     state: text("state").notNull().default("active"),
     connectedAt: timestamp("connected_at", { withTimezone: true }).notNull().defaultNow(),
     lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().defaultNow(),
+    confirmedAt: timestamp("confirmed_at", { withTimezone: true }),
+    attachCount: integer("attach_count").notNull().default(0),
+    lastRenewedAt: timestamp("last_renewed_at", { withTimezone: true }),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
     revokedAt: timestamp("revoked_at", { withTimezone: true }),
     endedAt: timestamp("ended_at", { withTimezone: true }),
   },
   (t) => [
     uniqueIndex("realtime_sessions_connection_unique").on(t.connectionId),
+    uniqueIndex("realtime_sessions_allocation_unique")
+      .on(t.allocationId)
+      .where(sql`${t.allocationId} is not null`),
     index("realtime_sessions_user_state_idx").on(t.userId, t.state),
     index("realtime_sessions_provider_state_idx").on(t.providerNodeId, t.state),
     index("realtime_sessions_expiry_idx").on(t.expiresAt),
@@ -1227,10 +1241,17 @@ export const budgetReservations = pgTable(
     dimension: text("dimension").notNull(),
     amount: doublePrecision("amount").notNull(),
     workload: text("workload").notNull(),
+    /** Correlation id (e.g. realtime allocation id) for release on end. */
+    ref: text("ref"),
+    releasedAt: timestamp("released_at", { withTimezone: true }),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index("budget_reservations_node_expiry_idx").on(t.nodeId, t.expiresAt)],
+  (t) => [
+    index("budget_reservations_node_expiry_idx").on(t.nodeId, t.expiresAt),
+    index("budget_reservations_active_idx").on(t.nodeId, t.dimension, t.expiresAt),
+    index("budget_reservations_ref_idx").on(t.ref),
+  ],
 );
 
 /**
@@ -1365,6 +1386,99 @@ export const databasePlacements = pgTable(
       sql`${t.migrationState} in ('steady','planning','copying','syncing','verifying','fencing','cutover','rollback')`,
     ),
   ],
+);
+
+/** Durable ownership-transfer state for DatabaseMesh. */
+export const partitionTransfers = pgTable(
+  "partition_transfers",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    partitionKey: text("partition_key").notNull(),
+    fromNodeId: text("from_node_id").notNull(),
+    toNodeId: text("to_node_id").notNull(),
+    fromEpoch: bigint("from_epoch", { mode: "number" }).notNull(),
+    toEpoch: bigint("to_epoch", { mode: "number" }).notNull(),
+    state: text("state").notNull().default("preparing"),
+    failedStep: text("failed_step"),
+    details: jsonb("details")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
+    cutoverAt: timestamp("cutover_at", { withTimezone: true }),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+    lastError: text("last_error"),
+  },
+  (t) => [
+    index("partition_transfers_partition_idx").on(
+      t.partitionKey,
+      sql`${t.startedAt} desc`,
+    ),
+  ],
+);
+
+/** Derived cross-partition inbox projection (not authoritative). */
+export const inboxProjections = pgTable(
+  "inbox_projections",
+  {
+    userId: text("user_id").notNull(),
+    matchId: uuid("match_id").notNull(),
+    partitionKey: text("partition_key").notNull(),
+    payload: jsonb("payload")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    lastActivityAt: timestamp("last_activity_at", { withTimezone: true }).notNull(),
+    rebuiltAt: timestamp("rebuilt_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.matchId] }),
+    index("inbox_projections_user_activity_idx").on(
+      t.userId,
+      sql`${t.lastActivityAt} desc`,
+    ),
+  ],
+);
+
+/** Signed, epoch-fenced control-plane operation log. */
+export const controlPlaneOperations = pgTable(
+  "control_plane_operations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    idempotencyKey: text("idempotency_key").notNull(),
+    controllerId: text("controller_id").notNull(),
+    epoch: bigint("epoch", { mode: "number" }).notNull(),
+    opType: text("op_type").notNull(),
+    payload: jsonb("payload")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    status: text("status").notNull().default("applied"),
+    result: jsonb("result")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    appliedAt: timestamp("applied_at", { withTimezone: true }),
+  },
+  (t) => [uniqueIndex("control_plane_operations_key_unique").on(t.idempotencyKey)],
+);
+
+/** Feature-tagged DB activity samples for compute wake-up accounting. */
+export const dbActivitySamples = pgTable(
+  "db_activity_samples",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    instanceId: text("instance_id").notNull(),
+    feature: text("feature").notNull(),
+    queries: integer("queries").notNull().default(1),
+    capturedAt: timestamp("captured_at", { withTimezone: true }).notNull().defaultNow(),
+    metadata: jsonb("metadata")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+  },
+  (t) => [index("db_activity_samples_time_idx").on(sql`${t.capturedAt} desc`)],
 );
 
 export type User = typeof users.$inferSelect;

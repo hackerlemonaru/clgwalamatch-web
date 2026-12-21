@@ -9,7 +9,6 @@ import {
 } from "@/lib/chatmesh/quota/engine";
 import { latestQuotaAssessments } from "@/lib/chatmesh/registry";
 import { channelsFor } from "./channels";
-import { signWsToken } from "./token";
 import type { RealtimeClientConfig, RealtimeClientProvider } from "./client-types";
 
 /**
@@ -44,55 +43,21 @@ function tokenAuthUrl(providerParam: string, conversationId?: string | null): st
   return `/api/chatmesh/realtime/token?${query.toString()}`;
 }
 
-function envFallbackProviders(
-  userId: string,
-  channels: string[],
-  conversationId?: string | null,
-  _sessionId?: string | null,
-): RealtimeClientProvider[] {
-  const providers: RealtimeClientProvider[] = [];
-  const ablyKeys = [
-    { name: "env-1", key: process.env.CHAT_ABLY_API_KEY, ref: "CHAT_ABLY_API_KEY" },
-    { name: "env-2", key: process.env.CHAT_ABLY_API_KEY_2, ref: "CHAT_ABLY_API_KEY_2" },
-  ].filter((entry): entry is { name: string; key: string; ref: string } =>
-    Boolean(entry.key),
-  );
-  for (const entry of ablyKeys) {
-    const appId = entry.key.split(".")[0]?.split(":")[0] ?? "";
-    if (!appId) continue;
-    providers.push({
-      id: `env:ably:${appId}`,
-      adapter: "ably",
-      appId,
-      channels,
-      clientId: `user:${userId}`,
-      authUrl: tokenAuthUrl(`env:ably:${appId}`, conversationId),
-    });
-  }
-  const supabaseUrl = process.env.CHAT_SUPABASE_URL;
-  const supabaseAnon =
-    process.env.CHAT_SUPABASE_ANON_KEY ?? process.env.CHAT_SUPABASE_PUBLISHABLE_KEY;
-  const supabaseJwtSecret = process.env.CHAT_SUPABASE_JWT_SECRET;
-  if (supabaseUrl && supabaseAnon && supabaseJwtSecret) {
-    providers.push({
-      id: "env:supabase",
-      adapter: "supabase",
-      url: supabaseUrl,
-      anonKey: supabaseAnon,
-      channels,
-      private: true,
-      tokenUrl: tokenAuthUrl("env:supabase", conversationId),
-    });
-  }
-  return providers;
-}
-
+/**
+ * Supabase private realtime needs a signing mechanism: either the modern
+ * asymmetric private JWK (ES256, kid) or an explicitly configured legacy HS256
+ * secret. Without either, Supabase is excluded (never public broadcast).
+ */
 function supabaseRealtimeReady(nodeConfig: Record<string, unknown>): boolean {
-  const envRef =
+  const jwkEnv =
+    typeof nodeConfig.jwtPrivateJwkEnv === "string"
+      ? nodeConfig.jwtPrivateJwkEnv
+      : "CHAT_SUPABASE_JWT_PRIVATE_JWK";
+  const secretEnv =
     typeof nodeConfig.jwtSecretEnv === "string"
       ? nodeConfig.jwtSecretEnv
       : "CHAT_SUPABASE_JWT_SECRET";
-  return Boolean(process.env[envRef]);
+  return Boolean(process.env[jwkEnv] || process.env[secretEnv]);
 }
 
 /**
@@ -123,23 +88,10 @@ export async function buildRealtimeClientConfig(input: {
     const nodes = await db.select().from(providerNodes);
 
     if (nodes.length === 0) {
-      const providers = envFallbackProviders(
-        input.userId,
-        channels,
-        input.conversationId,
-        input.sessionId,
-      );
-      config =
-        providers.length > 0
-          ? {
-              enabled: true,
-              mode: "realtime",
-              providers,
-              scopeKey: `user:${input.userId}`,
-            }
-          : disabled;
-      cache().set(cacheKey, { value: config, expiresAt: Date.now() + CACHE_TTL_MS });
-      return config;
+      // B46: no unregistered env-only provider bypass. Until the registry has
+      // approved, verified nodes the client stays on durable cursor polling.
+      cache().set(cacheKey, { value: disabled, expiresAt: Date.now() + CACHE_TTL_MS });
+      return disabled;
     }
 
     const realtimeNodes = nodes.filter((node) => node.roles.includes("realtime"));
@@ -187,7 +139,7 @@ export async function buildRealtimeClientConfig(input: {
       if (!node.ownerApproved) continue;
       if (node.state !== "healthy" && node.state !== "warning") continue;
       // A node cannot serve unless it went through verification.
-      if (!node.verifiedAt && node.kind !== "cloudflare-do") continue;
+      if (!node.verifiedAt) continue;
       const assessments = await latestQuotaAssessments(db, node.id);
       const level = combineAdmission(assessments);
       if (level === "decline" || level === "drain" || level === "stop") continue;
@@ -293,25 +245,18 @@ export async function buildRealtimeClientConfig(input: {
         if (!endpoint) continue;
         const audience =
           (typeof node.config.audience === "string" && node.config.audience) || node.name;
-        try {
-          providers.push({
-            id: node.id,
-            adapter: "websocket",
-            url: endpoint,
-            token: signWsToken({
-              userId: input.userId,
-              channels,
-              ttlSeconds: 3600,
-              audience,
-              sessionId: input.sessionId ?? undefined,
-            }),
-            channels,
-            audience,
-            refreshUrl: tokenAuthUrl(node.id, input.conversationId),
-          });
-        } catch {
-          // token secret missing: skip
-        }
+        // B47: bootstrap never mints an un-reserved websocket token. The
+        // manager allocates a slot and fetches the scoped token from
+        // tokenAuthUrl before connecting.
+        providers.push({
+          id: node.id,
+          adapter: "websocket",
+          url: endpoint,
+          token: "",
+          channels,
+          audience,
+          refreshUrl: tokenAuthUrl(node.id, input.conversationId),
+        });
       }
     }
 

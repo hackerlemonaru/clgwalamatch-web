@@ -306,7 +306,6 @@ async function send(payload) {
 }
 
 let telemetrySequence = 0;
-let telemetrySequence = 0;
 let stopping = false;
 process.on("SIGTERM", () => {
   stopping = true;

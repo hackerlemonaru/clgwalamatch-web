@@ -1,11 +1,14 @@
 import { NextResponse } from "next/server";
-import { eq, sql } from "drizzle-orm";
 import { jsonError, readJson, requireChatUser } from "@/lib/chatmesh/http";
 import { getDb } from "@/lib/db";
-import { providerNodes } from "@/lib/db/schema";
 import { channelsFor } from "@/lib/chatmesh/realtime/channels";
-import { registerRealtimeSession } from "@/lib/chatmesh/realtime/session";
 import { isConversationMember } from "@/lib/chatmesh/realtime/select";
+import { verifyAssignmentGrant } from "@/lib/chatmesh/realtime/grant";
+import {
+  confirmRealtimeLease,
+  eligibleRealtimeNode,
+  releaseRealtimeAllocation,
+} from "@/lib/chatmesh/realtime/allocation";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -13,9 +16,11 @@ export const dynamic = "force-dynamic";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * Realtime session lease registry. The browser connection manager reports the
- * provider that actually serves it; dispatch uses these leases for
- * session-aware routing instead of fanning out to every provider.
+ * Realtime session lease registry.
+ *
+ * B52/B53/B54: only a server-issued signed grant + active quota reservation
+ * can activate a lease, the provider must still be approved, verified and
+ * eligible, and a connection id owned by another user is rejected.
  */
 export async function POST(request: Request) {
   const auth = await requireChatUser();
@@ -26,23 +31,9 @@ export async function POST(request: Request) {
   const providerId = typeof input.providerId === "string" ? input.providerId : "";
   const connectionId =
     typeof input.connectionId === "string" ? input.connectionId.slice(0, 100) : "";
-  if (!connectionId || connectionId.length < 4) return jsonError("VALIDATION_ERROR");
-
-  const db = getDb();
-  let providerNodeId: string | null = null;
-  let providerKind = "unknown";
-  if (UUID_RE.test(providerId)) {
-    const [node] = await db
-      .select({ id: providerNodes.id, kind: providerNodes.kind })
-      .from(providerNodes)
-      .where(eq(providerNodes.id, providerId))
-      .limit(1);
-    if (!node) return jsonError("NOT_FOUND");
-    providerNodeId = node.id;
-    providerKind = node.kind;
-  } else if (providerId.startsWith("env:")) {
-    providerNodeId = null;
-    providerKind = providerId.slice(4).split(":")[0] ?? "env";
+  const grantToken = typeof input.grant === "string" ? input.grant : "";
+  if (!UUID_RE.test(providerId) || !connectionId || !grantToken) {
+    return jsonError("VALIDATION_ERROR");
   }
 
   let conversationId: string | null = null;
@@ -53,18 +44,44 @@ export async function POST(request: Request) {
     }
     conversationId = input.conversationId;
   }
+
+  const db = getDb();
+  const eligible = await eligibleRealtimeNode(db, providerId);
+  if (!eligible.ok) return jsonError("NOT_FOUND");
+
+  const verified = verifyAssignmentGrant(grantToken, { expectedUserId: auth.userId });
+  if (!verified) return jsonError("NOT_FOUND");
   const channels = channelsFor({ userId: auth.userId, conversationId });
-  const row = await registerRealtimeSession(db, {
+  const result = await confirmRealtimeLease(db, {
     userId: auth.userId,
     sessionId: auth.sessionId,
-    providerNodeId,
-    providerKind,
+    providerId,
     connectionId,
+    grant: verified,
     channels,
-    ttlSeconds: 3600,
+    ttlSeconds: 900,
   });
+  if (!result.ok) {
+    const status =
+      result.code === "TOO_MANY_CONNECTIONS" ||
+      result.code === "CONNECTION_OWNERSHIP_CONFLICT"
+        ? 409
+        : 403;
+    return NextResponse.json(
+      { ok: false, code: result.code },
+      { status, headers: { "Cache-Control": "no-store" } },
+    );
+  }
   return NextResponse.json(
-    { ok: true, data: { id: row.id, channels, expiresAt: row.expiresAt } },
+    {
+      ok: true,
+      data: {
+        id: result.session.id,
+        connectionId: result.session.connectionId,
+        channels: result.session.channels,
+        expiresAt: result.session.expiresAt,
+      },
+    },
     { headers: { "Cache-Control": "no-store" } },
   );
 }
@@ -80,14 +97,12 @@ export async function DELETE(request: Request) {
       ? ((body as Record<string, unknown>).connectionId as string).slice(0, 100)
       : "";
   if (!connectionId) return jsonError("VALIDATION_ERROR");
-  const db = getDb();
-  // Only end a lease owned by this user (connection ids are also unguessable).
-  const rows = await db.execute(sql`
-    update realtime_sessions set state = 'closed', ended_at = now()
-    where connection_id = ${connectionId} and user_id = ${auth.userId} and state = 'active'
-  `);
+  const result = await releaseRealtimeAllocation(getDb(), {
+    userId: auth.userId,
+    connectionId,
+  });
   return NextResponse.json(
-    { ok: true, data: { closed: Array.isArray(rows) ? rows.length : 0 } },
+    { ok: true, data: { closed: result.released ? 1 : 0 } },
     { headers: { "Cache-Control": "no-store" } },
   );
 }

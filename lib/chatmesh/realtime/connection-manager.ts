@@ -566,6 +566,33 @@ type RefreshProviderResult = {
   changed: boolean;
 };
 
+type PendingAllocation = {
+  providerId: string;
+  allocationId: string;
+  connectionId: string;
+  grant: string;
+  expiresAt: number;
+};
+
+export type RealtimeManagerMetrics = {
+  allocationRequests: number;
+  tokenRequests: number;
+  tokenRequestsDeduped: number;
+  attaches: number;
+  detaches: number;
+  attachFailures: number;
+};
+
+const globalForRealtimeFlight = globalThis as unknown as {
+  __cwmRealtimeTokenFlight?: Map<string, Promise<RefreshProviderResult>>;
+};
+function tokenFlight(): Map<string, Promise<RefreshProviderResult>> {
+  if (!globalForRealtimeFlight.__cwmRealtimeTokenFlight) {
+    globalForRealtimeFlight.__cwmRealtimeTokenFlight = new Map();
+  }
+  return globalForRealtimeFlight.__cwmRealtimeTokenFlight;
+}
+
 export class RealtimeConnectionManager {
   private readonly connect: Connector;
   private readonly now: () => number;
@@ -611,6 +638,15 @@ export class RealtimeConnectionManager {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private healthTimer: ReturnType<typeof setInterval> | null = null;
   private destroyed = false;
+  private pendingAllocation: PendingAllocation | null = null;
+  private readonly metrics: RealtimeManagerMetrics = {
+    allocationRequests: 0,
+    tokenRequests: 0,
+    tokenRequestsDeduped: 0,
+    attaches: 0,
+    detaches: 0,
+    attachFailures: 0,
+  };
 
   // Tab coordination (BroadcastChannel leader election).
   private bc: BroadcastChannelLike | null = null;
@@ -656,6 +692,11 @@ export class RealtimeConnectionManager {
 
   getState(): RealtimeStatus {
     return this.state;
+  }
+
+  /** Attach/detach and token-amplification counters (Task 3 / B62). */
+  getMetrics(): RealtimeManagerMetrics {
+    return { ...this.metrics };
   }
 
   onStateChange(listener: (state: RealtimeStatus) => void): () => void {
@@ -1010,7 +1051,13 @@ export class RealtimeConnectionManager {
         if (!this.isLeader && this.tabsEnabled) return;
         const index = (this.providerIndex + offset) % count;
         const provider = config.providers[index]!;
-        if (provider.adapter === "websocket" && this.isTokenExpired(provider.token)) {
+        // B47/B54: a websocket provider never bootstraps or reconnects with an
+        // unallocated or expired token. Allocation reserves quota first and
+        // returns a signed grant bound to the user/session/connection.
+        if (
+          provider.adapter === "websocket" &&
+          (provider.token === "" || this.isTokenExpired(provider.token))
+        ) {
           const refreshed = await this.refreshProviderToken(provider);
           if (refreshed.changed) {
             this.applyRefreshedProvider(index, refreshed.provider, provider);
@@ -1034,22 +1081,32 @@ export class RealtimeConnectionManager {
         );
         if (this.destroyed || this.subscribers.size === 0) {
           if ("handle" in result) result.handle.close();
+          if ("error" in result) this.releasePendingAllocation(provider.id);
           return;
         }
         if ("handle" in result) {
           this.connection = result.handle;
           this.connectionProviderId = provider.id;
-          this.connectionId = `rt-${this.random().toString(36).slice(2)}-${this.now().toString(36)}`;
+          const allocation =
+            this.pendingAllocation && this.pendingAllocation.providerId === provider.id
+              ? this.pendingAllocation
+              : null;
+          this.connectionId =
+            allocation?.connectionId ??
+            `rt-${this.random().toString(36).slice(2)}-${this.now().toString(36)}`;
           this.providerIndex = index;
           this.attempt = 0;
           this.authRefreshTried = false;
           this.authBlocked = false;
           this.setState("connected");
           this.startHealthLoop();
-          this.reportSession(provider, true);
+          this.reportSession(provider, true, allocation);
           return;
         }
         lastError = result.error;
+        // Connection establishment failed: release the reservation immediately
+        // instead of waiting for lease expiry (B47).
+        this.releasePendingAllocation(provider.id);
         // A failure on one provider must not stop the other eligible providers
         // from being tried (e.g. one account's credentials revoked).
         allAuth = allAuth && result.error === "auth";
@@ -1115,20 +1172,28 @@ export class RealtimeConnectionManager {
     provider: RealtimeClientProvider,
   ): Promise<RefreshProviderResult> {
     if (provider.adapter === "websocket" && provider.refreshUrl) {
+      const conversationId = providerConversationId(provider);
+      const key = `${this.scopeKey}:${provider.id}:${conversationId ?? ""}`;
+      const inflight = tokenFlight();
+      const existing = inflight.get(key);
+      if (existing) {
+        // Single-flight across managers and rapid refresh/reconnect calls.
+        this.metrics.tokenRequestsDeduped += 1;
+        const resolved = await existing;
+        return {
+          provider: resolved.provider.id === provider.id ? resolved.provider : provider,
+          changed:
+            resolved.changed &&
+            resolved.provider.adapter === "websocket" &&
+            resolved.provider.token !== provider.token,
+        };
+      }
+      const task = this.acquireProviderCredentials(provider, conversationId);
+      inflight.set(key, task);
       try {
-        const fetchImpl = this.fetchImpl;
-        if (!fetchImpl) return { provider, changed: false };
-        const res = await fetchImpl(provider.refreshUrl, {
-          cache: "no-store",
-          credentials: "same-origin",
-        });
-        if (!res.ok) return { provider, changed: false };
-        const body = (await res.json()) as { token?: string; data?: { token?: string } };
-        const token = body.token ?? body.data?.token;
-        if (!token || token === provider.token) return { provider, changed: false };
-        return { provider: { ...provider, token }, changed: true };
-      } catch {
-        return { provider, changed: false };
+        return await task;
+      } finally {
+        if (inflight.get(key) === task) inflight.delete(key);
       }
     }
     if (provider.adapter === "supabase") {
@@ -1137,6 +1202,125 @@ export class RealtimeConnectionManager {
     }
     // Ably SDK mints a fresh TokenRequest through authUrl on reconnect.
     return { provider, changed: false };
+  }
+
+  /**
+   * Allocates a server-side connection/channel reservation (atomic quota
+   * enforcement) and then mints the scoped provider token using the signed
+   * grant. Tokens are never fetched without an active allocation.
+   */
+  private async acquireProviderCredentials(
+    provider: Extract<RealtimeClientProvider, { adapter: "websocket" }>,
+    conversationId: string | null,
+  ): Promise<RefreshProviderResult> {
+    try {
+      const fetchImpl = this.fetchImpl;
+      const refreshUrl = provider.refreshUrl;
+      if (!fetchImpl || !refreshUrl) return { provider, changed: false };
+      const tokenEndpoint = new URL(refreshUrl, "http://localhost");
+      const allocateEndpoint = new URL(tokenEndpoint.toString());
+      allocateEndpoint.pathname = allocateEndpoint.pathname.replace(
+        /\/realtime\/token$/,
+        "/realtime/session/allocate",
+      );
+      allocateEndpoint.search = "";
+      this.metrics.allocationRequests += 1;
+      const allocRes = await fetchImpl(allocateEndpoint.toString(), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        credentials: "same-origin",
+        cache: "no-store",
+        body: JSON.stringify({
+          providerId: provider.id,
+          ...(conversationId ? { conversationId } : {}),
+        }),
+      });
+      if (!allocRes.ok) return { provider, changed: false };
+      const allocBody = (await allocRes.json()) as {
+        ok?: boolean;
+        data?: {
+          allocationId?: string;
+          connectionId?: string;
+          grant?: string;
+          channels?: string[];
+          expiresAt?: string;
+        };
+      };
+      const alloc = allocBody.data;
+      if (!allocBody.ok || !alloc?.allocationId || !alloc.connectionId || !alloc.grant) {
+        return { provider, changed: false };
+      }
+      const tokenUrl = new URL(refreshUrl, "http://localhost");
+      tokenUrl.searchParams.set("provider", provider.id);
+      tokenUrl.searchParams.set("allocation", alloc.allocationId);
+      tokenUrl.searchParams.set("grant", alloc.grant);
+      this.metrics.tokenRequests += 1;
+      const res = await fetchImpl(tokenUrl.toString(), {
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      if (!res.ok) {
+        await this.releaseAllocation(alloc.connectionId);
+        return { provider, changed: false };
+      }
+      const body = (await res.json()) as {
+        ok?: boolean;
+        token?: string;
+        expiresAt?: number;
+        channels?: string[];
+        data?: { token?: string };
+      };
+      const token = body.token ?? body.data?.token;
+      if (!token) {
+        await this.releaseAllocation(alloc.connectionId);
+        return { provider, changed: false };
+      }
+      const expiresAtMs =
+        typeof body.expiresAt === "number"
+          ? body.expiresAt
+          : Date.parse(alloc.expiresAt ?? "");
+      this.pendingAllocation = {
+        providerId: provider.id,
+        allocationId: alloc.allocationId,
+        connectionId: alloc.connectionId,
+        grant: alloc.grant,
+        expiresAt: Number.isFinite(expiresAtMs) ? expiresAtMs : this.now() + 600_000,
+      };
+      const channels =
+        Array.isArray(body.channels) && body.channels.length > 0
+          ? body.channels
+          : Array.isArray(alloc.channels) && alloc.channels.length > 0
+            ? alloc.channels
+            : provider.channels;
+      return {
+        provider: { ...provider, token, channels },
+        changed: token !== provider.token,
+      };
+    } catch {
+      return { provider, changed: false };
+    }
+  }
+
+  private async releaseAllocation(connectionId: string): Promise<void> {
+    if (!this.fetchImpl) return;
+    try {
+      await this.fetchImpl("/api/chatmesh/realtime/session", {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        credentials: "same-origin",
+        keepalive: true,
+        body: JSON.stringify({ connectionId }),
+      });
+    } catch {
+      // release failure is recovered by lease expiry
+    }
+  }
+
+  private releasePendingAllocation(providerId: string): void {
+    const pending = this.pendingAllocation;
+    if (!pending || pending.providerId !== providerId) return;
+    this.pendingAllocation = null;
+    void this.releaseAllocation(pending.connectionId);
   }
 
   private applyRefreshedProvider(
@@ -1319,14 +1503,24 @@ export class RealtimeConnectionManager {
     }
     this.connectionProviderId = null;
     this.connectionId = null;
+    const pending = this.pendingAllocation;
+    this.pendingAllocation = null;
+    if (pending && !this.connection) {
+      void this.releaseAllocation(pending.connectionId);
+    }
   }
 
   /* ----------------------------- reporting ----------------------------- */
 
-  private reportSession(provider: RealtimeClientProvider, active: boolean): void {
+  private reportSession(
+    provider: RealtimeClientProvider,
+    active: boolean,
+    allocation: PendingAllocation | null,
+  ): void {
     if (!this.fetchImpl || !this.connectionId) return;
     if (provider.id.startsWith("env:")) return;
     const conversationId = providerConversationId(provider);
+    this.metrics.attaches += 1;
     try {
       const promise = this.fetchImpl("/api/chatmesh/realtime/session", {
         method: active ? "POST" : "DELETE",
@@ -1337,16 +1531,26 @@ export class RealtimeConnectionManager {
           providerId: provider.id,
           connectionId: this.connectionId,
           conversationId: conversationId ?? undefined,
+          ...(allocation
+            ? { grant: allocation.grant, allocationId: allocation.allocationId }
+            : {}),
         }),
       });
-      void promise.catch(() => undefined);
+      void promise
+        .then((res) => {
+          if (!res.ok) this.metrics.attachFailures += 1;
+        })
+        .catch(() => {
+          this.metrics.attachFailures += 1;
+        });
     } catch {
-      // session registration is advisory; routing falls back safely
+      this.metrics.attachFailures += 1;
     }
   }
 
   private reportSessionEnd(providerId: string | null): void {
     if (!this.fetchImpl || !this.connectionId || !providerId) return;
+    this.metrics.detaches += 1;
     try {
       void this.fetchImpl("/api/chatmesh/realtime/session", {
         method: "DELETE",

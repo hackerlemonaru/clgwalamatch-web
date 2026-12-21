@@ -23,8 +23,9 @@
  *   CHAT_REALTIME_TOKEN_SECRET    same value as the app server
  *   CHATMESH_LAPTOP_NODE_SECRET   same value as the app server (publish auth)
  *   GATEWAY_AUDIENCE              expected token audience (default laptop-ws-gateway)
- *   GATEWAY_VALIDATE_URL          optional app validate endpoint
- *   GATEWAY_VALIDATE_INTERVAL_MS  default 60000
+ *   GATEWAY_VALIDATE_URL          optional app validate endpoint (batched)
+ *   GATEWAY_VALIDATE_INTERVAL_MS  default 60000 (batched; max 100 tokens/request)
+ *   GATEWAY_NODE_NAME             registry node name sent as x-chatmesh-node
  */
 import http from "node:http";
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -71,6 +72,7 @@ const VALIDATE_INTERVAL_MS = Math.max(
   1000,
   Number(process.env.GATEWAY_VALIDATE_INTERVAL_MS ?? 60_000) || 60_000,
 );
+const NODE_NAME = (process.env.GATEWAY_NODE_NAME ?? AUDIENCE).trim();
 const TOKEN_SECRET = process.env.CHAT_REALTIME_TOKEN_SECRET ?? "";
 const NODE_SECRET = process.env.CHATMESH_LAPTOP_NODE_SECRET ?? "";
 const startedAt = Date.now();
@@ -86,7 +88,36 @@ const stats = {
   slowConsumers: 0,
   pongTimeouts: 0,
   backpressureDrops: 0,
+  publishDuplicates: 0,
+  connectionsAccepted: 0,
+  connectionsClosed: 0,
+  validateRequests: 0,
+  validateTokens: 0,
+  validateBatches: 0,
+  validateFailures: 0,
 };
+// Bounded publish dedupe window for gateway restarts/retries (at-least-once
+// outbox delivery; provider-supported idempotency).
+const PUBLISH_DEDUPE_MAX = 5000;
+const PUBLISH_DEDUPE_TTL_MS = 10 * 60_000;
+const publishDedupe = new Map();
+function seenPublish(key, now = Date.now()) {
+  if (!key) return false;
+  const existing = publishDedupe.get(key);
+  if (existing && existing > now) return true;
+  publishDedupe.set(key, now + PUBLISH_DEDUPE_TTL_MS);
+  if (publishDedupe.size > PUBLISH_DEDUPE_MAX) {
+    for (const [entry, expiry] of publishDedupe) {
+      if (expiry <= now) publishDedupe.delete(entry);
+    }
+    while (publishDedupe.size > PUBLISH_DEDUPE_MAX) {
+      const oldest = publishDedupe.keys().next().value;
+      if (oldest === undefined) break;
+      publishDedupe.delete(oldest);
+    }
+  }
+  return false;
+}
 
 if (!TOKEN_SECRET || !NODE_SECRET) {
   console.error("laptop-gateway: CHAT_REALTIME_TOKEN_SECRET and CHATMESH_LAPTOP_NODE_SECRET are required");
@@ -175,15 +206,8 @@ const server = http.createServer(async (req, res) => {
       pending: pendingByIp.size,
       maxConnections: MAX_CONNECTIONS,
       audience: AUDIENCE,
-      publishes: stats.publishes,
-      delivered: stats.delivered,
-      rejected: stats.rejected,
-      authFailures: stats.authFailures,
-      expiredClosed: stats.expiredClosed,
-      revokedClosed: stats.revokedClosed,
-      audienceFailures: stats.audienceFailures,
-      slowConsumers: stats.slowConsumers,
-      pongTimeouts: stats.pongTimeouts,
+      nodeName: NODE_NAME,
+      ...stats,
       uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
       memoryRssMiB: Math.round(memory.rss / 1048576),
     });
@@ -208,6 +232,16 @@ const server = http.createServer(async (req, res) => {
       event.length > 64
     ) {
       return json(res, 400, { ok: false, code: "BAD_REQUEST" });
+    }
+    const idempotencyKey =
+      typeof body.idempotencyKey === "string" && body.idempotencyKey
+        ? body.idempotencyKey
+        : payload && typeof payload === "object" && typeof payload.idempotencyKey === "string"
+          ? payload.idempotencyKey
+          : null;
+    if (seenPublish(idempotencyKey)) {
+      stats.publishDuplicates += 1;
+      return json(res, 202, { ok: true, duplicate: true, delivered: 0 });
     }
     stats.publishes += 1;
     let delivered = 0;
@@ -241,26 +275,69 @@ const server = http.createServer(async (req, res) => {
 
 const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 16 * 1024 });
 
-async function validateSession(client) {
-  if (!VALIDATE_URL) return true;
-  try {
-    const res = await fetch(VALIDATE_URL, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${NODE_SECRET}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ token: client.token, audience: AUDIENCE }),
-      signal: AbortSignal.timeout(4000),
-    });
-    if (!res.ok) return true; // API outage: token expiry still bounds the socket
-    const body = await res.json().catch(() => null);
-    if (body && body.ok === true && body.active === false) return false;
-    return true;
-  } catch {
-    // Network failure must not drop valid sockets; expiry/revocation retries later.
-    return true;
+/**
+ * B62: one batched validation call covers up to 100 live sockets instead of
+ * one request per socket per interval (500 sockets every minute used to make
+ * 720,000 requests/day; batching makes it ~7,200/day). On API failure, open
+ * sockets remain governed by token expiry and are re-checked on the next tick.
+ */
+async function validateBatch() {
+  if (!VALIDATE_URL) return;
+  const live = [...clients].filter((client) => client.ws.readyState === 1);
+  if (live.length === 0) return;
+  const tokens = [...new Set(live.map((client) => client.token))];
+  for (let offset = 0; offset < tokens.length; offset += 100) {
+    const chunk = tokens.slice(offset, offset + 100);
+    stats.validateRequests += 1;
+    stats.validateTokens += chunk.length;
+    try {
+      const res = await fetch(VALIDATE_URL, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${NODE_SECRET}`,
+          "x-chatmesh-node": NODE_NAME,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ tokens: chunk, audience: AUDIENCE }),
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!res.ok) {
+        stats.validateFailures += 1;
+        continue;
+      }
+      const body = await res.json().catch(() => null);
+      if (!body || body.ok !== true || !Array.isArray(body.results)) {
+        stats.validateFailures += 1;
+        continue;
+      }
+      stats.validateBatches += 1;
+      const inactive = new Set();
+      for (let i = 0; i < chunk.length; i += 1) {
+        if (body.results[i] && body.results[i].active === false) inactive.add(chunk[i]);
+      }
+      if (inactive.size === 0) continue;
+      for (const client of live) {
+        if (!inactive.has(client.token)) continue;
+        stats.revokedClosed += 1;
+        try {
+          client.ws.close(4003, "session revoked");
+        } catch {
+          // ignore
+        }
+        clients.delete(client);
+      }
+    } catch {
+      // Network failure must not drop valid sockets; expiry/retries bound it.
+      stats.validateFailures += 1;
+    }
   }
+}
+
+if (VALIDATE_URL) {
+  const validateLoop = setInterval(() => {
+    void validateBatch();
+  }, VALIDATE_INTERVAL_MS);
+  validateLoop.unref?.();
 }
 
 wss.on("connection", (ws, req) => {
@@ -281,7 +358,6 @@ wss.on("connection", (ws, req) => {
   /** @type {object | null} */
   let client = null;
   let expiryTimer = null;
-  let validateTimer = null;
   let closed = false;
   let pendingHeld = true;
 
@@ -298,9 +374,11 @@ wss.on("connection", (ws, req) => {
     closed = true;
     clearTimeout(authTimer);
     if (expiryTimer) clearTimeout(expiryTimer);
-    if (validateTimer) clearInterval(validateTimer);
     releasePending();
-    if (client) clients.delete(client);
+    if (client) {
+      clients.delete(client);
+      stats.connectionsClosed += 1;
+    }
   };
 
   const authTimer = setTimeout(() => {
@@ -353,6 +431,7 @@ wss.on("connection", (ws, req) => {
         lastPong: Date.now(),
       };
       clients.add(client);
+      stats.connectionsAccepted += 1;
 
       // Enforce token expiry while the socket is open (regression: short-lived
       // authenticated sockets used to stay connected after token expiry).
@@ -368,31 +447,8 @@ wss.on("connection", (ws, req) => {
       }, Math.max(0, Math.min(remaining, 2_147_000_000)));
       expiryTimer.unref?.();
 
-      if (VALIDATE_URL) {
-        const initial = await validateSession(client);
-        if (!initial) {
-          stats.revokedClosed += 1;
-          ws.close(4003, "session revoked");
-          clients.delete(client);
-          return;
-        }
-        validateTimer = setInterval(async () => {
-          if (!client || ws.readyState !== 1) return;
-          if (Date.now() >= client.expiresAt) return; // expiry timer closes it
-          const ok = await validateSession(client);
-          if (!ok) {
-            stats.revokedClosed += 1;
-            try {
-              ws.close(4003, "session revoked");
-            } catch {
-              // ignore
-            }
-            clients.delete(client);
-          }
-        }, VALIDATE_INTERVAL_MS);
-        validateTimer.unref?.();
-      }
-
+      // Session/revocation checks are performed by the shared validateBatch()
+      // loop, not one request per socket.
       ws.send(JSON.stringify({ type: "auth.ok", channels: [...subs], expiresAt: client.expiresAt }));
       return;
     }

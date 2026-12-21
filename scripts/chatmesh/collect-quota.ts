@@ -291,7 +291,6 @@ async function main() {
     );
   }
   console.log(`recorded ${total} quota samples`);
-  process.exit(0);
 }
 
 withDbFeature("quota_collection", main)

@@ -527,7 +527,7 @@ export async function getProfilePulse(userId: string): Promise<ProfilePulse> {
   const [counts] = await db
     .select({
       total: sql<number>`count(*)::int`,
-      fresh: sql<number>`count(*) filter (where ${matches.createdAt} >= ${new Date(weekStart)})::int`,
+      fresh: sql<number>`count(*) filter (where ${matches.createdAt} >= ${new Date(weekStart).toISOString()})::int`,
     })
     .from(matches)
     .where(or(eq(matches.userA, userId), eq(matches.userB, userId)));

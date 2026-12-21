@@ -167,3 +167,34 @@ restore-test ages, and NOVA telemetry. It does not yet include a database
 partition placement view (DatabaseMesh placement records exist in schema but no
 migration/placement runner was completed) nor a live Cloudflare DO control-plane
 view. Those remain incomplete.
+
+## Phase 4B capacity correction (2026-12-21)
+
+Full inventory/permissions: `provider-operational-matrix.md`.
+
+### Five distinct capacity categories
+
+| Category                          | Neon staging (A2/A3B)                                                              | Ably (2 apps)                                                     | Supabase                                                               | CF control plane                                        | NOVA gateway                                                             |
+| --------------------------------- | ---------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------ |
+| 1. Theoretical                    | 100 CU-h/project/month at 0.25 CU = 400 active h; 1 GB storage, 5 GB egress        | 500 connections, 500 channels, 500 MAU, 6M msgs/mo per account    | 500 MB DB, 5 GB egress, 200 realtime users/project                     | Worker/DO free-tier limits                              | Laptop resources; not pooled                                             |
+| 2. Provisioned                    | 0.25 CU fixed min=max; A2 + A3B staging + dev project                              | 2 independent apps/accounts, nodes healthy                        | `supabase-chatmesh-3` healthy; SIH untouched/excluded                  | 3 independent Workers/DOs A/B/C                         | 1 gateway node + aux controller + local PostgreSQL                       |
+| 3. Operational                    | A2/A3B healthy, 18 migrations, 54 tables, idle/suspend verified, live drill passed | low-volume token 201 both; no high-volume tests                   | existing projects ACTIVE_HEALTHY; third node verified                  | live consistency epoch 4/version 34 converged           | healthy; prior 500-conn benchmark 1000/1000 frames, RSS ~70 MiB, 0 leaks |
+| 4. Safe allocatable after reserve | 75 CU-h/project = 300 active h/month = 10 h/day per project                        | free per account; 24 h usage unknown, not zero                    | quota/JWT secret not exposed → unknown, not zero                       | no load reserve measured                                | keep host headroom; separate from Neon billing                           |
+| 5. Failover-verified              | A2↔A3B logical failover: 53-table snapshot, fences, recovery epoch 4 (live)        | replacement prepared via registry/secretRef, not live failed over | replacement prepared; RLS/private token retained; not live failed over | stale/conflict/lease-isolation/race tests passed (live) | non-canonical; reconnect/replay path covered by benchmark/unit tests     |
+
+### Neon compute model (measured/estimated/unknown)
+
+- **Measured:** A2 active 1.427 h (0.357 CU-h), A3B active 1.209 h (0.302 CU-h)
+  today from provider operations; both idle/suspended after ~315 s autosuspend;
+  passive readyz = 0 DB queries.
+- **Estimated:** light 100 DAU 60.6 CU-h/month (within 75 safe reserve); moderate
+  250 DAU 75.9 CU-h/month (0.9 over 25% reserve, within 100 free); heavy 500 DAU
+  106.1 CU-h/month (exceeds 100 free and 75 safe — needs second project or smaller
+  active window). 500 concurrent stress adds ~0.0625 CU-h/run compute-hours;
+  latency/throughput measured in soak report.
+- **Unknown:** Neon `consumption_history` API 404; storage/billing line items
+  unavailable; Supabase usage/JWT secret; Ably 24 h quota not polled.
+- **Replication/standby:** one `read_write` endpoint per Neon project; no native
+  read replica/standby compute; each A↔B logical drill adds ~0.0094 CU-h per
+  project (~135 s active) — does not defeat autosuspend savings. If native
+  replicas are enabled, remeasure because they add compute consumption.

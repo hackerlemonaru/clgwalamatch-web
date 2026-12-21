@@ -125,3 +125,25 @@ Rollback steps: route traffic back to previous app deployment (schema is
 additive), drain new providers, restore previous gateway binary, keep database
 fence epoch consistent with the authoritative writer, verify backups before
 any destructive change.
+
+## Phase 4B addendum — additional gates before production
+
+- [ ] Explicit owner authorization recorded; production `main`, production
+      records/deployments remain untouched until then (true as of 2026-12-21).
+- [ ] Resolve Phase 4B gaps: control-plane shared HMAC signing key/no quorum
+      certificate; backup RPO daily ≤24 h (no verified WAL/PITR); physical
+      Android/WebView test; Ably/Supabase live failover not tested; blocking/
+      unmatching destructive browser retest.
+- [ ] Heavy 500 DAU needs two Neon projects/accounts or reduced active window
+      (106.1 CU-h/month > 100 free / 75 safe reserve on one project).
+- [ ] Keep Neon `consumption_history` unavailable data as unknown (never 0);
+      routing/quota collector degrade on unknown.
+- [ ] Verify `getProfilePulse` ISO timestamp fix (`lib/social/queries.ts`) is in
+      release; `/settings` works for users with matches (browser E2E evidence in
+      `.secrets/browser-e2e-results.json`, 18/19 pass; local deck exhausted for one pass step).
+- [ ] Run only local/staging load tests (`scripts/chatmesh/soak.ts`); do not
+      exhaust Ably/Supabase/Neon; 429s are deliberate per-user/IP rate limits,
+      reported separately from server failures.
+- [ ] After deploy watch Neon endpoint state/active hours vs 75 CU-h reserve,
+      autosuspend, CF A/B/C consistency, NOVA gateway RSS/connections, backup
+      encryption/restore, outbox backlog; Phase 4 rollback triggers unchanged.

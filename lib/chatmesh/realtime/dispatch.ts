@@ -28,6 +28,34 @@ import type { RealtimeHintPayload } from "./client-types";
 import { countActiveRealtimeSessions, providersForUser } from "./session";
 import { recordProviderDelivery } from "@/lib/chatmesh/infra/provider-metrics";
 
+/**
+ * Bounded retention for disposable realtime notification hints only. Published
+ * hints and stale unleased pending/leased hints older than the cutoff are
+ * deleted (outbox_deliveries cascades). Durable tables such as messages,
+ * message_events, conversation_inbox, deletion_jobs and moderation rows are
+ * never touched.
+ */
+export async function pruneNotificationHints(
+  db: ReturnType<typeof getDb>,
+  cutoff: Date = new Date(Date.now() - 7 * 86_400_000),
+): Promise<number> {
+  const cut = cutoff.toISOString();
+  const rows = await db
+    .delete(outboxEvents)
+    .where(
+      sql`(
+        (${outboxEvents.status} = 'published' and ${outboxEvents.publishedAt} <= ${cut}::timestamptz)
+        or (
+          ${outboxEvents.status} in ('pending', 'leased')
+          and ${outboxEvents.createdAt} <= ${cut}::timestamptz
+          and (${outboxEvents.leaseUntil} is null or ${outboxEvents.leaseUntil} <= now())
+        )
+      )`,
+    )
+    .returning({ id: outboxEvents.id });
+  return rows.length;
+}
+
 export type DispatchResult = {
   claimed: number;
   published: number;
@@ -292,6 +320,95 @@ async function leaseStillOwned(
  * publishing and updates are conditional on that claim. Hints carry an
  * idempotency key; external side effects remain at-least-once.
  */
+/**
+ * Releases a leased notification hint back to pending with backoff. If a newer
+ * pending hint for the same recipient already exists (a message arrived while
+ * this row was leased), the older hint is marked published/superseded instead
+ * of violating the one-pending-hint-per-recipient unique index. Notification
+ * hints carry no durable work; canonical messages/events/inbox stay intact.
+ */
+function resultRows(value: unknown): Array<Record<string, unknown>> {
+  return (
+    Array.isArray(value) ? value : ((value as { rows?: unknown[] } | null)?.rows ?? [])
+  ) as Array<Record<string, unknown>>;
+}
+
+async function releaseHint(
+  db: ReturnType<typeof getDb>,
+  rowId: string,
+  leaseToken: string | null,
+  lastError: string,
+  availableAt: Date,
+): Promise<"pending" | "published" | null> {
+  return db.transaction(async (tx) => {
+    const locked = resultRows(
+      await tx.execute(sql`
+        select id, dedupe_key, created_at
+        from outbox_events
+        where id = ${rowId}::uuid
+          and status = 'leased'
+          and (
+            lease_token = ${leaseToken}::uuid
+            or (${leaseToken}::uuid is null and lease_token is null)
+          )
+        for update
+      `),
+    )[0];
+    if (!locked) return null;
+    const dedupeKey = typeof locked.dedupe_key === "string" ? locked.dedupe_key : null;
+    if (dedupeKey) {
+      // A newer pending hint (created while this row was leased) wins: mark
+      // this stale row published/superseded instead of retrying old data.
+      const newer = resultRows(
+        await tx.execute(sql`
+          select 1 from outbox_events
+          where dedupe_key = ${dedupeKey}
+            and status = 'pending'
+            and id <> ${rowId}::uuid
+            and (
+              created_at > ${locked.created_at as Date}
+              or (created_at = ${locked.created_at as Date} and id > ${rowId}::uuid)
+            )
+          limit 1
+        `),
+      );
+      if (newer.length > 0) {
+        await tx.execute(sql`
+          update outbox_events
+          set status = 'published', published_at = now(), lease_until = null,
+              lease_token = null, last_error = 'superseded_by_newer_hint'
+          where id = ${rowId}::uuid
+        `);
+        return "published" as const;
+      }
+      // Supersede older pending hints for the same recipient; this row is now
+      // the newest coalesced watermark and will replace them atomically.
+      await tx.execute(sql`
+        update outbox_events p
+        set status = 'published', published_at = now(), lease_until = null,
+            lease_token = null, last_error = 'superseded_by_newer_hint'
+        where p.dedupe_key = ${dedupeKey}
+          and p.status = 'pending'
+          and p.id <> ${rowId}::uuid
+          and (
+            p.created_at < ${locked.created_at as Date}
+            or (p.created_at = ${locked.created_at as Date} and p.id < ${rowId}::uuid)
+          )
+      `);
+    }
+    const updated = resultRows(
+      await tx.execute(sql`
+        update outbox_events
+        set status = 'pending', lease_until = null, lease_token = null,
+            last_error = ${lastError}, available_at = ${availableAt.toISOString()}::timestamptz
+        where id = ${rowId}::uuid and status = 'leased'
+        returning status
+      `),
+    )[0];
+    return updated?.status === "pending" ? "pending" : null;
+  });
+}
+
 async function dispatchOutboxInternal(
   options: {
     limit?: number;
@@ -301,6 +418,51 @@ async function dispatchOutboxInternal(
   ownedPartitions?: Set<string>,
 ): Promise<DispatchResult> {
   const limit = Math.min(200, Math.max(1, options.limit ?? 50));
+  const injected = Boolean(options.publishers);
+  const db = nodeDb ?? getDb();
+  let entries: ActivePublisher[];
+  if (options.publishers) {
+    entries = options.publishers.map((publisher, index) => ({
+      nodeId: `injected:${index}`,
+      name: publisher.name,
+      priority: 100 - index,
+      admissionRank: 0,
+      worstUsage: 0,
+      publisher,
+    }));
+  } else {
+    try {
+      entries = await activePublisherEntries();
+    } catch (error) {
+      logger.warn("outbox_publishers_unavailable", { error: String(error) });
+      entries = [];
+    }
+    // No eligible realtime provider or no live session anywhere: do not claim
+    // and churn pending hints. Offline recipients already have canonical
+    // events/inbox and one coalesced pending hint per recipient at most.
+    if (entries.length === 0) {
+      return {
+        claimed: 0,
+        published: 0,
+        failed: 0,
+        adapters: 0,
+        skippedDestinations: 0,
+        deliveries: 0,
+      };
+    }
+    const activeTotal = await countActiveRealtimeSessions(db);
+    if (activeTotal === 0) {
+      return {
+        claimed: 0,
+        published: 0,
+        failed: 0,
+        adapters: 0,
+        skippedDestinations: 0,
+        deliveries: 0,
+      };
+    }
+  }
+
   const rows = await claimOutboxBatch(
     limit,
     nodeDb,
@@ -320,28 +482,6 @@ async function dispatchOutboxInternal(
       deliveries: 0,
     };
   }
-
-  let entries: ActivePublisher[];
-  const injected = Boolean(options.publishers);
-  if (options.publishers) {
-    entries = options.publishers.map((publisher, index) => ({
-      nodeId: `injected:${index}`,
-      name: publisher.name,
-      priority: 100 - index,
-      admissionRank: 0,
-      worstUsage: 0,
-      publisher,
-    }));
-  } else {
-    try {
-      entries = await activePublisherEntries();
-    } catch (error) {
-      logger.warn("outbox_publishers_unavailable", { error: String(error) });
-      entries = [];
-    }
-  }
-
-  const db = nodeDb ?? getDb();
 
   // No eligible provider: release the whole claimed batch with backoff in one
   // set-based update instead of re-checking/releasing each row separately.
@@ -426,28 +566,17 @@ async function dispatchOutboxInternal(
       });
       if (targets.length === 0) {
         // Offline recipient or no serving session: no external publication.
-        // Durable cursor sync will recover the client when it returns.
+        // Keep the single coalesced pending hint for later (bounded retention)
+        // instead of creating/marking one published row per event. Durable
+        // cursor sync recovers all missed events when the client returns.
         skippedDestinations += 1;
-        const updated = await db
-          .update(outboxEvents)
-          .set({
-            status: "published",
-            publishedAt: new Date(),
-            leaseUntil: null,
-            leaseToken: null,
-            lastError: null,
-          })
-          .where(
-            and(
-              eq(outboxEvents.id, row.id),
-              eq(outboxEvents.status, "leased"),
-              leaseToken
-                ? eq(outboxEvents.leaseToken, leaseToken)
-                : sql`${outboxEvents.leaseToken} is null`,
-            ),
-          )
-          .returning({ id: outboxEvents.id });
-        if (updated.length > 0) published += 1;
+        await releaseHint(
+          db,
+          row.id,
+          leaseToken,
+          "recipient_offline",
+          new Date(Date.now() + backoffMs(row.attempts)),
+        );
         continue;
       }
 
@@ -614,18 +743,14 @@ async function dispatchOutboxInternal(
           .returning({ id: outboxEvents.id });
         if (updated.length > 0) published += 1;
       } else {
-        const updated = await db
-          .update(outboxEvents)
-          .set({
-            status: "pending",
-            leaseUntil: null,
-            leaseToken: null,
-            lastError: (failures.join("; ") || "incomplete_delivery").slice(0, 500),
-            availableAt: new Date(Date.now() + backoffMs(row.attempts + 1)),
-          })
-          .where(and(leaseWhere, eq(outboxEvents.status, "leased")))
-          .returning({ id: outboxEvents.id });
-        if (updated.length > 0) failed += 1;
+        const released = await releaseHint(
+          db,
+          row.id,
+          leaseToken,
+          (failures.join("; ") || "incomplete_delivery").slice(0, 500),
+          new Date(Date.now() + backoffMs(row.attempts + 1)),
+        );
+        if (released === "pending") failed += 1;
       }
     }
   });

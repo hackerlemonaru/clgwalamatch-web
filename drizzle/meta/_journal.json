@@ -148,6 +148,13 @@
       "when": 1797865000000,
       "tag": "0020_chatmesh_final_hardening",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1797900000000,
+      "tag": "0021_chatmesh_outbox_coalescing",
+      "breakpoints": true
     }
   ]
 }

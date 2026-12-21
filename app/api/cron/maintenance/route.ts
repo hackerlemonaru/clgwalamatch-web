@@ -1,22 +1,16 @@
 import { NextResponse } from "next/server";
-import { and, eq, lte, sql } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { LOGIN_EVENT_TTL_DAYS } from "@/lib/safety/login-events";
 import { sweepCalls } from "@/lib/calls/service";
 import { getDb } from "@/lib/db";
-import {
-  anonQueue,
-  loginEvents,
-  outboxEvents,
-  rateLimitBuckets,
-  users,
-} from "@/lib/db/schema";
+import { anonQueue, loginEvents, rateLimitBuckets, users } from "@/lib/db/schema";
 import { pruneIdempotencyKeys } from "@/lib/idempotency";
 import {
   expireAttachmentIntents,
   pendingDeletionCount,
   processDeletionJobs,
 } from "@/lib/media/cleanup";
-import { dispatchOutbox } from "@/lib/chatmesh/realtime/dispatch";
+import { dispatchOutbox, pruneNotificationHints } from "@/lib/chatmesh/realtime/dispatch";
 import {
   meshAppRoutingEnabled,
   reconcileAccountErasureRequests,
@@ -80,16 +74,15 @@ export async function GET(request: Request) {
   // 6. Idempotency keys older than the 24h window (indexed now, one bounded job).
   const prunedIdempotency = await pruneIdempotencyKeys(db);
 
-  // 7. Outbox retention: published rows older than 7 days; pending rows untouched.
-  const prunedOutbox = await db
-    .delete(outboxEvents)
-    .where(
-      and(
-        eq(outboxEvents.status, "published"),
-        lte(outboxEvents.publishedAt, new Date(Date.now() - 7 * 86_400_000)),
-      ),
-    )
-    .returning({ id: outboxEvents.id });
+  // 7. Notification-hint retention (bounded, disposable only): published
+  //    hints older than 7 days, and stale unleased pending/leased hints older
+  //    than 7 days. A pending row is one coalesced "sync now" hint per
+  //    recipient; it is not durable business work. Canonical messages/events,
+  //    inbox projections, deletion_jobs, media cleanup and moderation rows are
+  //    never touched here.
+  const outboxCutoff = new Date(Date.now() - 7 * 86_400_000);
+  const prunedOutboxCount = await pruneNotificationHints(db, outboxCutoff);
+  const prunedOutbox = { length: prunedOutboxCount };
 
   // 8. Realtime fan-out retry for any pending outbox rows.
   const dispatched = await dispatchOutbox({ limit: 100 }).catch(() => ({

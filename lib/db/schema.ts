@@ -442,6 +442,9 @@ export const outboxEvents = pgTable(
   (t) => [
     index("outbox_events_status_available_idx").on(t.status, t.availableAt),
     index("outbox_events_created_idx").on(t.createdAt),
+    uniqueIndex("outbox_events_pending_dedupe_unique")
+      .on(t.dedupeKey)
+      .where(sql`${t.status} = 'pending' and ${t.dedupeKey} is not null`),
   ],
 );
 

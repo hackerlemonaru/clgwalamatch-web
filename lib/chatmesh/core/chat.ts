@@ -178,26 +178,24 @@ async function enqueueOutbox(
     : `${input.conversationId}:sync`;
   const now = new Date();
   const payloadJson = JSON.stringify(input.payload);
-  // One round trip: coalesce into an older unleased pending sync hint, else
-  // insert a fresh outbox row. Receipt/message hints to the same recipient
-  // coalesce by dedupe_key.
+  // One round trip: at most ONE unleased pending sync hint per recipient,
+  // even while an older hint is in retry/offline backoff. The partial unique
+  // index makes concurrent sends safe; the latest watermark replaces the
+  // payload and coalesced_count records skipped hints. Notification hints are
+  // disposable: canonical messages/events/inbox rows remain durable.
   await tx.execute(sql`
-    with updated as (
-      update outbox_events
-      set conversation_id = ${input.conversationId}::uuid,
-          topic = ${input.topic},
-          payload = ${payloadJson}::jsonb,
-          available_at = ${now.toISOString()}::timestamptz,
-          coalesced_count = coalesced_count + 1
-      where dedupe_key = ${dedupeKey}
-        and status = 'pending'
-        and lease_until is null
-        and available_at <= ${now.toISOString()}::timestamptz
-      returning id
-    )
-    insert into outbox_events (conversation_id, topic, payload, dedupe_key)
-    select ${input.conversationId}::uuid, ${input.topic}, ${payloadJson}::jsonb, ${dedupeKey}
-    where not exists (select 1 from updated)
+    insert into outbox_events (conversation_id, topic, payload, dedupe_key, status, available_at)
+    values (${input.conversationId}::uuid, ${input.topic}, ${payloadJson}::jsonb, ${dedupeKey}, 'pending', ${now.toISOString()}::timestamptz)
+    on conflict (dedupe_key) where status = 'pending' and dedupe_key is not null
+    do update set
+      conversation_id = excluded.conversation_id,
+      topic = excluded.topic,
+      payload = excluded.payload,
+      available_at = case
+        when outbox_events.available_at <= ${now.toISOString()}::timestamptz then ${now.toISOString()}::timestamptz
+        else excluded.available_at
+      end,
+      coalesced_count = outbox_events.coalesced_count + 1
   `);
 }
 

@@ -12,7 +12,10 @@ import { loadChatmeshEnv } from "./env";
 loadChatmeshEnv();
 
 import { conversationChannel } from "@/lib/chatmesh/realtime/channels";
-import { buildAblyTokenRequest } from "@/lib/chatmesh/realtime/token";
+import {
+  buildAblyTokenRequest,
+  buildSupabaseRealtimeJwt,
+} from "@/lib/chatmesh/realtime/token";
 import { AblyPublisher, SupabasePublisher } from "@/lib/chatmesh/realtime/adapters";
 import {
   buildRealtimeClientConfig,
@@ -137,17 +140,25 @@ async function verifyAbly(label: string, apiKey: string): Promise<Result> {
   }
 }
 
-async function verifySupabase(): Promise<Result> {
+async function verifySupabase(label = "primary", suffix = ""): Promise<Result> {
   const started = Date.now();
-  const url = process.env.CHAT_SUPABASE_URL;
-  const anon = process.env.CHAT_SUPABASE_ANON_KEY;
+  const url = process.env[`CHAT_SUPABASE_URL${suffix}`];
+  const anon = process.env[`CHAT_SUPABASE_ANON_KEY${suffix}`];
   const secret =
-    process.env.CHAT_SUPABASE_SERVICE_ROLE_KEY ??
-    process.env.CHAT_SUPABASE_LEGACY_SERVICE_ROLE_KEY;
+    process.env[`CHAT_SUPABASE_SERVICE_ROLE_KEY${suffix}`] ??
+    process.env[`CHAT_SUPABASE_LEGACY_SERVICE_ROLE_KEY${suffix}`];
   if (!url || !anon || !secret) {
-    return { provider: "supabase", ok: false, latencyMs: null, detail: "missing env" };
+    return {
+      provider: `supabase:${label}`,
+      ok: false,
+      latencyMs: null,
+      detail: "missing env",
+    };
   }
-  const channelName = conversationChannel(`verify-supabase-${crypto.randomUUID()}`);
+  const channelName = conversationChannel(
+    `verify-supabase-${label}-${crypto.randomUUID()}`,
+  );
+  const privateMode = label === "project_3";
   const hint = { v: 1, kind: "sync", seq: 1, at: new Date().toISOString() };
   const holder: { client: { realtime: { disconnect: () => void } } | null } = {
     client: null,
@@ -159,6 +170,26 @@ async function verifySupabase(): Promise<Result> {
       realtime: { params: { eventsPerSecond: 10 } },
     });
     holder.client = supabase as unknown as { realtime: { disconnect: () => void } };
+    if (privateMode) {
+      const privateJwk = process.env.CHAT_SUPABASE_JWT_PRIVATE_JWK;
+      const kid = process.env.CHAT_SUPABASE_JWT_KID;
+      if (!privateJwk || !kid) {
+        return {
+          provider: `supabase:${label}`,
+          ok: false,
+          latencyMs: null,
+          detail: "missing private JWT env",
+        };
+      }
+      const jwt = buildSupabaseRealtimeJwt({
+        userId: `verify-${label}`,
+        channels: [channelName],
+        privateJwk,
+        kid,
+        issuer: process.env.CHAT_SUPABASE_JWT_ISSUER,
+      });
+      await supabase.realtime.setAuth(jwt);
+    }
     let onPayload: (payload: unknown) => void = () => {};
     const received = new Promise<unknown>((resolve) => {
       onPayload = resolve;
@@ -166,7 +197,12 @@ async function verifySupabase(): Promise<Result> {
     const statuses: string[] = [];
     const subscribed = new Promise<void>((resolve, reject) => {
       const channel = supabase
-        .channel(channelName, { config: { broadcast: { self: false } } })
+        .channel(channelName, {
+          config: {
+            broadcast: { self: false },
+            ...(privateMode ? { private: true } : {}),
+          },
+        })
         .on("broadcast", { event: "hint" }, (message: { payload?: unknown }) => {
           onPayload(message.payload);
         });
@@ -180,20 +216,27 @@ async function verifySupabase(): Promise<Result> {
     });
     await withTimeout(subscribed, 12_000, "supabase_subscribe");
     const publisher = new SupabasePublisher(url, secret);
-    await publisher.publish(channelName, "hint", hint);
+    await publisher.publish(
+      channelName,
+      "hint",
+      hint,
+      privateMode ? `verify-${crypto.randomUUID()}` : undefined,
+    );
     const payload = await withTimeout(received, 10_000, "supabase_message");
     const ok = samePayload(payload, hint);
     return {
-      provider: "supabase",
+      provider: `supabase:${label}`,
       ok,
       latencyMs: Date.now() - started,
       detail: ok
-        ? "published + delivered via Broadcast REST + anon SDK subscribe"
+        ? privateMode
+          ? "published + delivered via private Broadcast REST + ES256 scoped JWT subscribe"
+          : "published + delivered via Broadcast REST + anon SDK subscribe"
         : `payload mismatch: ${JSON.stringify(payload).slice(0, 160)}`,
     };
   } catch (error) {
     return {
-      provider: "supabase",
+      provider: `supabase:${label}`,
       ok: false,
       latencyMs: Date.now() - started,
       detail: error instanceof Error ? error.message.slice(0, 200) : String(error),
@@ -215,7 +258,12 @@ async function main() {
   const key2 = process.env.CHAT_ABLY_API_KEY_2;
   if (key1) results.push(await verifyAbly("app1", key1));
   if (key2) results.push(await verifyAbly("app2", key2));
-  results.push(await verifySupabase());
+  results.push(await verifySupabase("primary", ""));
+  for (const suffix of ["_2", "_3", "_3B"]) {
+    if (process.env[`CHAT_SUPABASE_URL${suffix}`]) {
+      results.push(await verifySupabase(`project${suffix}`, suffix));
+    }
+  }
 
   // Also verify the dynamic registry selection returns working providers.
   resetRealtimeConfigCache();

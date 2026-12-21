@@ -38,7 +38,13 @@ function replaceDbName(baseUrl: string, name: string): string {
 
 /** Adapter that can simulate a node becoming unreachable (SQL + fence RPCs). */
 class FaultyAdapter extends DatabaseNodeAdapter {
-  offline = false;
+  private readonly state = { offline: false };
+  get offline(): boolean {
+    return this.state.offline;
+  }
+  set offline(value: boolean) {
+    this.state.offline = value;
+  }
   constructor(config: ConstructorParameters<typeof DatabaseNodeAdapter>[0]) {
     super(config);
     const raw = this.sql as unknown as {
@@ -46,9 +52,10 @@ class FaultyAdapter extends DatabaseNodeAdapter {
       begin: (...args: unknown[]) => unknown;
       reserve: (...args: unknown[]) => unknown;
     };
-    this.sql = new Proxy(raw, {
+    const isOffline = () => this.state.offline;
+    (this as unknown as { sql: DatabaseNodeAdapter["sql"] }).sql = new Proxy(raw, {
       apply: (target, thisArg, args) => {
-        if (this.offline) throw new Error("mesh_node_unreachable");
+        if (isOffline()) throw new Error("mesh_node_unreachable");
         return Reflect.apply(
           target as (...a: unknown[]) => unknown,
           thisArg,
@@ -58,7 +65,7 @@ class FaultyAdapter extends DatabaseNodeAdapter {
       get(target, prop) {
         if (prop === "begin" || prop === "reserve") {
           return (...args: unknown[]) => {
-            if (this.offline) throw new Error("mesh_node_unreachable");
+            if (isOffline()) throw new Error("mesh_node_unreachable");
             return (target[prop] as (...a: unknown[]) => unknown).apply(target, args);
           };
         }
@@ -67,15 +74,15 @@ class FaultyAdapter extends DatabaseNodeAdapter {
       },
     }) as unknown as DatabaseNodeAdapter["sql"];
   }
-  async ping(): Promise<boolean> {
+  override async ping(): Promise<boolean> {
     if (this.offline) throw new Error("mesh_node_unreachable");
     return super.ping();
   }
-  async readFenceEpoch(partitionKey: string): Promise<number | null> {
+  override async readFenceEpoch(partitionKey: string): Promise<number | null> {
     if (this.offline) throw new Error("mesh_node_unreachable");
     return super.readFenceEpoch(partitionKey);
   }
-  async setFenceEpoch(
+  override async setFenceEpoch(
     partitionKey: string,
     newEpoch: number,
     actor: string,

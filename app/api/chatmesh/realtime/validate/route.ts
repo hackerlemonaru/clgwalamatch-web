@@ -1,3 +1,4 @@
+import { withDbFeature } from "@/lib/db/metrics";
 import { NextResponse } from "next/server";
 import { timingSafeEqual } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
@@ -161,54 +162,62 @@ async function validateTokens(
  * and returns `{ results: [...] }`, or the legacy single `{ token }` shape.
  */
 export async function POST(request: Request) {
-  const authorization = request.headers.get("authorization") ?? "";
-  const supplied = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
-  const nodeName =
-    request.headers.get("x-chatmesh-node")?.trim() ||
-    new URL(request.url).searchParams.get("node") ||
-    "";
-  if (!supplied || !nodeName) {
-    return NextResponse.json({ ok: false, code: "UNAUTHORIZED" }, { status: 401 });
-  }
+  return withDbFeature("session_revocation_validation", async () => {
+    const authorization = request.headers.get("authorization") ?? "";
+    const supplied = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
+    const nodeName =
+      request.headers.get("x-chatmesh-node")?.trim() ||
+      new URL(request.url).searchParams.get("node") ||
+      "";
+    if (!supplied || !nodeName) {
+      return NextResponse.json({ ok: false, code: "UNAUTHORIZED" }, { status: 401 });
+    }
 
-  let body: { token?: unknown; tokens?: unknown; audience?: unknown };
-  try {
-    body = (await request.json()) as typeof body;
-  } catch {
-    return NextResponse.json({ ok: false, code: "VALIDATION_FAILED" }, { status: 400 });
-  }
-  const audience = typeof body.audience === "string" ? body.audience : undefined;
+    let body: { token?: unknown; tokens?: unknown; audience?: unknown };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return NextResponse.json({ ok: false, code: "VALIDATION_FAILED" }, { status: 400 });
+    }
+    const audience = typeof body.audience === "string" ? body.audience : undefined;
 
-  const db = getDb();
-  const [node] = await db
-    .select({ secretRef: providerNodes.secretRef, state: providerNodes.state })
-    .from(providerNodes)
-    .where(eq(providerNodes.name, nodeName))
-    .limit(1);
-  if (!node || !["healthy", "warning"].includes(node.state)) {
-    return NextResponse.json({ ok: false, code: "UNAUTHORIZED" }, { status: 401 });
-  }
-  const expected = node.secretRef ? (process.env[node.secretRef] ?? "") : "";
-  if (!expected || !safeEqual(supplied, expected)) {
-    return NextResponse.json({ ok: false, code: "UNAUTHORIZED" }, { status: 401 });
-  }
+    const db = getDb();
+    const [node] = await db
+      .select({ secretRef: providerNodes.secretRef, state: providerNodes.state })
+      .from(providerNodes)
+      .where(eq(providerNodes.name, nodeName))
+      .limit(1);
+    if (!node || !["healthy", "warning"].includes(node.state)) {
+      return NextResponse.json({ ok: false, code: "UNAUTHORIZED" }, { status: 401 });
+    }
+    const expected = node.secretRef ? (process.env[node.secretRef] ?? "") : "";
+    if (!expected || !safeEqual(supplied, expected)) {
+      return NextResponse.json({ ok: false, code: "UNAUTHORIZED" }, { status: 401 });
+    }
 
-  const tokens = Array.isArray(body.tokens)
-    ? body.tokens.filter((item): item is string => typeof item === "string").slice(0, 100)
-    : typeof body.token === "string"
-      ? [body.token]
-      : [];
-  if (tokens.length === 0) {
-    return NextResponse.json({ ok: false, code: "VALIDATION_FAILED" }, { status: 400 });
-  }
-  const results = await validateTokens(tokens, audience);
-  const headers = { "Cache-Control": "no-store" };
-  if (typeof body.token === "string" && !Array.isArray(body.tokens)) {
-    const [status] = results;
-    return NextResponse.json(
-      { ok: true, active: status?.active ?? false, reason: status?.reason ?? "invalid" },
-      { headers },
-    );
-  }
-  return NextResponse.json({ ok: true, results }, { headers });
+    const tokens = Array.isArray(body.tokens)
+      ? body.tokens
+          .filter((item): item is string => typeof item === "string")
+          .slice(0, 100)
+      : typeof body.token === "string"
+        ? [body.token]
+        : [];
+    if (tokens.length === 0) {
+      return NextResponse.json({ ok: false, code: "VALIDATION_FAILED" }, { status: 400 });
+    }
+    const results = await validateTokens(tokens, audience);
+    const headers = { "Cache-Control": "no-store" };
+    if (typeof body.token === "string" && !Array.isArray(body.tokens)) {
+      const [status] = results;
+      return NextResponse.json(
+        {
+          ok: true,
+          active: status?.active ?? false,
+          reason: status?.reason ?? "invalid",
+        },
+        { headers },
+      );
+    }
+    return NextResponse.json({ ok: true, results }, { headers });
+  });
 }

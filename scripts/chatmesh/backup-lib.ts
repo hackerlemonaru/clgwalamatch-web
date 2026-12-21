@@ -14,7 +14,7 @@ import { createGzip, createGunzip, gunzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { createReadStream, createWriteStream } from "node:fs";
-import { Readable, Transform, compose } from "node:stream";
+import { PassThrough, Readable, Transform } from "node:stream";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { pipeline } from "node:stream/promises";
 import os from "node:os";
@@ -937,9 +937,13 @@ export async function restoreEncryptedStream(input: {
 }> {
   const decrypt = createBackupDecryptStream(input.key);
   const gunzip = createGunzip();
-  // compose() forwards stream errors from decrypt/gunzip to the consumer;
-  // raw .pipe() leaves an authentication/truncation error unhandled.
-  const plain = compose(input.encrypted, decrypt, gunzip);
+  // Pipeline into a PassThrough and destroy it on failure so decryption or
+  // gunzip errors reach the for-await consumer instead of hanging/unhandled.
+  const plain = new PassThrough();
+  const streamDone = pipeline(input.encrypted, decrypt, gunzip, plain);
+  const guardedDone = streamDone.catch((error) => {
+    if (!plain.destroyed) plain.destroy(error as Error);
+  });
   let lineBuffer = "";
   let header: { format?: string; version?: number } | null = null;
   let manifest: DumpManifest | null = null;
@@ -1027,10 +1031,12 @@ export async function restoreEncryptedStream(input: {
       }
     });
   } catch (error) {
+    await guardedDone;
     throw new Error(
       `streaming restore failed: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+  await guardedDone;
   if (!manifest) throw new Error("dump manifest missing");
   if ((manifest as DumpManifest).kind !== "daily") {
     throw new Error("restore requires a daily backup artifact");

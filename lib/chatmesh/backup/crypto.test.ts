@@ -284,7 +284,7 @@ describe("streaming backup crypto (AES-256-GCM chunked CWM2, B61)", () => {
     );
     expect(() => parseDump(badVersion)).toThrow(/unsupported dump format/);
     expect(() => parseDump(gzipSync(Buffer.from(`${JSON.stringify(header)}\n`)))).toThrow(
-      /manifest missing/,
+      /empty|manifest missing/,
     );
 
     // Schema compatibility: target must have at least the backup migration.

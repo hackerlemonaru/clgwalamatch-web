@@ -1,3 +1,4 @@
+import { withDbFeature } from "@/lib/db/metrics";
 import { and, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { getDb } from "@/lib/db";
 import { matches, outboxDeliveries, outboxEvents, providerNodes } from "@/lib/db/schema";
@@ -660,30 +661,32 @@ export async function publishTypingHint(
   userId: string,
   conversationId: string,
 ): Promise<void> {
-  if (!allowTypingHint(userId, conversationId)) return;
-  const entries = await activePublisherEntries();
-  if (entries.length === 0) return;
-  const db = getDb();
-  const activeTotal = await countActiveRealtimeSessions(db);
-  if (activeTotal === 0) return;
-  const [match] = await db
-    .select({ userA: matches.userA, userB: matches.userB })
-    .from(matches)
-    .where(eq(matches.id, conversationId))
-    .limit(1);
-  if (!match) return;
-  const otherId = match.userA === userId ? match.userB : match.userA;
-  const nodeIds = new Set(await providersForUser(db, otherId));
-  const targets = entries.filter((entry) => nodeIds.has(entry.nodeId));
-  if (targets.length === 0) return;
-  const payload: RealtimeHintPayload = {
-    v: 1,
-    kind: "typing",
-    conversationId,
-    at: new Date().toISOString(),
-  };
-  const channel = userChannel(otherId);
-  await Promise.allSettled(
-    targets.map((entry) => entry.publisher.publish(channel, "hint", payload)),
-  );
+  return withDbFeature("typing", async () => {
+    if (!allowTypingHint(userId, conversationId)) return;
+    const entries = await activePublisherEntries();
+    if (entries.length === 0) return;
+    const db = getDb();
+    const activeTotal = await countActiveRealtimeSessions(db);
+    if (activeTotal === 0) return;
+    const [match] = await db
+      .select({ userA: matches.userA, userB: matches.userB })
+      .from(matches)
+      .where(eq(matches.id, conversationId))
+      .limit(1);
+    if (!match) return;
+    const otherId = match.userA === userId ? match.userB : match.userA;
+    const nodeIds = new Set(await providersForUser(db, otherId));
+    const targets = entries.filter((entry) => nodeIds.has(entry.nodeId));
+    if (targets.length === 0) return;
+    const payload: RealtimeHintPayload = {
+      v: 1,
+      kind: "typing",
+      conversationId,
+      at: new Date().toISOString(),
+    };
+    const channel = userChannel(otherId);
+    await Promise.allSettled(
+      targets.map((entry) => entry.publisher.publish(channel, "hint", payload)),
+    );
+  });
 }

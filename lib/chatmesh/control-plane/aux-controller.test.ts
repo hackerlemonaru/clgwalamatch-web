@@ -117,6 +117,186 @@ describe("control-plane consistency protocol", () => {
     });
   });
 
+  it("rejects stale compositions, expired snapshots for ownership, and isolated-controller authority", async () => {
+    const now = Date.now();
+    const snapAt = (
+      account: string,
+      epoch: number,
+      version: number,
+      expiresOffsetMs = 30_000,
+    ) => {
+      const base = snapshot(account, epoch, version);
+      const unsigned = {
+        ...base,
+        issuedAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + expiresOffsetMs).toISOString(),
+      };
+      delete (unsigned as { signature?: string }).signature;
+      return { ...unsigned, signature: signPayload(SECRET, stableStringify(unsigned)) };
+    };
+    // A stale B (older epoch and version) never overrides A or C.
+    const snapshots = [snapAt("A", 5, 12), snapAt("B", 4, 99), snapAt("C", 5, 11)];
+    const selected = selectAuthoritativeSnapshot(snapshots, now);
+    expect(selected.snapshot?.account).toBe("A");
+    expect(selected.snapshot?.authorityEpoch).toBe(5);
+    expect(selected.conflict).toBe(false);
+
+    // Isolated B (only B reachable, stale epoch) cannot grant ownership:
+    // authority falls back degraded and ownership changes are refused.
+    const endpoints: ControllerEndpoint[] = [
+      { label: "A", url: "https://c-a.invalid" },
+      { label: "B", url: "https://c-b.invalid" },
+      { label: "C", url: "https://c-c.invalid" },
+    ];
+    const isolatedFetch = (async (url: string | URL | Request) => {
+      if (String(url).startsWith("https://c-b.invalid")) {
+        return new Response(JSON.stringify(snapAt("B", 4, 99)), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error("controller_down");
+    }) as typeof fetch;
+    const isolated = new AuxiliaryController({
+      endpoints,
+      signingKey: SECRET,
+      fetchImpl: isolatedFetch,
+      now: () => now,
+    });
+    const isolatedAuthority = await isolated.authoritative();
+    expect(isolatedAuthority.degraded).toBe(true);
+    expect(isolatedAuthority.snapshot.account).toBe("B");
+    expect(isolatedAuthority.snapshot.authorityEpoch).toBe(4);
+    expect(await isolated.assignPlacement("part-x", "node-x", 5)).toMatchObject({
+      ok: false,
+      code: "DEGRADED_CONTROL_PLANE_OWNERSHIP_REFUSED",
+    });
+
+    // Even with all three controllers "reachable", an expired snapshot cannot
+    // authorize a fresh ownership change; reads remain bounded-fail-closed.
+    const expiredSnap = snapAt("A", 5, 12, -1_000);
+    const expiredFetch = (async (url: string | URL | Request) => {
+      const label = String(url).includes("c-b")
+        ? "B"
+        : String(url).includes("c-c")
+          ? "C"
+          : "A";
+      return new Response(JSON.stringify(snapAt(label, 5, 12, -1_000)), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    const expiredAux = new AuxiliaryController({
+      endpoints,
+      signingKey: SECRET,
+      fetchImpl: expiredFetch,
+      now: () => now + 10_000,
+    });
+    const authorityExpired = await expiredAux.authoritative();
+    expect(Date.parse(authorityExpired.snapshot.expiresAt)).toBeLessThan(now + 10_000);
+    expect(await expiredAux.assignPlacement("part-y", "node-y", 6)).toMatchObject({
+      ok: false,
+      code: "EXPIRED_CONTROL_SNAPSHOT_OWNERSHIP_REFUSED",
+    });
+    expect(expiredSnap.signature).toHaveLength(64);
+
+    // Two controllers attempt different ownership changes at the same epoch:
+    // the controller accepts one and rejects the other as stale ownership.
+    const state = {
+      epoch: 7,
+      version: 3,
+      placements: {} as Record<string, { writerNodeId: string; ownershipEpoch: number }>,
+      processed: new Set<string>(),
+    };
+    const racingFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith("/v1/snapshot")) {
+        return new Response(
+          JSON.stringify(
+            snapshot("A", state.epoch, state.version, { placements: state.placements }),
+          ),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (target.endsWith("/v1/op")) {
+        const op = JSON.parse(String(init?.body)) as {
+          authorityEpoch: number;
+          payload: Record<string, unknown>;
+        };
+        const partitionKey = String(op.payload.partitionKey);
+        const ownershipEpoch = Number(op.payload.ownershipEpoch);
+        if (op.authorityEpoch < state.epoch) {
+          return new Response(JSON.stringify({ ok: false, code: "STALE_EPOCH" }), {
+            status: 409,
+          });
+        }
+        const existing = state.placements[partitionKey];
+        if (existing && ownershipEpoch <= existing.ownershipEpoch) {
+          return new Response(JSON.stringify({ ok: false, code: "STALE_OWNERSHIP" }), {
+            status: 409,
+          });
+        }
+        if (ownershipEpoch > state.epoch) {
+          return new Response(
+            JSON.stringify({ ok: false, code: "EPOCH_AHEAD_OF_AUTHORITY" }),
+            { status: 409 },
+          );
+        }
+        state.placements[partitionKey] = {
+          writerNodeId: String(op.payload.writerNodeId),
+          ownershipEpoch,
+        };
+        state.version += 1;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: { placement: state.placements[partitionKey] },
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      }
+      throw new Error("unexpected");
+    }) as typeof fetch;
+    const raceEndpoints: ControllerEndpoint[] = [
+      { label: "A", url: "https://race-a.invalid" },
+      { label: "B", url: "https://race-b.invalid" },
+      { label: "C", url: "https://race-c.invalid" },
+    ];
+    const controller1 = new AuxiliaryController({
+      endpoints: raceEndpoints,
+      signingKey: SECRET,
+      holderId: "controller-1",
+      fetchImpl: racingFetch,
+      now: () => now,
+    });
+    const controller2 = new AuxiliaryController({
+      endpoints: raceEndpoints,
+      signingKey: SECRET,
+      holderId: "controller-2",
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) =>
+        racingFetch(
+          String(url).replace("race-b", "race-a").replace("race-c", "race-a"),
+          init,
+        )) as typeof fetch,
+      now: () => now,
+    });
+    const [r1, r2] = await Promise.all([
+      controller1.assignPlacement("race-part", "node-b", 7),
+      controller2.assignPlacement("race-part", "node-c", 7),
+    ]);
+    const oks = [r1, r2].filter((r) => r.ok);
+    const rejects = [r1, r2].filter((r) => !r.ok);
+    expect(oks).toHaveLength(1);
+    expect(rejects).toHaveLength(1);
+    expect(String(rejects[0]!.code)).toMatch(/STALE_OWNERSHIP|STALE_EPOCH/);
+    expect(
+      Object.keys(state.placements).filter((key) => key === "race-part"),
+    ).toHaveLength(1);
+  });
+
   it("signs operations deterministically for verification and rejects tampering", () => {
     const op = signControlOperation(SECRET, {
       type: "placement.assign",

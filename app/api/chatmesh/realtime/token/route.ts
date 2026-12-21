@@ -1,3 +1,4 @@
+import { withDbFeature } from "@/lib/db/metrics";
 import { NextResponse } from "next/server";
 import { and, eq, gt, isNull } from "drizzle-orm";
 import { jsonError, requireChatUser } from "@/lib/chatmesh/http";
@@ -88,155 +89,157 @@ function supabaseSigningFromNode(config: Record<string, unknown>): {
  * valid signed allocation grant with an active quota reservation (B47).
  */
 export async function GET(request: Request) {
-  const auth = await requireChatUser();
-  if (!auth.ok) return auth.response;
+  return withDbFeature("provider_routing", async () => {
+    const auth = await requireChatUser();
+    if (!auth.ok) return auth.response;
 
-  if (!allowTokenRequest(auth.userId)) {
-    return NextResponse.json(
-      { ok: false, code: "RATE_LIMITED" },
-      { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": "60" } },
-    );
-  }
+    if (!allowTokenRequest(auth.userId)) {
+      return NextResponse.json(
+        { ok: false, code: "RATE_LIMITED" },
+        { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": "60" } },
+      );
+    }
 
-  const params = new URL(request.url).searchParams;
-  const providerId = params.get("provider") ?? "";
-  const allocationId = params.get("allocation") ?? "";
-  const grantToken = params.get("grant") ?? "";
-  const conversation = params.get("conversation");
-  let conversationId: string | null = null;
-  if (conversation) {
-    if (!UUID_RE.test(conversation)) return jsonError("VALIDATION_ERROR");
-    const member = await isConversationMember(conversation, auth.userId);
-    if (!member) return jsonError("NOT_FOUND");
-    conversationId = conversation;
-  }
-  const channels = channelsFor({ userId: auth.userId, conversationId });
+    const params = new URL(request.url).searchParams;
+    const providerId = params.get("provider") ?? "";
+    const allocationId = params.get("allocation") ?? "";
+    const grantToken = params.get("grant") ?? "";
+    const conversation = params.get("conversation");
+    let conversationId: string | null = null;
+    if (conversation) {
+      if (!UUID_RE.test(conversation)) return jsonError("VALIDATION_ERROR");
+      const member = await isConversationMember(conversation, auth.userId);
+      if (!member) return jsonError("NOT_FOUND");
+      conversationId = conversation;
+    }
+    const channels = channelsFor({ userId: auth.userId, conversationId });
 
-  if (!UUID_RE.test(providerId) || !allocationId || !grantToken) {
-    return jsonError("NOT_FOUND");
-  }
-  const grant = verifyAssignmentGrant(grantToken, { expectedUserId: auth.userId });
-  if (
-    !grant ||
-    grant.pid !== providerId ||
-    grant.aid !== allocationId ||
-    grant.ch.length !== channels.length ||
-    !grant.ch.every((channel) => channels.includes(channel))
-  ) {
-    return jsonError("NOT_FOUND");
-  }
+    if (!UUID_RE.test(providerId) || !allocationId || !grantToken) {
+      return jsonError("NOT_FOUND");
+    }
+    const grant = verifyAssignmentGrant(grantToken, { expectedUserId: auth.userId });
+    if (
+      !grant ||
+      grant.pid !== providerId ||
+      grant.aid !== allocationId ||
+      grant.ch.length !== channels.length ||
+      !grant.ch.every((channel) => channels.includes(channel))
+    ) {
+      return jsonError("NOT_FOUND");
+    }
 
-  const db = getDb();
-  const eligible = await eligibleRealtimeNode(db, providerId);
-  if (!eligible.ok) return jsonError("NOT_FOUND");
-  const node = eligible.node;
+    const db = getDb();
+    const eligible = await eligibleRealtimeNode(db, providerId);
+    if (!eligible.ok) return jsonError("NOT_FOUND");
+    const node = eligible.node;
 
-  const activeReservation = await db
-    .select({ id: budgetReservations.id })
-    .from(budgetReservations)
-    .where(
-      and(
-        eq(budgetReservations.ref, allocationId),
-        eq(budgetReservations.nodeId, node.id),
-        eq(budgetReservations.dimension, "concurrent_connections"),
-        isNull(budgetReservations.releasedAt),
-        gt(budgetReservations.expiresAt, new Date()),
-      ),
-    )
-    .limit(1);
-  if (activeReservation.length === 0) {
-    return NextResponse.json(
-      { ok: false, code: "ALLOCATION_EXPIRED" },
-      { status: 403, headers: { "Cache-Control": "no-store" } },
-    );
-  }
-
-  if (node.kind === "ably") {
-    const apiKey = nodeSecret(node);
-    if (!apiKey) return jsonError("NOT_FOUND");
-    try {
-      const tokenRequest = buildAblyTokenRequest({
-        apiKey,
-        capability: Object.fromEntries(
-          channels.map((channel) => [channel, ["subscribe"]]),
+    const activeReservation = await db
+      .select({ id: budgetReservations.id })
+      .from(budgetReservations)
+      .where(
+        and(
+          eq(budgetReservations.ref, allocationId),
+          eq(budgetReservations.nodeId, node.id),
+          eq(budgetReservations.dimension, "concurrent_connections"),
+          isNull(budgetReservations.releasedAt),
+          gt(budgetReservations.expiresAt, new Date()),
         ),
-        clientId: `user:${auth.userId}`,
-        ttlMs: 60 * 60 * 1000,
-      });
-      return NextResponse.json(tokenRequest, {
-        headers: { "Cache-Control": "no-store" },
-      });
-    } catch {
-      return jsonError("NOT_FOUND");
-    }
-  }
-
-  if (node.kind === "supabase") {
-    const signing = supabaseSigningFromNode(node.config);
-    if (!signing.privateJwk && !signing.secret) return jsonError("NOT_FOUND");
-    try {
-      const token = buildSupabaseRealtimeJwt({
-        userId: auth.userId,
-        channels,
-        secret: signing.secret,
-        privateJwk: signing.privateJwk,
-        kid: signing.kid,
-        issuer: signing.issuer,
-        ttlSeconds: 600,
-        allocationId,
-      });
+      )
+      .limit(1);
+    if (activeReservation.length === 0) {
       return NextResponse.json(
-        {
-          ok: true,
-          token,
-          expiresAt: Date.now() + 600_000,
-          channels,
-          allocationId,
-        },
-        { headers: { "Cache-Control": "no-store" } },
+        { ok: false, code: "ALLOCATION_EXPIRED" },
+        { status: 403, headers: { "Cache-Control": "no-store" } },
       );
-    } catch {
-      return jsonError("NOT_FOUND");
     }
-  }
 
-  if (
-    node.kind === "laptop-gateway" ||
-    node.kind === "websocket" ||
-    node.kind === "laptop-ws" ||
-    node.kind === "cloudflare-do"
-  ) {
-    const audience =
-      (typeof node.config.audience === "string" && node.config.audience) || node.name;
-    try {
-      const token = signWsToken({
-        userId: auth.userId,
-        channels,
-        ttlSeconds: 600,
-        audience,
-        sessionId: auth.sessionId ?? undefined,
-        allocationId,
-      });
-      const payload = JSON.parse(
-        Buffer.from(token.split(".")[0]!, "base64url").toString("utf8"),
-      ) as { exp?: number };
-      return NextResponse.json(
-        {
-          ok: true,
-          token,
-          allocationId,
-          expiresAt:
-            typeof payload.exp === "number" ? payload.exp * 1000 : Date.now() + 600_000,
+    if (node.kind === "ably") {
+      const apiKey = nodeSecret(node);
+      if (!apiKey) return jsonError("NOT_FOUND");
+      try {
+        const tokenRequest = buildAblyTokenRequest({
+          apiKey,
+          capability: Object.fromEntries(
+            channels.map((channel) => [channel, ["subscribe"]]),
+          ),
+          clientId: `user:${auth.userId}`,
+          ttlMs: 60 * 60 * 1000,
+        });
+        return NextResponse.json(tokenRequest, {
+          headers: { "Cache-Control": "no-store" },
+        });
+      } catch {
+        return jsonError("NOT_FOUND");
+      }
+    }
+
+    if (node.kind === "supabase") {
+      const signing = supabaseSigningFromNode(node.config);
+      if (!signing.privateJwk && !signing.secret) return jsonError("NOT_FOUND");
+      try {
+        const token = buildSupabaseRealtimeJwt({
+          userId: auth.userId,
           channels,
-        },
-        { headers: { "Cache-Control": "no-store" } },
-      );
-    } catch {
-      return jsonError("NOT_FOUND");
+          secret: signing.secret,
+          privateJwk: signing.privateJwk,
+          kid: signing.kid,
+          issuer: signing.issuer,
+          ttlSeconds: 600,
+          allocationId,
+        });
+        return NextResponse.json(
+          {
+            ok: true,
+            token,
+            expiresAt: Date.now() + 600_000,
+            channels,
+            allocationId,
+          },
+          { headers: { "Cache-Control": "no-store" } },
+        );
+      } catch {
+        return jsonError("NOT_FOUND");
+      }
     }
-  }
 
-  return jsonError("NOT_FOUND");
+    if (
+      node.kind === "laptop-gateway" ||
+      node.kind === "websocket" ||
+      node.kind === "laptop-ws" ||
+      node.kind === "cloudflare-do"
+    ) {
+      const audience =
+        (typeof node.config.audience === "string" && node.config.audience) || node.name;
+      try {
+        const token = signWsToken({
+          userId: auth.userId,
+          channels,
+          ttlSeconds: 600,
+          audience,
+          sessionId: auth.sessionId ?? undefined,
+          allocationId,
+        });
+        const payload = JSON.parse(
+          Buffer.from(token.split(".")[0]!, "base64url").toString("utf8"),
+        ) as { exp?: number };
+        return NextResponse.json(
+          {
+            ok: true,
+            token,
+            allocationId,
+            expiresAt:
+              typeof payload.exp === "number" ? payload.exp * 1000 : Date.now() + 600_000,
+            channels,
+          },
+          { headers: { "Cache-Control": "no-store" } },
+        );
+      } catch {
+        return jsonError("NOT_FOUND");
+      }
+    }
+
+    return jsonError("NOT_FOUND");
+  });
 }
 
 export type { RealtimeClientProvider };

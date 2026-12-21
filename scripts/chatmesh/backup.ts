@@ -19,6 +19,8 @@ import { loadChatmeshEnv } from "./env";
 loadChatmeshEnv();
 
 import { backupEncryptionKey, encryptBackup } from "@/lib/chatmesh/backup/crypto";
+import { writeFileSync } from "node:fs";
+import { recordDbQuery, snapshotDbMetrics, withDbFeature } from "@/lib/db/metrics";
 import {
   backupDateFromKey,
   selectCheckpointDeletions,
@@ -112,7 +114,12 @@ async function main() {
     // statfs unavailable on this platform: continue without the guard.
   }
 
-  const sql = postgres(databaseUrl, { max: 1, connect_timeout: 15, idle_timeout: 5 });
+  const sql = postgres(databaseUrl, {
+    max: 1,
+    connect_timeout: 15,
+    idle_timeout: 5,
+    debug: () => recordDbQuery(),
+  });
   const startedAt = new Date();
   const day = startedAt.toISOString().slice(0, 10);
   const stamp = compactStamp(startedAt);
@@ -237,7 +244,16 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error("backup failed:", error instanceof Error ? error.message : error);
-  process.exit(1);
-});
+withDbFeature("backup", main)
+  .then(() => {
+    if (process.env.CHATMESH_METRICS_OUT) {
+      writeFileSync(
+        process.env.CHATMESH_METRICS_OUT,
+        JSON.stringify(snapshotDbMetrics(), null, 2),
+      );
+    }
+  })
+  .catch((error) => {
+    console.error("backup failed:", error instanceof Error ? error.message : error);
+    process.exit(1);
+  });

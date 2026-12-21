@@ -1,3 +1,5 @@
+import { writeFileSync } from "node:fs";
+import { snapshotDbMetrics, withDbFeature } from "@/lib/db/metrics";
 /**
  * Quota collector: reads usage from provider APIs where available and writes
  * provider_quota_samples rows.
@@ -292,7 +294,19 @@ async function main() {
   process.exit(0);
 }
 
-main().catch((error) => {
-  console.error("collect-quota failed:", error instanceof Error ? error.message : error);
-  process.exit(1);
-});
+withDbFeature("quota_collection", main)
+  .then(() => {
+    if (process.env.CHATMESH_METRICS_OUT) {
+      writeFileSync(
+        process.env.CHATMESH_METRICS_OUT,
+        JSON.stringify(snapshotDbMetrics(), null, 2),
+      );
+    }
+  })
+  .catch((error) => {
+    console.error(
+      "collect-quota failed:",
+      error instanceof Error ? error.message : error,
+    );
+    process.exit(1);
+  });

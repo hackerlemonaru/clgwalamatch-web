@@ -1,3 +1,4 @@
+import { withDbFeature } from "@/lib/db/metrics";
 import { NextResponse } from "next/server";
 import { jsonError, readJson, requireChatUser } from "@/lib/chatmesh/http";
 import { getDb } from "@/lib/db";
@@ -44,64 +45,66 @@ function allowAllocation(userId: string, now = Date.now()): boolean {
  * returned `connectionId`/`grant` for token refresh and session confirmation.
  */
 export async function POST(request: Request) {
-  const auth = await requireChatUser();
-  if (!auth.ok) return auth.response;
-  if (!allowAllocation(auth.userId)) {
-    return NextResponse.json(
-      { ok: false, code: "RATE_LIMITED" },
-      { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": "60" } },
-    );
-  }
-  const body = await readJson(request);
-  if (!body || typeof body !== "object") return jsonError("VALIDATION_ERROR");
-  const input = body as Record<string, unknown>;
-  const providerId = typeof input.providerId === "string" ? input.providerId : "";
-  if (!UUID_RE.test(providerId)) return jsonError("NOT_FOUND");
-
-  let conversationId: string | null = null;
-  if (typeof input.conversationId === "string" && input.conversationId) {
-    if (!UUID_RE.test(input.conversationId)) return jsonError("VALIDATION_ERROR");
-    if (!(await isConversationMember(input.conversationId, auth.userId))) {
-      return jsonError("NOT_FOUND");
+  return withDbFeature("session_lease", async () => {
+    const auth = await requireChatUser();
+    if (!auth.ok) return auth.response;
+    if (!allowAllocation(auth.userId)) {
+      return NextResponse.json(
+        { ok: false, code: "RATE_LIMITED" },
+        { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": "60" } },
+      );
     }
-    conversationId = input.conversationId;
-  }
+    const body = await readJson(request);
+    if (!body || typeof body !== "object") return jsonError("VALIDATION_ERROR");
+    const input = body as Record<string, unknown>;
+    const providerId = typeof input.providerId === "string" ? input.providerId : "";
+    if (!UUID_RE.test(providerId)) return jsonError("NOT_FOUND");
 
-  const channels = channelsFor({ userId: auth.userId, conversationId });
-  const result = await allocateRealtimeSlot(getDb(), {
-    providerId,
-    userId: auth.userId,
-    sessionId: auth.sessionId,
-    channels,
-    ttlSeconds: 900,
-  });
-  if (!result.ok) {
-    const status =
-      result.code === "NOT_FOUND" ||
-      result.code === "NOT_ELIGIBLE" ||
-      result.code === "NOT_VERIFIED"
-        ? 404
-        : result.code === "DENIED"
-          ? 403
-          : 409;
+    let conversationId: string | null = null;
+    if (typeof input.conversationId === "string" && input.conversationId) {
+      if (!UUID_RE.test(input.conversationId)) return jsonError("VALIDATION_ERROR");
+      if (!(await isConversationMember(input.conversationId, auth.userId))) {
+        return jsonError("NOT_FOUND");
+      }
+      conversationId = input.conversationId;
+    }
+
+    const channels = channelsFor({ userId: auth.userId, conversationId });
+    const result = await allocateRealtimeSlot(getDb(), {
+      providerId,
+      userId: auth.userId,
+      sessionId: auth.sessionId,
+      channels,
+      ttlSeconds: 900,
+    });
+    if (!result.ok) {
+      const status =
+        result.code === "NOT_FOUND" ||
+        result.code === "NOT_ELIGIBLE" ||
+        result.code === "NOT_VERIFIED"
+          ? 404
+          : result.code === "DENIED"
+            ? 403
+            : 409;
+      return NextResponse.json(
+        { ok: false, code: result.code, level: result.level },
+        { status, headers: { "Cache-Control": "no-store" } },
+      );
+    }
     return NextResponse.json(
-      { ok: false, code: result.code, level: result.level },
-      { status, headers: { "Cache-Control": "no-store" } },
-    );
-  }
-  return NextResponse.json(
-    {
-      ok: true,
-      data: {
-        providerId: result.providerNodeId,
-        providerKind: result.providerKind,
-        allocationId: result.allocationId,
-        connectionId: result.connectionId,
-        grant: result.grant,
-        channels: result.channels,
-        expiresAt: result.expiresAt.toISOString(),
+      {
+        ok: true,
+        data: {
+          providerId: result.providerNodeId,
+          providerKind: result.providerKind,
+          allocationId: result.allocationId,
+          connectionId: result.connectionId,
+          grant: result.grant,
+          channels: result.channels,
+          expiresAt: result.expiresAt.toISOString(),
+        },
       },
-    },
-    { headers: { "Cache-Control": "no-store" } },
-  );
+      { headers: { "Cache-Control": "no-store" } },
+    );
+  });
 }

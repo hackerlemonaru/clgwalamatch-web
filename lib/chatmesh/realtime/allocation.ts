@@ -1,3 +1,4 @@
+import { withDbFeature } from "@/lib/db/metrics";
 import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import type { Database } from "@/lib/db";
 import { budgetReservations, providerNodes, realtimeSessions } from "@/lib/db/schema";
@@ -35,30 +36,32 @@ export async function eligibleRealtimeNode(
   db: Executor,
   providerId: string,
 ): Promise<NodeEligibility> {
-  if (
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(providerId)
-  ) {
-    return { ok: false, code: "NOT_FOUND" };
-  }
-  const [node] = await db
-    .select()
-    .from(providerNodes)
-    .where(eq(providerNodes.id, providerId))
-    .limit(1);
-  if (!node || !node.roles.includes("realtime")) {
-    return { ok: false, code: "NOT_FOUND" };
-  }
-  if (!node.ownerApproved) return { ok: false, code: "NOT_ELIGIBLE" };
-  if (node.state !== "healthy" && node.state !== "warning") {
-    return { ok: false, code: "NOT_ELIGIBLE" };
-  }
-  if (!node.verifiedAt) return { ok: false, code: "NOT_VERIFIED" };
-  const assessments = await latestQuotaAssessments(db, node.id);
-  const level = combineAdmission(assessments);
-  if (level === "decline" || level === "drain" || level === "stop") {
-    return { ok: false, code: "NOT_ELIGIBLE" };
-  }
-  return { ok: true, node };
+  return withDbFeature("provider_routing", async () => {
+    if (
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(providerId)
+    ) {
+      return { ok: false, code: "NOT_FOUND" };
+    }
+    const [node] = await db
+      .select()
+      .from(providerNodes)
+      .where(eq(providerNodes.id, providerId))
+      .limit(1);
+    if (!node || !node.roles.includes("realtime")) {
+      return { ok: false, code: "NOT_FOUND" };
+    }
+    if (!node.ownerApproved) return { ok: false, code: "NOT_ELIGIBLE" };
+    if (node.state !== "healthy" && node.state !== "warning") {
+      return { ok: false, code: "NOT_ELIGIBLE" };
+    }
+    if (!node.verifiedAt) return { ok: false, code: "NOT_VERIFIED" };
+    const assessments = await latestQuotaAssessments(db, node.id);
+    const level = combineAdmission(assessments);
+    if (level === "decline" || level === "drain" || level === "stop") {
+      return { ok: false, code: "NOT_ELIGIBLE" };
+    }
+    return { ok: true, node };
+  });
 }
 
 async function activeReserved(

@@ -1,3 +1,5 @@
+import { writeFileSync } from "node:fs";
+import { snapshotDbMetrics, withDbFeature } from "@/lib/db/metrics";
 /**
  * Persistent outbox dispatch worker for the laptop staging node.
  *
@@ -88,7 +90,9 @@ async function main() {
       continue;
     }
     try {
-      const result = await dispatchOutbox({ limit: 50 });
+      const result = await withDbFeature("outbox_processing", () =>
+        dispatchOutbox({ limit: 50 }),
+      );
       if (result.claimed > 0) {
         idleDelay = POLL_MS;
         idleCycles = 0;
@@ -139,7 +143,15 @@ async function main() {
 }
 
 main()
-  .then(() => process.exit(0))
+  .then(() => {
+    if (process.env.CHATMESH_METRICS_OUT) {
+      writeFileSync(
+        process.env.CHATMESH_METRICS_OUT,
+        JSON.stringify(snapshotDbMetrics(), null, 2),
+      );
+    }
+    process.exit(0);
+  })
   .catch((error) => {
     console.error("outbox-worker fatal:", error instanceof Error ? error.message : error);
     process.exit(1);

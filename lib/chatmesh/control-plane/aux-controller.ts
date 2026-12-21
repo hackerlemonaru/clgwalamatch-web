@@ -370,6 +370,12 @@ export class AuxiliaryController {
     if (authority.conflict) {
       return { ok: false, code: "CONTROL_SNAPSHOT_CONFLICT_OWNERSHIP_REFUSED" };
     }
+    // A live controller can only return a fresh signed snapshot; if every
+    // controller returned an expired snapshot (replay/stale response), do not
+    // grant new write ownership from it even inside the read-grace window.
+    if (this.now() >= Date.parse(authority.snapshot.expiresAt)) {
+      return { ok: false, code: "EXPIRED_CONTROL_SNAPSHOT_OWNERSHIP_REFUSED" };
+    }
     const existing = authority.snapshot.payload.placements?.[partitionKey];
     if (existing && ownershipEpoch <= Number(existing.ownershipEpoch ?? 0)) {
       return { ok: false, code: "STALE_OWNERSHIP" };

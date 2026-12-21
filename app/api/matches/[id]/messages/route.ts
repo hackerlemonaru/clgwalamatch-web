@@ -2,7 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { requireVerifiedUserId } from "@/lib/auth/guard";
 import { WARM_COPY } from "@/lib/contracts/result";
-import { getDb } from "@/lib/db";
+import { withConversationRead } from "@/lib/chatmesh/dbmesh/app-router";
 import { messages } from "@/lib/db/schema";
 import { checkLimit } from "@/lib/ratelimit";
 import { getConversation, getMessages } from "@/lib/social/queries";
@@ -56,16 +56,19 @@ export async function GET(
 
   // partnerReadAt for the old UI: the legacy per-message read_at column is
   // still updated when the read watermark advances.
-  const [partnerRead] = await getDb()
-    .select({ readAt: sql<Date | null>`max(${messages.readAt})` })
-    .from(messages)
-    .where(
-      and(
-        eq(messages.matchId, id),
-        eq(messages.sender, userId),
-        sql`${messages.readAt} is not null`,
-      ),
-    );
+  const partnerRead = await withConversationRead(id, async (db) => {
+    const [row] = await db
+      .select({ readAt: sql<Date | null>`max(${messages.readAt})` })
+      .from(messages)
+      .where(
+        and(
+          eq(messages.matchId, id),
+          eq(messages.sender, userId),
+          sql`${messages.readAt} is not null`,
+        ),
+      );
+    return row ?? null;
+  });
 
   return NextResponse.json(
     {

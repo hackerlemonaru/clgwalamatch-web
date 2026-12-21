@@ -19,6 +19,14 @@ import type {
   ReceiptState,
   SyncPage,
 } from "@/lib/chatmesh/contracts";
+import {
+  copyAttachmentIntentToPartition,
+  meshAppRoutingEnabled,
+  meshRouteErrorCode,
+  resolveMessageMatchId,
+  withConversationRead,
+  withConversationTransaction,
+} from "@/lib/chatmesh/dbmesh/app-router";
 
 export type ChatResult<T> =
   | { ok: true; data: T }
@@ -46,6 +54,18 @@ export function chatFail(
   message?: string,
 ): { ok: false; code: ChatErrorCode | "INTERNAL"; message: string } {
   return { ok: false, code, message: message ?? WARM[code] ?? WARM.INTERNAL! };
+}
+
+/** Maps a DatabaseMesh routing error to the durable-API failure contract. */
+function routeFail(
+  error: unknown,
+): { ok: false; code: ChatErrorCode | "INTERNAL"; message: string } | null {
+  const code = meshRouteErrorCode(error);
+  if (!code) return null;
+  if (code === "NOT_FOUND") return chatFail("NOT_FOUND");
+  // Writer paused during transfer or partition unreachable: the client keeps the
+  // operation pending and retries the same endpoint without a DATABASE_URL change.
+  return chatFail("UNAVAILABLE");
 }
 
 const mediaKeySchema = z
@@ -89,6 +109,11 @@ export type SentChatMessage = CanonicalMessage & {
   durability: "local_commit";
 };
 
+async function messageRouteMatch(messageId: string): Promise<string | null> {
+  if (!meshAppRoutingEnabled()) return "legacy";
+  return resolveMessageMatchId(messageId);
+}
+
 /** Durable send: ACK only after the message+event+inbox+outbox transaction commits. */
 export async function sendChatMessage(
   userId: string,
@@ -113,9 +138,12 @@ export async function sendChatMessage(
   }
 
   try {
-    const result = await getDb().transaction((tx) =>
-      appendMessage(tx, { ...data, senderId: userId }),
-    );
+    const result = await withConversationTransaction(data.matchId, async (tx) => {
+      if (data.mediaKey) {
+        await copyAttachmentIntentToPartition(tx, data.mediaKey, userId, data.kind);
+      }
+      return appendMessage(tx, { ...data, senderId: userId });
+    });
 
     if (result.status === "not_found") return chatFail("NOT_FOUND");
     if (result.status === "safety_blocked") return chatFail("SAFETY_BLOCKED");
@@ -147,6 +175,15 @@ export async function sendChatMessage(
       },
     };
   } catch (error) {
+    const routed = routeFail(error);
+    if (routed) {
+      logger.warn("message_send_routing_unavailable", {
+        requestId,
+        userId,
+        error: String(error),
+      });
+      return routed;
+    }
     logger.error("message_send_failed", { requestId, userId, error: String(error) });
     return chatFail("INTERNAL");
   }
@@ -166,7 +203,9 @@ export async function editChatMessage(
   if (!parsed.success) return chatFail("VALIDATION_ERROR");
 
   try {
-    const result = await getDb().transaction((tx) =>
+    const matchId = await messageRouteMatch(parsed.data.messageId);
+    if (!matchId) return chatFail("NOT_FOUND");
+    const result = await withConversationTransaction(matchId, (tx) =>
       editMessage(tx, {
         messageId: parsed.data.messageId,
         senderId: userId,
@@ -185,6 +224,8 @@ export async function editChatMessage(
       },
     };
   } catch (error) {
+    const routed = routeFail(error);
+    if (routed) return routed;
     logger.error("message_edit_failed", { userId, error: String(error) });
     return chatFail("INTERNAL");
   }
@@ -198,7 +239,9 @@ export async function deleteChatMessage(
   if (!parsed.success) return chatFail("VALIDATION_ERROR");
 
   try {
-    const result = await getDb().transaction((tx) =>
+    const matchId = await messageRouteMatch(parsed.data.messageId);
+    if (!matchId) return chatFail("NOT_FOUND");
+    const result = await withConversationTransaction(matchId, (tx) =>
       deleteMessage(tx, { messageId: parsed.data.messageId, senderId: userId }),
     );
     if (result.status === "not_found") return chatFail("NOT_FOUND");
@@ -216,6 +259,8 @@ export async function deleteChatMessage(
       },
     };
   } catch (error) {
+    const routed = routeFail(error);
+    if (routed) return routed;
     logger.error("message_delete_failed", { userId, error: String(error) });
     return chatFail("INTERNAL");
   }
@@ -229,7 +274,9 @@ export async function hideChatMessage(
   if (!parsed.success) return chatFail("VALIDATION_ERROR");
 
   try {
-    const result = await getDb().transaction((tx) =>
+    const matchId = await messageRouteMatch(parsed.data.messageId);
+    if (!matchId) return chatFail("NOT_FOUND");
+    const result = await withConversationTransaction(matchId, (tx) =>
       hideMessage(tx, { messageId: parsed.data.messageId, userId }),
     );
     if (result.status === "not_found") return chatFail("NOT_FOUND");
@@ -237,6 +284,8 @@ export async function hideChatMessage(
     if (result.status === "conflict") return chatFail("CONFLICT");
     return { ok: true, data: { messageId: result.message.id } };
   } catch (error) {
+    const routed = routeFail(error);
+    if (routed) return routed;
     logger.error("message_hide_failed", { userId, error: String(error) });
     return chatFail("INTERNAL");
   }
@@ -256,7 +305,7 @@ export async function updateChatReceipt(
   if (!parsed.success) return chatFail("VALIDATION_ERROR");
 
   try {
-    const result = await getDb().transaction((tx) =>
+    const result = await withConversationTransaction(parsed.data.matchId, (tx) =>
       updateReceipt(tx, {
         matchId: parsed.data.matchId,
         userId,
@@ -268,6 +317,8 @@ export async function updateChatReceipt(
     if (result.status === "safety_blocked") return chatFail("SAFETY_BLOCKED");
     return { ok: true, data: { state: result.state, advanced: result.advanced } };
   } catch (error) {
+    const routed = routeFail(error);
+    if (routed) return routed;
     logger.error("receipt_failed", { userId, error: String(error) });
     return chatFail("INTERNAL");
   }
@@ -280,15 +331,22 @@ export async function getChatSync(
   if (!Number.isFinite(input.after) || input.after < 0)
     return chatFail("VALIDATION_ERROR");
   try {
-    const page = await syncConversation({
-      matchId: input.matchId,
-      userId,
-      after: Math.floor(input.after),
-      limit: input.limit,
-    });
+    const page = await withConversationRead(input.matchId, (db) =>
+      syncConversation(
+        {
+          matchId: input.matchId,
+          userId,
+          after: Math.floor(input.after),
+          limit: input.limit,
+        },
+        db,
+      ),
+    );
     if (!page) return chatFail("NOT_FOUND");
     return { ok: true, data: page };
   } catch (error) {
+    const routed = routeFail(error);
+    if (routed) return routed;
     logger.error("sync_failed", { userId, error: String(error) });
     return chatFail("INTERNAL");
   }
@@ -299,15 +357,22 @@ export async function getChatHistory(
   input: { matchId: string; before?: number | null; limit?: number },
 ): Promise<ChatResult<{ messages: CanonicalMessage[]; hasMore: boolean }>> {
   try {
-    const page = await historyPage({
-      matchId: input.matchId,
-      userId,
-      beforeSequence: input.before ?? null,
-      limit: input.limit,
-    });
+    const page = await withConversationRead(input.matchId, (db) =>
+      historyPage(
+        {
+          matchId: input.matchId,
+          userId,
+          beforeSequence: input.before ?? null,
+          limit: input.limit,
+        },
+        db,
+      ),
+    );
     if (!page) return chatFail("NOT_FOUND");
     return { ok: true, data: page };
   } catch (error) {
+    const routed = routeFail(error);
+    if (routed) return routed;
     logger.error("history_failed", { userId, error: String(error) });
     return chatFail("INTERNAL");
   }
@@ -318,20 +383,28 @@ export async function getChatReceipts(
   matchId: string,
 ): Promise<ChatResult<ReceiptState>> {
   try {
-    const db = getDb();
-    const { matches } = await import("@/lib/db/schema");
-    const { eq } = await import("drizzle-orm");
-    const [match] = await db
-      .select({ userA: matches.userA, userB: matches.userB })
-      .from(matches)
-      .where(eq(matches.id, matchId))
-      .limit(1);
-    if (!match) return chatFail("NOT_FOUND");
-    if (match.userA !== userId && match.userB !== userId) return chatFail("NOT_FOUND");
-    const partnerId = match.userA === userId ? match.userB : match.userA;
-    return { ok: true, data: await receiptState(matchId, userId, partnerId) };
+    const data = await withConversationRead(matchId, async (db) => {
+      const { matches } = await import("@/lib/db/schema");
+      const { eq } = await import("drizzle-orm");
+      const [match] = await db
+        .select({ userA: matches.userA, userB: matches.userB })
+        .from(matches)
+        .where(eq(matches.id, matchId))
+        .limit(1);
+      if (!match) return null;
+      if (match.userA !== userId && match.userB !== userId) return null;
+      const partnerId = match.userA === userId ? match.userB : match.userA;
+      return receiptState(matchId, userId, partnerId, db);
+    });
+    if (!data) return chatFail("NOT_FOUND");
+    return { ok: true, data };
   } catch (error) {
+    const routed = routeFail(error);
+    if (routed) return routed;
     logger.error("receipt_state_failed", { userId, error: String(error) });
     return chatFail("INTERNAL");
   }
 }
+
+/** Control-plane DB accessor used only for global identity/configuration routes. */
+export { getDb };

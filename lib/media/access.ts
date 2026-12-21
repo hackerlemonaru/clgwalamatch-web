@@ -1,6 +1,11 @@
 import { and, eq, or } from "drizzle-orm";
 import { getDb } from "@/lib/db";
 import {
+  meshAppRoutingEnabled,
+  meshNodeDatabases,
+  withConversationRead,
+} from "@/lib/chatmesh/dbmesh/app-router";
+import {
   blocks,
   deletionJobs,
   events,
@@ -129,7 +134,66 @@ export async function canViewMedia(
         return !(await blockedBetween(userId, event.hostId));
       }
       case "chat": {
-        const [row] = await getDb()
+        let row: { id: string; matchId: string; deletedAt: Date | null } | null = null;
+        if (meshAppRoutingEnabled()) {
+          // Chat messages live in conversation partitions. Find the row on any
+          // reachable node, then authorize against its authoritative placement.
+          for (const node of await meshNodeDatabases()) {
+            try {
+              const rows = await node.sql<
+                { id: string; match_id: string; deleted_at: Date | null }[]
+              >`
+                select id::text as id, match_id::text as match_id, deleted_at
+                from messages
+                where media_key = ${key} and sender = ${parsed.ownerId}
+                limit 1
+              `;
+              if (rows[0]) {
+                row = {
+                  id: rows[0].id,
+                  matchId: rows[0].match_id,
+                  deletedAt: rows[0].deleted_at ? new Date(rows[0].deleted_at) : null,
+                };
+                break;
+              }
+            } catch {
+              // An unreachable node must not hide a valid row on another node.
+            }
+          }
+          if (!row) {
+            if (parsed.ownerId !== userId) return false;
+            for (const node of await meshNodeDatabases()) {
+              try {
+                const jobs = await node.sql<{ id: string }[]>`
+                  select id::text as id from deletion_jobs where object_key = ${key} limit 1
+                `;
+                if (jobs[0]) return false;
+              } catch {
+                // Ignore unreachable standby for preview denial check.
+              }
+            }
+            const [job] = await getDb()
+              .select({ id: deletionJobs.id })
+              .from(deletionJobs)
+              .where(eq(deletionJobs.objectKey, key))
+              .limit(1);
+            return !job;
+          }
+          if (row.deletedAt) return false;
+          const match = await withConversationRead(row.matchId, async (pdb) => {
+            const [m] = await pdb
+              .select({ id: matches.id, userA: matches.userA, userB: matches.userB })
+              .from(matches)
+              .where(eq(matches.id, row!.matchId))
+              .limit(1);
+            return m ?? null;
+          });
+          if (!match) return false;
+          if (match.userA !== userId && match.userB !== userId) return false;
+          const otherId = match.userA === userId ? match.userB : match.userA;
+          return !(await blockedBetween(userId, otherId));
+        }
+        const [legacyRow] = await getDb()
           .select({
             id: messages.id,
             matchId: messages.matchId,
@@ -138,9 +202,7 @@ export async function canViewMedia(
           .from(messages)
           .where(and(eq(messages.mediaKey, key), eq(messages.sender, parsed.ownerId)))
           .limit(1);
-        if (!row) {
-          // The uploader may preview an attachment before it is sent, but once
-          // the object is queued for deletion it is denied to everyone.
+        if (!legacyRow) {
           if (parsed.ownerId !== userId) return false;
           const [job] = await getDb()
             .select({ id: deletionJobs.id })
@@ -149,15 +211,16 @@ export async function canViewMedia(
             .limit(1);
           return !job;
         }
-        if (row.deletedAt) return false;
-        const [match] = await getDb()
+        if (legacyRow.deletedAt) return false;
+        const [legacyMatch] = await getDb()
           .select({ id: matches.id, userA: matches.userA, userB: matches.userB })
           .from(matches)
-          .where(eq(matches.id, row.matchId))
+          .where(eq(matches.id, legacyRow.matchId))
           .limit(1);
-        if (!match) return false;
-        if (match.userA !== userId && match.userB !== userId) return false;
-        const otherId = match.userA === userId ? match.userB : match.userA;
+        if (!legacyMatch) return false;
+        if (legacyMatch.userA !== userId && legacyMatch.userB !== userId) return false;
+        const otherId =
+          legacyMatch.userA === userId ? legacyMatch.userB : legacyMatch.userA;
         return !(await blockedBetween(userId, otherId));
       }
       default:

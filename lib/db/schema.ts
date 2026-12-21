@@ -1481,6 +1481,39 @@ export const dbActivitySamples = pgTable(
   (t) => [index("db_activity_samples_time_idx").on(sql`${t.capturedAt} desc`)],
 );
 
+/** Incremental recovery log written by triggers inside routed writer transactions. */
+export const replicationChanges = pgTable(
+  "replication_changes",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    partitionKey: text("partition_key").notNull(),
+    epoch: bigint("epoch", { mode: "number" }).notNull(),
+    tableName: text("table_name").notNull(),
+    op: text("op").notNull(),
+    rowKey: text("row_key").notNull(),
+    rowData: jsonb("row_data").$type<Record<string, unknown> | null>(),
+    oldData: jsonb("old_data").$type<Record<string, unknown> | null>(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("replication_changes_partition_epoch_idx").on(t.partitionKey, t.epoch, t.id),
+  ],
+);
+
+/** Durable standby replication cursor per partition and target node. */
+export const partitionReplicationState = pgTable(
+  "partition_replication_state",
+  {
+    partitionKey: text("partition_key").notNull(),
+    targetNodeId: uuid("target_node_id").notNull(),
+    writerNodeId: uuid("writer_node_id").notNull(),
+    writerEpoch: bigint("writer_epoch", { mode: "number" }).notNull(),
+    lastChangeId: bigint("last_change_id", { mode: "number" }).notNull().default(0),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.partitionKey, t.targetNodeId] })],
+);
+
 export type User = typeof users.$inferSelect;
 export type Event = typeof events.$inferSelect;
 export type EventMember = typeof eventMembers.$inferSelect;

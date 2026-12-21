@@ -5,6 +5,12 @@ import { requireVerifiedUserId } from "@/lib/auth/guard";
 import { fail, ok, type ActionResult } from "@/lib/contracts/result";
 import { getDb } from "@/lib/db";
 import {
+  deleteAccountOnAllMeshNodes,
+  listUserMediaKeysOnMesh,
+  meshAppRoutingEnabled,
+  withConversationAdminTransaction,
+} from "@/lib/chatmesh/dbmesh/app-router";
+import {
   events,
   loginEvents,
   matches,
@@ -40,6 +46,7 @@ export async function deleteAccount(): Promise<ActionResult<null>> {
   if (!userId) return fail("AUTH_UNAUTHENTICATED");
 
   const db = getDb();
+  const mesh = meshAppRoutingEnabled();
 
   const [ownedPhotos, profile, hostedEvents, sentMedia] = await Promise.all([
     db
@@ -55,10 +62,14 @@ export async function deleteAccount(): Promise<ActionResult<null>> {
       .select({ bannerKey: events.bannerKey })
       .from(events)
       .where(eq(events.hostId, userId)),
-    db
-      .select({ mediaKey: messages.mediaKey })
-      .from(messages)
-      .where(eq(messages.sender, userId)),
+    mesh
+      ? listUserMediaKeysOnMesh(userId).then((keys) =>
+          keys.map((mediaKey) => ({ mediaKey })),
+        )
+      : db
+          .select({ mediaKey: messages.mediaKey })
+          .from(messages)
+          .where(eq(messages.sender, userId)),
   ]);
 
   const immediateKeys = new Set<string>();
@@ -72,6 +83,30 @@ export async function deleteAccount(): Promise<ActionResult<null>> {
     .select({ id: matches.id })
     .from(matches)
     .where(or(eq(matches.userA, userId), eq(matches.userB, userId)));
+
+  const partitionRemovedMatches = new Set<string>();
+  if (mesh) {
+    for (const match of userMatches) {
+      try {
+        await withConversationAdminTransaction(match.id, async (tx) => {
+          await enqueueMatchMediaDeletion(tx, {
+            matchId: match.id,
+            actorId: userId,
+            reason: "account erasure",
+          });
+          await tx.delete(matches).where(eq(matches.id, match.id));
+        });
+        partitionRemovedMatches.add(match.id);
+      } catch (error) {
+        logger.error("account_partition_erasure_failed", {
+          requestId,
+          userId,
+          matchId: match.id,
+          error: String(error).slice(0, 200),
+        });
+      }
+    }
+  }
 
   await db.transaction(async (tx) => {
     // Revocation first: no session may act for this account after commit.
@@ -102,13 +137,18 @@ export async function deleteAccount(): Promise<ActionResult<null>> {
     }
 
     // Remove every conversation the account is in and queue all attachments,
-    // including ones the other person sent in those threads.
+    // including ones the other person sent in those threads. In mesh mode the
+    // conversation rows live on their partitions (handled above); the control
+    // DB keeps the global match registry.
     for (const match of userMatches) {
-      await enqueueMatchMediaDeletion(tx, {
-        matchId: match.id,
-        actorId: userId,
-        reason: "account erasure",
-      });
+      if (mesh && !partitionRemovedMatches.has(match.id)) continue;
+      if (!mesh) {
+        await enqueueMatchMediaDeletion(tx, {
+          matchId: match.id,
+          actorId: userId,
+          reason: "account erasure",
+        });
+      }
       await tx.delete(matches).where(eq(matches.id, match.id));
     }
 
@@ -127,6 +167,20 @@ export async function deleteAccount(): Promise<ActionResult<null>> {
       await tx.update(events).set({ bannerKey: null }).where(eq(events.hostId, userId));
     }
   });
+
+  if (mesh) {
+    const tombstone = await deleteAccountOnAllMeshNodes(userId).catch((error) => ({
+      ok: false,
+      nodes: [{ nodeId: "mesh", ok: false, error: String(error).slice(0, 160) }],
+    }));
+    if (!tombstone.ok) {
+      logger.error("account_partition_tombstone_failed", {
+        requestId,
+        userId,
+        nodes: tombstone.nodes,
+      });
+    }
+  }
 
   // Best-effort immediate sweep; pending rows stay in the manifest for retry.
   const sweep = await processDeletionJobs(25).catch(() => null);

@@ -216,8 +216,12 @@ async function enqueueOutbox(
  */
 async function assertWriterAuthority(tx: Tx): Promise<void> {
   const context = effectiveWriterContext();
+  // Set the transaction-local routing context for the change-capture trigger
+  // and assert the fence in the same round trip.
   await tx.execute(
-    sql`select chatmesh_assert_writer_epoch(${context.partitionKey}, ${context.epoch}::bigint)`,
+    sql`select set_config('chatmesh.partition_key', ${context.partitionKey}, true),
+               set_config('chatmesh.writer_epoch', ${String(context.epoch)}, true),
+               chatmesh_assert_writer_epoch(${context.partitionKey}, ${context.epoch}::bigint)`,
   );
 }
 
@@ -1014,13 +1018,16 @@ export async function updateReceipt(
  * hidden messages are masked as `noop` so the cursor stays contiguous without
  * leaking the other member's private hide list.
  */
-export async function syncConversation(input: {
-  matchId: string;
-  userId: string;
-  after: number;
-  limit?: number;
-}): Promise<SyncPage | null> {
-  const db = getDb();
+export async function syncConversation(
+  input: {
+    matchId: string;
+    userId: string;
+    after: number;
+    limit?: number;
+  },
+  dbOverride?: Database,
+): Promise<SyncPage | null> {
+  const db = dbOverride ?? getDb();
   const [match] = await db
     .select({ id: matches.id, userA: matches.userA, userB: matches.userB })
     .from(matches)
@@ -1088,13 +1095,16 @@ export async function syncConversation(input: {
 }
 
 /** Bounded backward history by sequence; separate from event replay. */
-export async function historyPage(input: {
-  matchId: string;
-  userId: string;
-  beforeSequence?: number | null;
-  limit?: number;
-}): Promise<{ messages: CanonicalMessage[]; hasMore: boolean } | null> {
-  const db = getDb();
+export async function historyPage(
+  input: {
+    matchId: string;
+    userId: string;
+    beforeSequence?: number | null;
+    limit?: number;
+  },
+  dbOverride?: Database,
+): Promise<{ messages: CanonicalMessage[]; hasMore: boolean } | null> {
+  const db = dbOverride ?? getDb();
   const [match] = await db
     .select({ id: matches.id, userA: matches.userA, userB: matches.userB })
     .from(matches)
@@ -1133,8 +1143,9 @@ export async function receiptState(
   matchId: string,
   userId: string,
   partnerId: string,
+  dbOverride?: Database,
 ): Promise<ReceiptState> {
-  const db = getDb();
+  const db = dbOverride ?? getDb();
   const rows = await db
     .select({
       userId: conversationInbox.userId,
@@ -1261,6 +1272,7 @@ export async function rebuildInboxForMatch(tx: Tx, matchId: string): Promise<voi
 export async function claimOutboxBatch(
   limit = 50,
   dbOverride?: Database,
+  filter?: (row: typeof outboxEvents.$inferSelect) => boolean,
 ): Promise<(typeof outboxEvents.$inferSelect)[]> {
   const db = dbOverride ?? getDb();
   const now = new Date();
@@ -1282,6 +1294,7 @@ export async function claimOutboxBatch(
 
     const claimed: (typeof outboxEvents.$inferSelect)[] = [];
     for (const row of rows) {
+      if (filter && !filter(row)) continue;
       const leaseToken = randomUUID();
       const [updated] = await tx
         .update(outboxEvents)

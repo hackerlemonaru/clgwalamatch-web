@@ -1,24 +1,19 @@
 import { and, asc, eq, lte, sql } from "drizzle-orm";
-import { getDb } from "@/lib/db";
+import { getDb, type Database } from "@/lib/db";
 import { attachmentIntents, deletionJobs, mediaOrphans } from "@/lib/db/schema";
 import { logger } from "@/lib/observability/logger";
 import { deleteObject, storageConfigured } from "@/lib/storage/r2";
+import {
+  meshAppRoutingEnabled,
+  meshNodeDatabases,
+} from "@/lib/chatmesh/dbmesh/app-router";
 
 const MAX_ATTEMPTS_BEFORE_ALERT = 5;
 
-/**
- * Processes pending object-deletion jobs. Retries with exponential backoff;
- * a job only becomes `done` after R2 confirms the delete. Without storage
- * credentials the jobs stay pending instead of being silently marked done.
- */
-export async function processDeletionJobs(
-  limit = 25,
-): Promise<{ processed: number; done: number; failed: number; skipped?: string }> {
-  if (!storageConfigured()) {
-    return { processed: 0, done: 0, failed: 0, skipped: "storage_not_configured" };
-  }
-
-  const db = getDb();
+async function processDeletionJobsOnDb(
+  db: Database,
+  limit: number,
+): Promise<{ processed: number; done: number; failed: number }> {
   const now = new Date();
   const jobs = await db
     .select()
@@ -74,6 +69,44 @@ export async function processDeletionJobs(
   return { processed: jobs.length, done, failed };
 }
 
+/**
+ * Processes pending object-deletion jobs. In mesh mode deletion manifests live
+ * on conversation partitions, so every reachable node plus the control DB is
+ * drained. Retries with exponential backoff; a job only becomes `done` after
+ * R2 confirms the delete. Without storage credentials jobs stay pending.
+ */
+export async function processDeletionJobs(
+  limit = 25,
+): Promise<{ processed: number; done: number; failed: number; skipped?: string }> {
+  if (!storageConfigured()) {
+    return { processed: 0, done: 0, failed: 0, skipped: "storage_not_configured" };
+  }
+
+  const targets: Database[] = [];
+  if (meshAppRoutingEnabled()) {
+    for (const node of await meshNodeDatabases()) targets.push(node.db);
+  }
+  targets.push(getDb());
+
+  let processed = 0;
+  let done = 0;
+  let failed = 0;
+  const failures: string[] = [];
+  for (const db of targets) {
+    try {
+      const result = await processDeletionJobsOnDb(db, limit);
+      processed += result.processed;
+      done += result.done;
+      failed += result.failed;
+    } catch (error) {
+      failures.push(String(error).slice(0, 160));
+    }
+  }
+  return failures.length > 0 && processed === 0
+    ? { processed, done, failed, skipped: failures[0] }
+    : { processed, done, failed };
+}
+
 /** Marks expired upload intents so abandoned uploads are visible to cleanup. */
 export async function expireAttachmentIntents(): Promise<number> {
   const rows = await getDb()
@@ -89,11 +122,25 @@ export async function expireAttachmentIntents(): Promise<number> {
   return rows.length;
 }
 
-/** Count of pending deletion jobs; used by health and tests. */
+/** Count of pending deletion jobs across the control DB and mesh partitions. */
 export async function pendingDeletionCount(): Promise<number> {
-  const [row] = await getDb()
-    .select({ count: sql<number>`count(*)::int` })
-    .from(deletionJobs)
-    .where(eq(deletionJobs.status, "pending"));
-  return Number(row?.count ?? 0);
+  const targets: Database[] = [];
+  if (meshAppRoutingEnabled()) {
+    for (const node of await meshNodeDatabases()) targets.push(node.db);
+  }
+  targets.push(getDb());
+  let total = 0;
+  for (const db of targets) {
+    try {
+      const [row] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(deletionJobs)
+        .where(eq(deletionJobs.status, "pending"));
+      total += Number(row?.count ?? 0);
+    } catch {
+      // An unreachable node is reported by readyz/telemetry; never treat it as 0
+      // for routing decisions. This helper is a best-effort gauge.
+    }
+  }
+  return total;
 }

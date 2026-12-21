@@ -17,6 +17,12 @@ import {
 import { processDeletionJobs } from "@/lib/media/cleanup";
 import { logger, newRequestId } from "@/lib/observability/logger";
 import { checkLimit } from "@/lib/ratelimit";
+import {
+  meshAppRoutingEnabled,
+  provisionConversation,
+  syncBlockPair,
+  withConversationAdminTransaction,
+} from "@/lib/chatmesh/dbmesh/app-router";
 
 import { discoverBatch, loadViewer, type DiscoveryPage } from "@/lib/matching/discovery";
 
@@ -152,7 +158,9 @@ export async function likeUser(input: {
           .returning({ id: matches.id });
 
         if (created) {
-          await ensureConversation(tx, { matchId: created.id, userA: a, userB: b });
+          if (!meshAppRoutingEnabled()) {
+            await ensureConversation(tx, { matchId: created.id, userA: a, userB: b });
+          }
           value = { matched: true, matchId: created.id };
         } else {
           const [existing] = await tx
@@ -189,6 +197,16 @@ export async function likeUser(input: {
     });
     // Deliberately no revalidatePath("/discover"): the deck already advanced
     // optimistically. Only a new match touches the chat list.
+    if (outcome.value.matched && outcome.value.matchId && meshAppRoutingEnabled()) {
+      try {
+        await provisionConversation(outcome.value.matchId);
+      } catch (error) {
+        logger.error("match_partition_provision_failed", {
+          matchId: outcome.value.matchId,
+          error: String(error),
+        });
+      }
+    }
     if (outcome.value.matched) {
       revalidatePath("/chat");
     }
@@ -272,6 +290,8 @@ export async function blockUser(input: {
 
   const db = getDb();
   const [a, b] = orderedPair(userId, targetId);
+  const mesh = meshAppRoutingEnabled();
+  let meshMatchId: string | null = null;
 
   await db.transaction(async (tx) => {
     // Same lock order as like/pass: both people first, sorted by id.
@@ -306,14 +326,46 @@ export async function blockUser(input: {
         .from(matches)
         .where(eq(matches.id, existing.id))
         .for("update");
-      await enqueueMatchMediaDeletion(tx, {
-        matchId: existing.id,
-        actorId: userId,
-        reason: "block",
-      });
-      await tx.delete(matches).where(eq(matches.id, existing.id));
+      if (mesh) {
+        meshMatchId = existing.id;
+      } else {
+        await enqueueMatchMediaDeletion(tx, {
+          matchId: existing.id,
+          actorId: userId,
+          reason: "block",
+        });
+        await tx.delete(matches).where(eq(matches.id, existing.id));
+      }
     }
   });
+
+  if (mesh) {
+    if (meshMatchId) {
+      const matchId = meshMatchId;
+      try {
+        await withConversationAdminTransaction(matchId, async (tx) => {
+          await tx
+            .insert(blocks)
+            .values({ blocker: userId, blocked: targetId })
+            .onConflictDoNothing();
+          await enqueueMatchMediaDeletion(tx, {
+            matchId,
+            actorId: userId,
+            reason: "block",
+          });
+          await tx.delete(matches).where(eq(matches.id, matchId));
+        });
+      } catch (error) {
+        logger.error("block_partition_delete_failed", {
+          userId,
+          matchId: meshMatchId,
+          error: String(error),
+        });
+      }
+    } else {
+      await syncBlockPair(userId, targetId, true).catch(() => undefined);
+    }
+  }
 
   logger.info("user_blocked", { userId, targetId });
   void processDeletionJobs(10).catch(() => undefined);
@@ -335,6 +387,9 @@ export async function unblockUser(input: {
   await getDb()
     .delete(blocks)
     .where(and(eq(blocks.blocker, userId), eq(blocks.blocked, parsed.data.targetId)));
+  if (meshAppRoutingEnabled()) {
+    await syncBlockPair(userId, parsed.data.targetId, false).catch(() => undefined);
+  }
 
   revalidatePath("/settings");
   return ok(null);

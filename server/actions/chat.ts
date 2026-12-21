@@ -6,6 +6,11 @@ import { z } from "zod";
 import { requireVerifiedUserId } from "@/lib/auth/guard";
 import { fail, ok, type ActionResult, type ErrorCode } from "@/lib/contracts/result";
 import { getDb } from "@/lib/db";
+import {
+  meshAppRoutingEnabled,
+  withConversationAdminTransaction,
+  withConversationRead,
+} from "@/lib/chatmesh/dbmesh/app-router";
 import { matches, mutes } from "@/lib/db/schema";
 import { enqueueMatchMediaDeletion, lockedMatchForUser } from "@/lib/chatmesh/core/chat";
 import {
@@ -54,11 +59,14 @@ export type SentMessage = {
 };
 
 async function matchForUser(matchId: string, userId: string) {
-  const [match] = await getDb()
-    .select({ id: matches.id, userA: matches.userA, userB: matches.userB })
-    .from(matches)
-    .where(eq(matches.id, matchId))
-    .limit(1);
+  const match = await withConversationRead(matchId, async (db) => {
+    const [row] = await db
+      .select({ id: matches.id, userA: matches.userA, userB: matches.userB })
+      .from(matches)
+      .where(eq(matches.id, matchId))
+      .limit(1);
+    return row ?? null;
+  }).catch(() => null);
   if (!match) return null;
   if (match.userA !== userId && match.userB !== userId) return null;
   return { ...match, otherId: match.userA === userId ? match.userB : match.userA };
@@ -150,13 +158,28 @@ export async function setConversationMuted(input: {
   const match = await matchForUser(parsed.data.matchId, userId);
   if (!match) return fail("NOT_FOUND");
 
-  const db = getDb();
-  if (parsed.data.muted) {
-    await db.insert(mutes).values({ matchId: match.id, userId }).onConflictDoNothing();
+  if (meshAppRoutingEnabled()) {
+    await withConversationAdminTransaction(match.id, async (tx) => {
+      if (parsed.data.muted) {
+        await tx
+          .insert(mutes)
+          .values({ matchId: match.id, userId })
+          .onConflictDoNothing();
+      } else {
+        await tx
+          .delete(mutes)
+          .where(and(eq(mutes.matchId, match.id), eq(mutes.userId, userId)));
+      }
+    });
   } else {
-    await db
-      .delete(mutes)
-      .where(and(eq(mutes.matchId, match.id), eq(mutes.userId, userId)));
+    const db = getDb();
+    if (parsed.data.muted) {
+      await db.insert(mutes).values({ matchId: match.id, userId }).onConflictDoNothing();
+    } else {
+      await db
+        .delete(mutes)
+        .where(and(eq(mutes.matchId, match.id), eq(mutes.userId, userId)));
+    }
   }
 
   return ok({ muted: parsed.data.muted });
@@ -214,19 +237,38 @@ export async function unmatch(input: { matchId: string }): Promise<ActionResult<
   const parsed = z.object({ matchId: z.string().uuid() }).safeParse(input);
   if (!parsed.success) return fail("VALIDATION_FAILED");
 
-  const db = getDb();
-  const removed = await db.transaction(async (tx) => {
-    const match = await lockedMatchForUser(tx, parsed.data.matchId, userId);
-    if (!match) return null;
+  let removed: string | null = null;
+  if (meshAppRoutingEnabled()) {
+    removed = await withConversationAdminTransaction(parsed.data.matchId, async (tx) => {
+      const match = await lockedMatchForUser(tx, parsed.data.matchId, userId);
+      if (!match) return null;
+      await enqueueMatchMediaDeletion(tx, {
+        matchId: match.id,
+        actorId: userId,
+        reason: "unmatch",
+      });
+      await tx.delete(matches).where(eq(matches.id, match.id));
+      return match.id;
+    }).catch(() => null);
+    if (removed) {
+      // Control DB is authoritative for the global match registry.
+      await getDb().delete(matches).where(eq(matches.id, removed));
+    }
+  } else {
+    const db = getDb();
+    removed = await db.transaction(async (tx) => {
+      const match = await lockedMatchForUser(tx, parsed.data.matchId, userId);
+      if (!match) return null;
 
-    await enqueueMatchMediaDeletion(tx, {
-      matchId: match.id,
-      actorId: userId,
-      reason: "unmatch",
+      await enqueueMatchMediaDeletion(tx, {
+        matchId: match.id,
+        actorId: userId,
+        reason: "unmatch",
+      });
+      await tx.delete(matches).where(eq(matches.id, match.id));
+      return match.id;
     });
-    await tx.delete(matches).where(eq(matches.id, match.id));
-    return match.id;
-  });
+  }
 
   if (!removed) return fail("NOT_FOUND");
 

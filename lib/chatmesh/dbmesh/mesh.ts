@@ -37,7 +37,11 @@ export type TransferResult = {
   durationMs: number;
 };
 
-const FENCE_EXCLUDED_TABLES = new Set(["writer_fences"]);
+const FENCE_EXCLUDED_TABLES = new Set([
+  "writer_fences",
+  "replication_changes",
+  "partition_replication_state",
+]);
 
 function partitionForConversationId(conversationId: string): string {
   const digest = createHash("sha256").update(conversationId).digest("hex");

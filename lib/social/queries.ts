@@ -13,6 +13,10 @@ import {
   users,
 } from "@/lib/db/schema";
 import { ageFromDob } from "@/lib/dates";
+import {
+  meshAppRoutingEnabled,
+  withConversationRead,
+} from "@/lib/chatmesh/dbmesh/app-router";
 
 /**
  * Read models for matches, conversations and profiles. Kept in one place so a
@@ -70,6 +74,88 @@ const MAX_INBOX_ROWS = 200;
 
 export async function getMatchesForUser(userId: string): Promise<MatchSummary[]> {
   const db = getDb();
+
+  if (meshAppRoutingEnabled()) {
+    const controlRows = await db
+      .select({
+        matchId: matches.id,
+        matchedAt: matches.createdAt,
+        userA: matches.userA,
+        userB: matches.userB,
+      })
+      .from(matches)
+      .where(or(eq(matches.userA, userId), eq(matches.userB, userId)))
+      .orderBy(desc(matches.createdAt))
+      .limit(MAX_INBOX_ROWS);
+    if (controlRows.length === 0) return [];
+    const otherIds = controlRows.map((row) =>
+      row.userA === userId ? row.userB : row.userA,
+    );
+    const people = await db
+      .select(personColumns())
+      .from(users)
+      .leftJoin(colleges, eq(users.collegeId, colleges.id))
+      .where(inArray(users.id, otherIds));
+    const peopleById = new Map(people.map((person) => [person.userId, person]));
+    const partitionRows = await Promise.all(
+      controlRows.map(async (row) => {
+        const state = await withConversationRead(row.matchId, async (pdb) => {
+          const [inbox] = await pdb
+            .select({
+              lastActivityAt: conversationInbox.lastActivityAt,
+              lastMessageAt: conversationInbox.lastMessageAt,
+              lastPreview: conversationInbox.lastPreview,
+              lastFromMe: conversationInbox.lastFromMe,
+              lastKind: conversationInbox.lastKind,
+              unreadCount: conversationInbox.unreadCount,
+            })
+            .from(conversationInbox)
+            .where(
+              and(
+                eq(conversationInbox.matchId, row.matchId),
+                eq(conversationInbox.userId, userId),
+              ),
+            )
+            .limit(1);
+          const [mute] = await pdb
+            .select({ userId: mutes.userId })
+            .from(mutes)
+            .where(and(eq(mutes.matchId, row.matchId), eq(mutes.userId, userId)))
+            .limit(1);
+          return { inbox: inbox ?? null, muted: Boolean(mute) };
+        });
+        return { row, state };
+      }),
+    );
+    partitionRows.sort((a, b) => {
+      const aTime = (a.state.inbox?.lastActivityAt ?? a.row.matchedAt).getTime();
+      const bTime = (b.state.inbox?.lastActivityAt ?? b.row.matchedAt).getTime();
+      return bTime - aTime;
+    });
+    return partitionRows.flatMap(({ row, state }) => {
+      const otherId = row.userA === userId ? row.userB : row.userA;
+      const person = peopleById.get(otherId);
+      if (!person) return [];
+      return [
+        {
+          userId: person.userId,
+          name: person.name,
+          collegeName: person.collegeName,
+          collegeCity: person.collegeCity,
+          photo: person.photo,
+          age: ageFromDob(person.dob),
+          matchId: row.matchId,
+          matchedAt: row.matchedAt,
+          lastMessage: state.inbox?.lastPreview ?? null,
+          lastMessageAt: state.inbox?.lastMessageAt ?? null,
+          lastFromMe: state.inbox?.lastFromMe ?? false,
+          lastKind: state.inbox?.lastKind ?? null,
+          muted: state.muted,
+          unread: Number(state.inbox?.unreadCount ?? 0),
+        },
+      ];
+    });
+  }
 
   const rows = await db
     .select({
@@ -229,6 +315,32 @@ export async function getConversation(
 
   const otherId = match.userA === userId ? match.userB : match.userA;
 
+  const mesh = meshAppRoutingEnabled();
+  let meshMuted = false;
+  let meshReceiptRead = 0;
+  if (mesh) {
+    const partitionState = await withConversationRead(match.id, async (pdb) => {
+      const [mute] = await pdb
+        .select({ userId: mutes.userId })
+        .from(mutes)
+        .where(and(eq(mutes.matchId, match.id), eq(mutes.userId, userId)))
+        .limit(1);
+      const [receipt] = await pdb
+        .select({ read: conversationInbox.lastReadSequence })
+        .from(conversationInbox)
+        .where(
+          and(
+            eq(conversationInbox.matchId, match.id),
+            eq(conversationInbox.userId, otherId),
+          ),
+        )
+        .limit(1);
+      return { muted: Boolean(mute), read: Number(receipt?.read ?? 0) };
+    });
+    meshMuted = partitionState.muted;
+    meshReceiptRead = partitionState.read;
+  }
+
   const [personRows, blockedRows, mutedRows, receiptRows] = await Promise.all([
     db
       .select({
@@ -250,21 +362,25 @@ export async function getConversation(
       .from(blocks)
       .where(and(eq(blocks.blocker, userId), eq(blocks.blocked, otherId)))
       .limit(1),
-    db
-      .select({ userId: mutes.userId })
-      .from(mutes)
-      .where(and(eq(mutes.matchId, match.id), eq(mutes.userId, userId)))
-      .limit(1),
-    db
-      .select({ read: conversationInbox.lastReadSequence })
-      .from(conversationInbox)
-      .where(
-        and(
-          eq(conversationInbox.matchId, match.id),
-          eq(conversationInbox.userId, otherId),
-        ),
-      )
-      .limit(1),
+    mesh
+      ? Promise.resolve([{ userId: meshMuted ? userId : null }].filter((x) => x.userId))
+      : db
+          .select({ userId: mutes.userId })
+          .from(mutes)
+          .where(and(eq(mutes.matchId, match.id), eq(mutes.userId, userId)))
+          .limit(1),
+    mesh
+      ? Promise.resolve([{ read: meshReceiptRead }])
+      : db
+          .select({ read: conversationInbox.lastReadSequence })
+          .from(conversationInbox)
+          .where(
+            and(
+              eq(conversationInbox.matchId, match.id),
+              eq(conversationInbox.userId, otherId),
+            ),
+          )
+          .limit(1),
   ]);
 
   const person = personRows[0];
@@ -321,56 +437,58 @@ export async function getMessages(
   sinceIso?: string | null,
   limit = 50,
 ): Promise<ChatMessage[]> {
-  const db = getDb();
+  return withConversationRead(matchId, async (db) => {
+    const [match] = await db
+      .select({ id: matches.id, userA: matches.userA, userB: matches.userB })
+      .from(matches)
+      .where(eq(matches.id, matchId))
+      .limit(1);
 
-  const [match] = await db
-    .select({ id: matches.id, userA: matches.userA, userB: matches.userB })
-    .from(matches)
-    .where(eq(matches.id, matchId))
-    .limit(1);
+    if (!match || (match.userA !== userId && match.userB !== userId)) return [];
 
-  if (!match || (match.userA !== userId && match.userB !== userId)) return [];
+    const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
+    const since = sinceIso ? new Date(sinceIso) : null;
+    const after = since && !Number.isNaN(since.getTime()) ? since : null;
 
-  const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
-  const since = sinceIso ? new Date(sinceIso) : null;
-  const after = since && !Number.isNaN(since.getTime()) ? since : null;
+    const visible = sql`not exists (select 1 from message_hides h where h.message_id = ${messages.id} and h.user_id = ${userId})`;
 
-  const visible = sql`not exists (select 1 from message_hides h where h.message_id = ${messages.id} and h.user_id = ${userId})`;
+    const columns = {
+      id: messages.id,
+      body: messages.body,
+      sender: messages.sender,
+      createdAt: messages.createdAt,
+      readAt: messages.readAt,
+      kind: messages.kind,
+      mediaKey: messages.mediaKey,
+      mediaMime: messages.mediaMime,
+      durationMs: messages.durationMs,
+      editedAt: messages.editedAt,
+      deletedAt: messages.deletedAt,
+      sequence: sql<number>`coalesce(${messages.sequence}, 0)`,
+      revision: messages.revision,
+    };
 
-  const columns = {
-    id: messages.id,
-    body: messages.body,
-    sender: messages.sender,
-    createdAt: messages.createdAt,
-    readAt: messages.readAt,
-    kind: messages.kind,
-    mediaKey: messages.mediaKey,
-    mediaMime: messages.mediaMime,
-    durationMs: messages.durationMs,
-    editedAt: messages.editedAt,
-    deletedAt: messages.deletedAt,
-    sequence: sql<number>`coalesce(${messages.sequence}, 0)`,
-    revision: messages.revision,
-  };
+    if (after) {
+      const rows = await db
+        .select(columns)
+        .from(messages)
+        .where(
+          and(eq(messages.matchId, matchId), gte(messages.createdAt, after), visible),
+        )
+        .orderBy(messages.createdAt, messages.id)
+        .limit(bounded);
+      return rows;
+    }
 
-  if (after) {
     const rows = await db
       .select(columns)
       .from(messages)
-      .where(and(eq(messages.matchId, matchId), gte(messages.createdAt, after), visible))
-      .orderBy(messages.createdAt, messages.id)
+      .where(and(eq(messages.matchId, matchId), visible))
+      .orderBy(desc(messages.sequence), desc(messages.createdAt))
       .limit(bounded);
-    return rows;
-  }
 
-  const rows = await db
-    .select(columns)
-    .from(messages)
-    .where(and(eq(messages.matchId, matchId), visible))
-    .orderBy(desc(messages.sequence), desc(messages.createdAt))
-    .limit(bounded);
-
-  return rows.reverse();
+    return rows.reverse();
+  });
 }
 
 export type OwnProfile = {

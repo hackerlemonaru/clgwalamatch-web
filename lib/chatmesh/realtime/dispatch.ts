@@ -1,8 +1,19 @@
 import { withDbFeature } from "@/lib/db/metrics";
 import { and, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { getDb } from "@/lib/db";
-import { matches, outboxDeliveries, outboxEvents, providerNodes } from "@/lib/db/schema";
+import {
+  databasePlacements,
+  matches,
+  outboxDeliveries,
+  outboxEvents,
+  providerNodes,
+} from "@/lib/db/schema";
 import { claimOutboxBatch } from "@/lib/chatmesh/core/chat";
+import {
+  meshAppRoutingEnabled,
+  meshNodeDatabases,
+} from "@/lib/chatmesh/dbmesh/app-router";
+import { DatabaseMesh } from "@/lib/chatmesh/dbmesh/mesh";
 import { latestQuotaAssessments } from "@/lib/chatmesh/registry";
 import {
   admissionRank,
@@ -280,14 +291,24 @@ async function leaseStillOwned(
  * publishing and updates are conditional on that claim. Hints carry an
  * idempotency key; external side effects remain at-least-once.
  */
-export async function dispatchOutbox(
+async function dispatchOutboxInternal(
   options: {
     limit?: number;
     publishers?: HintPublisher[];
   } = {},
+  nodeDb?: ReturnType<typeof getDb>,
+  ownedPartitions?: Set<string>,
 ): Promise<DispatchResult> {
   const limit = Math.min(200, Math.max(1, options.limit ?? 50));
-  const rows = await claimOutboxBatch(limit);
+  const rows = await claimOutboxBatch(
+    limit,
+    nodeDb,
+    ownedPartitions
+      ? (row) =>
+          !row.conversationId ||
+          ownedPartitions.has(DatabaseMesh.partitionForConversation(row.conversationId))
+      : undefined,
+  );
   if (rows.length === 0) {
     return {
       claimed: 0,
@@ -319,7 +340,7 @@ export async function dispatchOutbox(
     }
   }
 
-  const db = getDb();
+  const db = nodeDb ?? getDb();
   let published = 0;
   let failed = 0;
   let skippedDestinations = 0;
@@ -596,6 +617,66 @@ export async function dispatchOutbox(
     skippedDestinations,
     deliveries,
   };
+}
+
+export async function dispatchOutbox(
+  options: {
+    limit?: number;
+    publishers?: HintPublisher[];
+  } = {},
+): Promise<DispatchResult> {
+  if (!meshAppRoutingEnabled() || options.publishers) {
+    return dispatchOutboxInternal(options);
+  }
+  const total: DispatchResult = {
+    claimed: 0,
+    published: 0,
+    failed: 0,
+    adapters: 0,
+    skippedDestinations: 0,
+    deliveries: 0,
+  };
+  const control = getDb();
+  const placements = await control
+    .select({
+      partitionKey: databasePlacements.partitionKey,
+      writerNodeId: databasePlacements.writerNodeId,
+      migrationState: databasePlacements.migrationState,
+    })
+    .from(databasePlacements);
+  let processed = 0;
+  for (const node of await meshNodeDatabases()) {
+    const owned = new Set(
+      placements
+        .filter((p) => p.writerNodeId === node.nodeId && p.migrationState === "steady")
+        .map((p) => p.partitionKey),
+    );
+    try {
+      // Only claim rows on the node that owns the conversation partition;
+      // standby replicas never publish duplicate hints.
+      const result = await dispatchOutboxInternal(
+        options,
+        node.db as unknown as ReturnType<typeof getDb>,
+        owned,
+      );
+      total.claimed += result.claimed;
+      total.published += result.published;
+      total.failed += result.failed;
+      total.adapters = Math.max(total.adapters, result.adapters);
+      total.skippedDestinations += result.skippedDestinations;
+      total.deliveries += result.deliveries;
+      processed += 1;
+    } catch (error) {
+      logger.warn("outbox_partition_dispatch_failed", {
+        nodeId: node.nodeId,
+        error: String(error).slice(0, 200),
+      });
+    }
+  }
+  if (processed === 0 && placements.length > 0) {
+    logger.error("outbox_no_reachable_partition", { placements: placements.length });
+  }
+  return total;
 }
 
 /**

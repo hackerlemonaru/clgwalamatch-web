@@ -418,6 +418,16 @@ async function collectSupabase(
       notes: `live_allocations=${local.connections};provider_config_http=${configResponseStatus ?? "none"};${durableNotes}`,
     }),
     conservativeBudget({
+      dimension: "concurrent_channels",
+      limit: freeLimits.concurrent_channels ?? maxConnections,
+      localUsed: local.channels,
+      headroomFraction: 0.05,
+      metricKind: "current",
+      resetsAt: null,
+      confidence: 0.55,
+      notes: `live_allocations=${local.channels};provider_config_http=${configResponseStatus ?? "none"};${durableNotes}`,
+    }),
+    conservativeBudget({
       dimension: "realtime_messages_month",
       limit: freeLimits.realtime_messages_month ?? 2_000_000,
       localUsed: localMessages,
@@ -451,6 +461,54 @@ async function collectSupabase(
     }),
   ];
   return { samples, measured: false };
+}
+
+async function collectGateway(
+  db: Database,
+  node: { id: string; name: string },
+  config: Record<string, unknown>,
+): Promise<{ samples: SampleInput[]; measured: boolean }> {
+  const freeLimits = (config.freeLimits ?? {}) as Record<string, number>;
+  const limit = Math.max(
+    1,
+    Number(config.maxConnections ?? freeLimits.concurrent_connections ?? 750) || 750,
+  );
+  const [local, durable] = await Promise.all([
+    localCurrentUsage(db, node),
+    durableUsage(db, node),
+  ]);
+  const durableNotes =
+    `durable_period=${durable.periodStart};publish=${durable.publishOperations};` +
+    `deliveries=${durable.deliveryOperations};retries=${durable.publishRetries};` +
+    `failures=${durable.publishFailures};rejections=${durable.providerRejections};` +
+    `allocations=${durable.connectionAllocations};mau=${durable.mauMonth}`;
+  // Self-hosted WebSocket gateway: admission uses locally tracked allocations
+  // plus explicit headroom; no provider usage API exists for this node.
+  return {
+    samples: [
+      conservativeBudget({
+        dimension: "concurrent_connections",
+        limit,
+        localUsed: local.connections,
+        headroomFraction: 0.05,
+        metricKind: "current",
+        resetsAt: null,
+        confidence: 0.5,
+        notes: `live_allocations=${local.connections};self_hosted_gateway;${durableNotes}`,
+      }),
+      conservativeBudget({
+        dimension: "concurrent_channels",
+        limit,
+        localUsed: local.channels,
+        headroomFraction: 0.05,
+        metricKind: "current",
+        resetsAt: null,
+        confidence: 0.5,
+        notes: `live_allocations=${local.channels};self_hosted_gateway;${durableNotes}`,
+      }),
+    ],
+    measured: false,
+  };
 }
 
 async function collectNeon(
@@ -586,6 +644,8 @@ async function main() {
         else if (node.kind === "supabase")
           result = await collectSupabase(db, node, node.config);
         else if (node.kind === "neon") result = await collectNeon(node.config);
+        else if (node.kind === "laptop-gateway")
+          result = await collectGateway(db, node, node.config);
       } catch (error) {
         console.error(
           `${node.kind}/${node.name}: collector failed: ${

@@ -636,6 +636,8 @@ export class RealtimeConnectionManager {
   private connection: ConnectionHandle | null = null;
   private connectionProviderId: string | null = null;
   private connectionId: string | null = null;
+  private readonly pendingSessionEnds = new Set<string>();
+  private flushingSessionEnds = false;
   private providerIndex = 0;
   private attempt = 0;
   private authBlocked = false;
@@ -1119,6 +1121,7 @@ export class RealtimeConnectionManager {
           this.setState("connected");
           this.startHealthLoop();
           this.reportSession(provider, true, allocation);
+          void this.flushSessionEnds();
           return;
         }
         lastError = result.error;
@@ -1499,6 +1502,7 @@ export class RealtimeConnectionManager {
   private startHealthLoop(): void {
     if (this.healthTimer) this.clearIntervalFn(this.healthTimer);
     this.healthTimer = this.setIntervalFn(() => {
+      void this.flushSessionEnds();
       const handle = this.connection;
       if (!handle) return;
       if (handle.expiresAt && handle.expiresAt - 45_000 <= this.now()) {
@@ -1613,22 +1617,47 @@ export class RealtimeConnectionManager {
   private reportSessionEnd(providerId: string | null): void {
     if (!this.fetchImpl || !this.connectionId || !providerId) return;
     this.metrics.detaches += 1;
+    this.pendingSessionEnds.add(this.connectionId);
+    void this.flushSessionEnds();
+  }
+
+  /**
+   * Closes sessions that could not be released while the browser was offline.
+   * Keeps active-lease accounting truthful after reconnect or provider switch.
+   */
+  private async flushSessionEnds(): Promise<void> {
+    if (
+      this.flushingSessionEnds ||
+      !this.fetchImpl ||
+      this.pendingSessionEnds.size === 0
+    ) {
+      return;
+    }
+    this.flushingSessionEnds = true;
     try {
-      void this.fetchImpl("/api/chatmesh/realtime/session", {
-        method: "DELETE",
-        headers: { "content-type": "application/json" },
-        credentials: "same-origin",
-        keepalive: true,
-        body: JSON.stringify({ connectionId: this.connectionId }),
-      }).catch(() => undefined);
-    } catch {
-      // ignore
+      for (const connectionId of [...this.pendingSessionEnds]) {
+        try {
+          const res = await this.fetchImpl("/api/chatmesh/realtime/session", {
+            method: "DELETE",
+            headers: { "content-type": "application/json" },
+            credentials: "same-origin",
+            keepalive: true,
+            body: JSON.stringify({ connectionId }),
+          });
+          if (res.ok || res.status === 404) this.pendingSessionEnds.delete(connectionId);
+        } catch {
+          // Offline: retry on the next online event or health tick.
+        }
+      }
+    } finally {
+      this.flushingSessionEnds = false;
     }
   }
 
   /* --------------------------- external events --------------------------- */
 
   handleOnline(): void {
+    void this.flushSessionEnds();
     if (this.destroyed || this.subscribers.size === 0) return;
     this.attempt = 0;
     if (this.authBlocked && this.refreshConfig) {

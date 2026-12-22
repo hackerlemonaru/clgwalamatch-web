@@ -485,7 +485,7 @@ export async function releaseExpiredReservations(db: Database): Promise<number> 
     .where(
       and(
         isNull(budgetReservations.releasedAt),
-        sql`${budgetReservations.expiresAt} <= ${now}`,
+        sql`${budgetReservations.expiresAt} <= now()`,
       ),
     )
     .returning({ id: budgetReservations.id });

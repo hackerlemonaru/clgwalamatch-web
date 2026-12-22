@@ -455,6 +455,8 @@ export async function promoteStagedPartition(input: {
   snapshot: PartitionSnapshot;
   /** When set, records a verified baseline/checkpoint on the target. */
   recordBaselineFromNodeId?: string | null;
+  /** Reset a restored standby target's writer fence to the snapshot source epoch. */
+  resetFenceToSourceEpoch?: boolean;
   onAfterDelete?: () => Promise<void> | void;
   onAfterInsert?: () => Promise<void> | void;
 }): Promise<{ rows: number; checksums: number; digest: string }> {
@@ -586,36 +588,39 @@ export async function promoteStagedPartition(input: {
       // superseded and must not accumulate after ownership moves away.
       await tx`delete from replication_changes where partition_key = ${partitionKey}`;
       await tx`delete from replication_work where partition_key = ${partitionKey}`;
-      // A standby restored from the current writer must be fenced at that
-      // writer's epoch. A node that was a previous writer can retain a higher
-      // source-fence epoch; replication apply would reject the authorized
-      // writer's batches as stale. Old writer epochs remain rejected because
-      // writer authority requires exact epoch equality.
-      await tx`
-        insert into writer_fences
-          (partition_key, active_epoch, fenced_by, updated_at)
-        values (${partitionKey}, ${snapshot.sourceEpoch}::bigint, 'mesh_baseline_standby', now())
-        on conflict (partition_key) do update set
-          previous_epoch = case
-            when writer_fences.active_epoch > excluded.active_epoch
-              then writer_fences.active_epoch
-            else writer_fences.previous_epoch
-          end,
-          active_epoch = least(writer_fences.active_epoch, excluded.active_epoch),
-          fencing_token = case
-            when writer_fences.active_epoch > excluded.active_epoch then null
-            else writer_fences.fencing_token
-          end,
-          authority_valid_until = case
-            when writer_fences.active_epoch > excluded.active_epoch then null
-            else writer_fences.authority_valid_until
-          end,
-          fenced_by = case
-            when writer_fences.active_epoch > excluded.active_epoch then excluded.fenced_by
-            else writer_fences.fenced_by
-          end,
-          updated_at = now()
-      `;
+      if (input.resetFenceToSourceEpoch) {
+        // A standby restored from the current writer must be fenced at that
+        // writer's epoch. A node that was a previous writer can retain a higher
+        // source-fence epoch; replication apply would reject the authorized
+        // writer's batches as stale. Old writer epochs remain rejected because
+        // writer authority requires exact epoch equality. Never do this on an
+        // ownership transfer: the promoted target is already at the new epoch.
+        await tx`
+          insert into writer_fences
+            (partition_key, active_epoch, fenced_by, updated_at)
+          values (${partitionKey}, ${snapshot.sourceEpoch}::bigint, 'mesh_baseline_standby', now())
+          on conflict (partition_key) do update set
+            previous_epoch = case
+              when writer_fences.active_epoch > excluded.active_epoch
+                then writer_fences.active_epoch
+              else writer_fences.previous_epoch
+            end,
+            active_epoch = least(writer_fences.active_epoch, excluded.active_epoch),
+            fencing_token = case
+              when writer_fences.active_epoch > excluded.active_epoch then null
+              else writer_fences.fencing_token
+            end,
+            authority_valid_until = case
+              when writer_fences.active_epoch > excluded.active_epoch then null
+              else writer_fences.authority_valid_until
+            end,
+            fenced_by = case
+              when writer_fences.active_epoch > excluded.active_epoch then excluded.fenced_by
+              else writer_fences.fenced_by
+            end,
+            updated_at = now()
+        `;
+      }
       await tx`
         insert into replication_baselines
           (partition_key, source_node_id, transfer_id, baseline_epoch, tables, rows, checksum, verified, verified_at)

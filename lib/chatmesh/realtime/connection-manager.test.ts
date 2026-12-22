@@ -399,7 +399,7 @@ describe("centralized realtime connection manager", () => {
     const calls: { url: string; method: string; body?: string }[] = [];
     const future = new Date(Date.now() + 600_000).toISOString();
     const jwtToken = jwt({ exp: Math.floor(Date.now() / 1000) + 600 });
-    const fetchImpl = (async (input: RequestInfo | URL, _init?: RequestInit) => {
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       calls.push({
         url,

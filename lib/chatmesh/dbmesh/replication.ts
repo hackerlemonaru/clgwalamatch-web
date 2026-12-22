@@ -1267,6 +1267,7 @@ export async function establishReplicationBaseline(input: {
     target,
     snapshot,
     recordBaselineFromNodeId: source.id,
+    resetFenceToSourceEpoch: true,
   });
   await cleanupPartitionStaging(target, input.partitionKey);
   return {

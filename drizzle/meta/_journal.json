@@ -155,6 +155,13 @@
       "when": 1797900000000,
       "tag": "0021_chatmesh_outbox_coalescing",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1797950000000,
+      "tag": "0022_chatmesh_quota_counters",
+      "breakpoints": true
     }
   ]
 }

@@ -262,6 +262,7 @@ export async function recordQuotaSample(
     unknown,
     confidence: sample.confidence ?? null,
     metricKind: sample.metricKind ?? "cumulative",
+    notes: sample.notes ? String(sample.notes).slice(0, 500) : null,
     measuredAt: new Date(sample.measuredAt),
     resetsAt: sample.resetsAt ? new Date(sample.resetsAt) : null,
   });
@@ -274,7 +275,7 @@ export async function latestQuotaAssessments(
 ): Promise<QuotaAssessment[]> {
   const rowsRaw = await db.execute(sql`
     select dimension, limit_value, used_value, reserved_value, source, unknown,
-           confidence, metric_kind, measured_at, resets_at, rn
+           confidence, metric_kind, notes, measured_at, resets_at, rn
     from (
       select s.*,
              row_number() over (partition by dimension order by measured_at desc, id desc) as rn
@@ -297,6 +298,7 @@ export async function latestQuotaAssessments(
     unknown: boolean;
     confidence: number | string | null;
     metric_kind: string;
+    notes: string | null;
     measured_at: Date | string;
     resets_at: Date | string | null;
     rn: number | string;
@@ -346,6 +348,7 @@ export async function latestQuotaAssessments(
           unknown: Boolean(current.unknown),
           confidence: current.confidence === null ? null : Number(current.confidence),
           metricKind: (current.metric_kind as QuotaMetricKind) ?? "cumulative",
+          notes: current.notes ?? null,
           previous: previousSample,
         },
         now,

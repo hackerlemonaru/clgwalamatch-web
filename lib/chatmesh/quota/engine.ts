@@ -37,6 +37,8 @@ export type QuotaSample = {
   unknown?: boolean;
   confidence?: number | null;
   metricKind?: QuotaMetricKind;
+  /** Reconciliation / provider-response context shown with the assessment. */
+  notes?: string | null;
   /** Previous sample for the same dimension, used for burn-rate forecasts. */
   previous?: { used: number | null; measuredAt: string } | null;
 };
@@ -55,6 +57,7 @@ export type QuotaAssessment = {
   preferOther: boolean;
   confidence: number | null;
   metricKind: QuotaMetricKind;
+  notes?: string | null;
 };
 
 export type QuotaThresholds = {
@@ -195,6 +198,7 @@ export function assessQuota(
       preferOther: false,
       confidence: 0,
       metricKind,
+      notes: sample.notes ?? null,
     };
   }
 
@@ -262,6 +266,7 @@ export function assessQuota(
     preferOther,
     confidence,
     metricKind,
+    notes: sample.notes ?? null,
   };
 }
 

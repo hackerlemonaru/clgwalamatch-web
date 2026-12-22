@@ -2,10 +2,10 @@ import { writeFileSync } from "node:fs";
 import { sql } from "drizzle-orm";
 import { snapshotDbMetrics, withDbFeature } from "@/lib/db/metrics";
 /**
- * Quota collector: reads usage from provider APIs where available and writes
- * provider_quota_samples rows.
+ * Quota collector: reads provider usage where available, reconciles it with
+ * durable month-to-date counters, and writes provider_quota_samples rows.
  *
- * Phase 4 rules:
+ * Accounting rules:
  * - Unknown usage stays unknown (used = null, source = "unknown"), never 0.
  * - Actual plan limits are encoded per provider:
  *   Ably Free (Nov 2026): 500 concurrent connections, 500 concurrent channels,
@@ -13,6 +13,14 @@ import { snapshotDbMetrics, withDbFeature } from "@/lib/db/metrics";
  *   Supabase Free: 2 projects/org, 500 MB DB, 5 GB egress, 200 realtime users.
  *   Neon Free: 100 projects, 10 branches, 100 CU-hours, 1 GB storage/project,
  *   5 GB egress, 5 min autosuspend.
+ * - Monthly cumulative dimensions use durable provider_usage_counters (publish
+ *   operations, deliveries, retries, rejections, connection allocations and
+ *   distinct monthly users) accumulated at each real operation. They do not
+ *   depend on seven-day disposable outbox rows.
+ * - Where a provider returns measured usage, the collector records the
+ *   conservative maximum of provider value and local durable counter, with
+ *   reconciliation notes. Where it does not, the value is labelled "estimate"
+ *   with an explicit confidence and headroom, never a fabricated zero.
  *
  * Usage:
  *   DATABASE_URL=postgres://... pnpm tsx scripts/chatmesh/collect-quota.ts
@@ -25,6 +33,7 @@ import { getDb, type Database } from "@/lib/db";
 import { providerNodes } from "@/lib/db/schema";
 import { latestQuotaAssessments, recordQuotaSample } from "@/lib/chatmesh/registry";
 import { combineAdmission, type QuotaSample } from "@/lib/chatmesh/quota/engine";
+import { readDurableMonthlyUsage } from "@/lib/chatmesh/quota/counters";
 
 type SampleInput = Omit<QuotaSample, "measuredAt"> & { measuredAt?: string };
 
@@ -33,19 +42,27 @@ function monthEnd(): string {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)).toISOString();
 }
 
+type FetchResult = { data: unknown | null; status: number | null; error: string | null };
+
 async function fetchJson(
   url: string,
   headers: Record<string, string>,
-): Promise<unknown | null> {
+): Promise<FetchResult> {
   try {
     const res = await fetch(url, {
       headers: { accept: "application/json", ...headers },
       signal: AbortSignal.timeout(12_000),
     });
-    if (!res.ok) return null;
-    return (await res.json()) as unknown;
-  } catch {
-    return null;
+    if (!res.ok) {
+      return { data: null, status: res.status, error: `http_${res.status}` };
+    }
+    return { data: (await res.json()) as unknown, status: res.status, error: null };
+  } catch (error) {
+    return {
+      data: null,
+      status: null,
+      error: error instanceof Error ? error.message.slice(0, 80) : "fetch_failed",
+    };
   }
 }
 
@@ -54,6 +71,7 @@ function unknownSample(
   limit: number,
   resetsAt: string | null,
   metricKind: QuotaSample["metricKind"] = "cumulative",
+  notes?: string,
 ): SampleInput {
   return {
     dimension,
@@ -62,16 +80,18 @@ function unknownSample(
     unknown: true,
     reserved: 0,
     source: "unknown",
+    confidence: 0,
     metricKind,
     resetsAt,
+    notes: notes ?? null,
   };
 }
 
 /**
- * Conservative admission budget when the provider does not expose current
- * usage: locally tracked allocations are a known lower bound, plus an explicit
- * headroom fraction for usage this database cannot see (stale clients, other
- * tooling). The estimate is never zero and keeps the engine's reserve intact.
+ * Conservative admission budget when current usage cannot be measured
+ * directly: durable locally observed usage plus explicit headroom for usage
+ * this database cannot see (stale clients, other tooling). The estimate is
+ * labelled estimate with a confidence; it is never presented as measured.
  */
 function conservativeBudget(input: {
   dimension: string;
@@ -80,6 +100,8 @@ function conservativeBudget(input: {
   headroomFraction: number;
   metricKind: SampleInput["metricKind"];
   resetsAt: string | null;
+  confidence?: number;
+  notes?: string;
 }): SampleInput {
   // Fractional limits (for example storage in GB) must keep fractional
   // headroom; only count-like limits are rounded up to at least one unit.
@@ -91,9 +113,10 @@ function conservativeBudget(input: {
     used: Math.min(input.limit, input.localUsed + headroom),
     reserved: 0,
     source: "estimate",
-    confidence: 0.5,
+    confidence: input.confidence ?? 0.55,
     metricKind: input.metricKind,
     resetsAt: input.resetsAt,
+    notes: input.notes ?? null,
   };
 }
 
@@ -104,15 +127,14 @@ function rowsOf(value: unknown): Row[] {
   ) as Row[];
 }
 
-/** Locally tracked connections, channels, monthly messages and MAU for one node. */
-async function localUsage(
+/** Locally tracked live connections, channels and session users for one node. */
+async function localCurrentUsage(
   db: Database,
-  node: { id: string; kind: string; name: string },
+  node: { id: string },
 ): Promise<{
   connections: number;
   channels: number;
-  messagesMonth: number;
-  mauMonth: number;
+  sessionMauMonth: number;
 }> {
   const sessionRows = rowsOf(
     await db.execute(sql`
@@ -122,7 +144,7 @@ async function localUsage(
         (select coalesce(sum(jsonb_array_length(channels)), 0) from realtime_sessions
           where provider_node_id = ${node.id}::uuid and state = 'active' and expires_at > now())::int as active_channels,
         (select count(distinct user_id) from realtime_sessions
-          where provider_node_id = ${node.id}::uuid and connected_at >= date_trunc('month', now()))::int as mau_month
+          where provider_node_id = ${node.id}::uuid and connected_at >= date_trunc('month', now() at time zone 'utc') at time zone 'utc')::int as mau_month
     `),
   );
   const reservationRows = rowsOf(
@@ -134,18 +156,6 @@ async function localUsage(
       where node_id = ${node.id}::uuid and released_at is null and expires_at > now()
     `),
   );
-  const publisherPrefix =
-    node.kind === "supabase"
-      ? `supabase:${node.name.replace(/^supabase-/, "")}|%`
-      : `${node.name}|%`;
-  const deliveryRows = rowsOf(
-    await db.execute(sql`
-      select count(*)::int as n from outbox_deliveries
-      where target like ${publisherPrefix}
-        and status = 'delivered'
-        and delivered_at >= date_trunc('month', now())
-    `),
-  );
   return {
     connections:
       Number(sessionRows[0]?.active_connections ?? 0) +
@@ -153,9 +163,16 @@ async function localUsage(
     channels:
       Number(sessionRows[0]?.active_channels ?? 0) +
       Number(reservationRows[0]?.chan_reserved ?? 0),
-    messagesMonth: Number(deliveryRows[0]?.n ?? 0),
-    mauMonth: Number(sessionRows[0]?.mau_month ?? 0),
+    sessionMauMonth: Number(sessionRows[0]?.mau_month ?? 0),
   };
+}
+
+/** Durable month-to-date counters for one node (survives outbox expiry). */
+async function durableUsage(db: Database, node: { id: string }) {
+  return readDurableMonthlyUsage(
+    db as unknown as Parameters<typeof readDurableMonthlyUsage>[0],
+    node.id,
+  );
 }
 
 async function collectAbly(
@@ -171,9 +188,22 @@ async function collectAbly(
     messages: freeLimits.realtime_messages_month ?? 6_000_000,
     connections: freeLimits.concurrent_connections ?? 500,
     channels: freeLimits.concurrent_channels ?? 500,
-    mau: freeLimits.monthly_active_users ?? 500,
+    mau: freeLimits.monthly_active_users ?? freeLimits.mau_month ?? 500,
   };
-  const local = await localUsage(db, { ...node, kind: "ably" });
+  const [local, durable] = await Promise.all([
+    localCurrentUsage(db, node),
+    durableUsage(db, node),
+  ]);
+  const localMau = Math.max(durable.mauMonth, local.sessionMauMonth);
+  // Actual publish and delivery operations plus retries and rejections are
+  // durable month-to-date counters, independent of outbox hint retention.
+  const localMessages = durable.publishOperations + durable.deliveryOperations;
+  const durableNotes =
+    `durable_period=${durable.periodStart};publish=${durable.publishOperations};` +
+    `deliveries=${durable.deliveryOperations};retries=${durable.publishRetries};` +
+    `failures=${durable.publishFailures};rejections=${durable.providerRejections};` +
+    `allocations=${durable.connectionAllocations};mau=${durable.mauMonth}`;
+
   // Concurrent channel/connection admission uses locally tracked allocations
   // plus explicit headroom. Ably's monthly stats expose only a historical
   // channels.peak (a synthetic probe burst this month reached 871/868), so that
@@ -186,6 +216,8 @@ async function collectAbly(
       headroomFraction: 0.05,
       metricKind: "current",
       resetsAt: null,
+      confidence: 0.55,
+      notes: `live_allocations=${local.connections};${durableNotes}`,
     }),
     conservativeBudget({
       dimension: "concurrent_channels",
@@ -194,14 +226,19 @@ async function collectAbly(
       headroomFraction: 0.05,
       metricKind: "current",
       resetsAt: null,
+      confidence: 0.5,
+      notes: `live_channels=${local.channels};historical_peak_not_used;${durableNotes}`,
     }),
   ];
 
   if (token && appId) {
-    const stats = (await fetchJson(
+    const statsResponse = await fetchJson(
       `https://control.ably.net/v1/apps/${encodeURIComponent(appId)}/stats?unit=month&limit=1&direction=backwards`,
       { authorization: `Bearer ${token}` },
-    )) as Array<{ entries?: Record<string, number> }> | null;
+    );
+    const stats = statsResponse.data as Array<{
+      entries?: Record<string, number>;
+    }> | null;
     const entries = stats?.[0]?.entries;
     if (entries) {
       const messages =
@@ -210,40 +247,112 @@ async function collectAbly(
         entries["monthlyActiveUsers"] ??
         entries["monthly_active_users"] ??
         entries["mau.count"];
+      const providerMessages = typeof messages === "number" ? messages : null;
+      const providerMau = typeof mau === "number" ? mau : null;
+      const reconciledMessages =
+        providerMessages === null ? null : Math.max(providerMessages, localMessages);
+      const reconciledMau = providerMau === null ? null : Math.max(providerMau, localMau);
       const samples: SampleInput[] = [
         ...concurrent,
-        typeof messages === "number"
+        reconciledMessages !== null
           ? {
               dimension: "realtime_messages_month",
               limit: limits.messages,
-              used: messages,
+              used: Math.min(limits.messages, reconciledMessages),
               reserved: 0,
               source: "dashboard",
+              confidence: 0.9,
               metricKind: "cumulative",
               resetsAt: monthEnd(),
+              notes: `provider_http=${statsResponse.status};provider_messages=${providerMessages};conservative_max=true;${durableNotes}`,
             }
-          : unknownSample("realtime_messages_month", limits.messages, monthEnd()),
-        typeof mau === "number"
+          : conservativeBudget({
+              dimension: "realtime_messages_month",
+              limit: limits.messages,
+              localUsed: localMessages,
+              headroomFraction: 0.05,
+              metricKind: "cumulative",
+              resetsAt: monthEnd(),
+              confidence: 0.55,
+              notes: `provider_http=${statsResponse.status};monthly_messages_unavailable;${durableNotes}`,
+            }),
+        reconciledMau !== null
           ? {
               dimension: "monthly_active_users",
               limit: limits.mau,
-              used: mau,
+              used: Math.min(limits.mau, reconciledMau),
               reserved: 0,
               source: "dashboard",
+              confidence: 0.9,
               metricKind: "cumulative",
               resetsAt: monthEnd(),
+              notes: `provider_http=${statsResponse.status};provider_mau=${providerMau};local_mau=${localMau};conservative_max=true`,
             }
-          : unknownSample("monthly_active_users", limits.mau, monthEnd()),
+          : conservativeBudget({
+              dimension: "monthly_active_users",
+              limit: limits.mau,
+              localUsed: localMau,
+              headroomFraction: 0.05,
+              metricKind: "cumulative",
+              resetsAt: monthEnd(),
+              confidence: 0.5,
+              notes: `provider_http=${statsResponse.status};monthly_mau_unavailable;local_mau=${localMau}`,
+            }),
       ];
       return { samples, measured: true };
     }
+    // Stats request failed or returned no entries: fall back to durable
+    // counters plus explicit headroom, never zero and never stale peaks.
+    return {
+      samples: [
+        ...concurrent,
+        conservativeBudget({
+          dimension: "realtime_messages_month",
+          limit: limits.messages,
+          localUsed: localMessages,
+          headroomFraction: 0.05,
+          metricKind: "cumulative",
+          resetsAt: monthEnd(),
+          confidence: 0.55,
+          notes: `provider_stats_error=${statsResponse.error ?? "no_entries"};provider_http=${statsResponse.status};${durableNotes}`,
+        }),
+        conservativeBudget({
+          dimension: "monthly_active_users",
+          limit: limits.mau,
+          localUsed: localMau,
+          headroomFraction: 0.05,
+          metricKind: "cumulative",
+          resetsAt: monthEnd(),
+          confidence: 0.5,
+          notes: `provider_stats_error=${statsResponse.error ?? "no_entries"};provider_http=${statsResponse.status};local_mau=${localMau}`,
+        }),
+      ],
+      measured: false,
+    };
   }
-  // Monthly cumulative usage unavailable: keep it explicitly unknown.
   return {
     samples: [
       ...concurrent,
-      unknownSample("realtime_messages_month", limits.messages, monthEnd()),
-      unknownSample("monthly_active_users", limits.mau, monthEnd()),
+      conservativeBudget({
+        dimension: "realtime_messages_month",
+        limit: limits.messages,
+        localUsed: localMessages,
+        headroomFraction: 0.05,
+        metricKind: "cumulative",
+        resetsAt: monthEnd(),
+        confidence: 0.55,
+        notes: `provider_credentials_missing_or_stats_disabled;${durableNotes}`,
+      }),
+      conservativeBudget({
+        dimension: "monthly_active_users",
+        limit: limits.mau,
+        localUsed: localMau,
+        headroomFraction: 0.05,
+        metricKind: "cumulative",
+        resetsAt: monthEnd(),
+        confidence: 0.5,
+        notes: `provider_credentials_missing_or_stats_disabled;local_mau=${localMau}`,
+      }),
     ],
     measured: false,
   };
@@ -266,19 +375,37 @@ async function collectSupabase(
   const managementKey = process.env[managementKeyEnv];
   let maxConnections =
     freeLimits.concurrent_connections ?? freeLimits.realtime_peak_connections ?? 200;
+  let configResponseStatus: number | null = null;
   if (managementKey && projectRef) {
-    const realtime = (await fetchJson(
+    const realtimeResponse = await fetchJson(
       `https://api.supabase.com/v1/projects/${encodeURIComponent(projectRef)}/config/realtime`,
       { authorization: `Bearer ${managementKey}` },
-    )) as { max_concurrent_users?: number; admin_suspended_at?: string | null } | null;
+    );
+    configResponseStatus = realtimeResponse.status;
+    const realtime = realtimeResponse.data as {
+      max_concurrent_users?: number;
+      admin_suspended_at?: string | null;
+    } | null;
     if (realtime && typeof realtime.max_concurrent_users === "number") {
       maxConnections = realtime.max_concurrent_users;
     }
   }
-  // Supabase Free does not expose usage counters (usage API 404). Use
-  // conservative local-budget estimates: tracked allocations plus explicit
-  // headroom, against the verified provider limits.
-  const local = await localUsage(db, { ...node, kind: "supabase" });
+  const [local, durable] = await Promise.all([
+    localCurrentUsage(db, node),
+    durableUsage(db, node),
+  ]);
+  const localMau = Math.max(durable.mauMonth, local.sessionMauMonth);
+  const localMessages = durable.publishOperations + durable.deliveryOperations;
+  const durableNotes =
+    `durable_period=${durable.periodStart};publish=${durable.publishOperations};` +
+    `deliveries=${durable.deliveryOperations};retries=${durable.publishRetries};` +
+    `failures=${durable.publishFailures};rejections=${durable.providerRejections};` +
+    `allocations=${durable.connectionAllocations};mau=${durable.mauMonth}`;
+  // Supabase Free does not expose usage counters (usage API 404). Use durable
+  // local counters plus explicit headroom against verified provider limits.
+  // The storage row is an explicit low-confidence planning estimate, not a
+  // measurement: ChatMesh stores no tables there and the provider usage API
+  // is unavailable.
   const samples: SampleInput[] = [
     conservativeBudget({
       dimension: "concurrent_connections",
@@ -287,30 +414,40 @@ async function collectSupabase(
       headroomFraction: 0.05,
       metricKind: "current",
       resetsAt: null,
+      confidence: 0.55,
+      notes: `live_allocations=${local.connections};provider_config_http=${configResponseStatus ?? "none"};${durableNotes}`,
     }),
     conservativeBudget({
       dimension: "realtime_messages_month",
       limit: freeLimits.realtime_messages_month ?? 2_000_000,
-      localUsed: local.messagesMonth,
+      localUsed: localMessages,
       headroomFraction: 0.05,
       metricKind: "cumulative",
       resetsAt: monthEnd(),
+      confidence: 0.6,
+      notes: `provider_usage_api_unavailable;durable_counters_only;${durableNotes}`,
     }),
-    conservativeBudget({
+    {
       dimension: "database_storage_gb",
       limit: freeLimits.storage_gb ?? freeLimits.database_storage_gb ?? 0.5,
-      localUsed: 0,
-      headroomFraction: 0.1,
-      metricKind: "current",
+      used: (freeLimits.storage_gb ?? freeLimits.database_storage_gb ?? 0.5) * 0.1,
+      reserved: 0,
+      source: "estimate",
+      confidence: 0.25,
+      metricKind: "estimated",
       resetsAt: null,
-    }),
+      notes:
+        "not_measured: provider usage API unavailable; ChatMesh stores no tables on this project; low-confidence planning estimate only, verify in provider dashboard",
+    },
     conservativeBudget({
       dimension: "monthly_active_users",
       limit: freeLimits.monthly_active_users ?? 50_000,
-      localUsed: local.mauMonth,
+      localUsed: localMau,
       headroomFraction: 0.05,
       metricKind: "cumulative",
       resetsAt: monthEnd(),
+      confidence: 0.5,
+      notes: `provider_usage_api_unavailable;durable_distinct_users=${durable.mauMonth};session_mau=${local.sessionMauMonth}`,
     }),
   ];
   return { samples, measured: false };
@@ -331,8 +468,20 @@ async function collectNeon(
     // Account candidate without a project yet: limits only, usage unknown.
     return {
       samples: [
-        unknownSample("compute_hours_month", computeLimit, monthEnd()),
-        unknownSample("database_storage_gb", storageLimit, null, "current"),
+        unknownSample(
+          "compute_hours_month",
+          computeLimit,
+          monthEnd(),
+          "cumulative",
+          "no_project_configured",
+        ),
+        unknownSample(
+          "database_storage_gb",
+          storageLimit,
+          null,
+          "current",
+          "no_project_configured",
+        ),
       ],
       measured: false,
     };
@@ -341,10 +490,11 @@ async function collectNeon(
     // Consumption history needs org_id; the Free plan may return 404. When it
     // is unavailable, usage remains unknown (not zero).
     const query = orgId ? `org_id=${encodeURIComponent(orgId)}&` : "";
-    const history = (await fetchJson(
+    const historyResponse = await fetchJson(
       `https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}/consumption_history?${query}from=${encodeURIComponent(new Date(Date.now() - 30 * 86_400_000).toISOString())}&granularity=monthly`,
       { authorization: `Bearer ${apiKey}` },
-    )) as {
+    );
+    const history = historyResponse.data as {
       periods?: Array<{ consumption?: Array<{ metrics?: Record<string, number> }> }>;
     } | null;
     const metrics = history?.periods?.[0]?.consumption?.[0]?.metrics;
@@ -357,7 +507,9 @@ async function collectNeon(
             used: Number(metrics.compute_time_seconds ?? 0) / 3600,
             reserved: 0,
             source: "dashboard",
+            confidence: 0.9,
             resetsAt: monthEnd(),
+            notes: `provider_http=${historyResponse.status};compute_time_seconds=${metrics.compute_time_seconds ?? 0}`,
           },
           {
             dimension: "database_storage_gb",
@@ -365,18 +517,51 @@ async function collectNeon(
             used: Number(metrics.synthetic_storage_size_bytes ?? 0) / 1024 ** 3,
             reserved: 0,
             source: "dashboard",
+            confidence: 0.9,
             metricKind: "current",
             resetsAt: null,
+            notes: `provider_http=${historyResponse.status};synthetic_storage_size_bytes=${metrics.synthetic_storage_size_bytes ?? 0}`,
           },
         ],
         measured: true,
       };
     }
+    return {
+      samples: [
+        unknownSample(
+          "compute_hours_month",
+          computeLimit,
+          monthEnd(),
+          "cumulative",
+          `provider_http=${historyResponse.status ?? "none"};error=${historyResponse.error ?? "no_metrics"}`,
+        ),
+        unknownSample(
+          "database_storage_gb",
+          storageLimit,
+          null,
+          "current",
+          `provider_http=${historyResponse.status ?? "none"};error=${historyResponse.error ?? "no_metrics"}`,
+        ),
+      ],
+      measured: false,
+    };
   }
   return {
     samples: [
-      unknownSample("compute_hours_month", computeLimit, monthEnd()),
-      unknownSample("database_storage_gb", storageLimit, null, "current"),
+      unknownSample(
+        "compute_hours_month",
+        computeLimit,
+        monthEnd(),
+        "cumulative",
+        "provider_api_key_missing",
+      ),
+      unknownSample(
+        "database_storage_gb",
+        storageLimit,
+        null,
+        "current",
+        "provider_api_key_missing",
+      ),
     ],
     measured: false,
   };
@@ -424,7 +609,7 @@ async function main() {
     const assessments = await latestQuotaAssessments(db, node.id);
     console.log(
       `${node.kind}/${node.name}: ${result.samples.length} samples (source=${
-        result.measured ? "measured" : "unknown/estimate"
+        result.measured ? "measured/reconciled" : "estimate/unknown"
       }) admission=${combineAdmission(assessments)}`,
     );
   }

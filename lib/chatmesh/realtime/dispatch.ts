@@ -27,6 +27,24 @@ import { publisherForNode, type HintPublisher } from "./adapters";
 import type { RealtimeHintPayload } from "./client-types";
 import { countActiveRealtimeSessions, providersForUser } from "./session";
 import { recordProviderDelivery } from "@/lib/chatmesh/infra/provider-metrics";
+import { incrementUsageCounter, USAGE_DIMENSIONS } from "@/lib/chatmesh/quota/counters";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Best-effort durable usage counter write; never fails a publish. */
+async function countProviderUsage(
+  db: ReturnType<typeof getDb>,
+  nodeId: string | null,
+  dimension: string,
+  amount = 1,
+): Promise<void> {
+  if (!nodeId || !UUID_RE.test(nodeId)) return;
+  try {
+    await incrementUsageCounter(db, { nodeId, dimension, amount });
+  } catch (error) {
+    logger.warn("usage_counter_failed", { nodeId, dimension, error: String(error) });
+  }
+}
 
 /**
  * Bounded retention for disposable realtime notification hints only. Published
@@ -234,7 +252,7 @@ async function resolveTargets(input: {
   recipientId: string | null;
   entries: ActivePublisher[];
   injected: boolean;
-}): Promise<{ publisher: HintPublisher; channel: string }[]> {
+}): Promise<{ publisher: HintPublisher; channel: string; nodeId: string | null }[]> {
   if (input.entries.length === 0) return [];
 
   if (input.injected) {
@@ -247,10 +265,15 @@ async function resolveTargets(input: {
         .limit(1);
       if (match) recipientIds = [match.userA, match.userB];
     }
-    const out: { publisher: HintPublisher; channel: string }[] = [];
+    const out: { publisher: HintPublisher; channel: string; nodeId: string | null }[] =
+      [];
     for (const entry of input.entries) {
       for (const userId of recipientIds) {
-        out.push({ publisher: entry.publisher, channel: userChannel(userId) });
+        out.push({
+          publisher: entry.publisher,
+          channel: userChannel(userId),
+          nodeId: UUID_RE.test(entry.nodeId) ? entry.nodeId : null,
+        });
       }
     }
     return out;
@@ -270,7 +293,8 @@ async function resolveTargets(input: {
     if (match) recipientIds = [match.userA, match.userB];
   }
   const allowedNodes = new Map(input.entries.map((entry) => [entry.nodeId, entry]));
-  const targets: { publisher: HintPublisher; channel: string }[] = [];
+  const targets: { publisher: HintPublisher; channel: string; nodeId: string | null }[] =
+    [];
   const seen = new Set<string>();
   for (const userId of recipientIds) {
     const channel = userChannel(userId);
@@ -280,7 +304,7 @@ async function resolveTargets(input: {
       const key = `${entry.publisher.name}|${channel}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      targets.push({ publisher: entry.publisher, channel });
+      targets.push({ publisher: entry.publisher, channel, nodeId: entry.nodeId });
     }
   }
   return targets;
@@ -620,7 +644,7 @@ async function dispatchOutboxInternal(
                 ),
               ),
             )
-            .returning({ id: outboxDeliveries.id });
+            .returning({ id: outboxDeliveries.id, attempts: outboxDeliveries.attempts });
           if (claimed.length === 0) {
             const [existing] = await db
               .select({ status: outboxDeliveries.status })
@@ -656,10 +680,25 @@ async function dispatchOutboxInternal(
             return;
           }
 
+          const operatorNodeId = target.nodeId;
+          const publishAttempts = Number(claimed[0]?.attempts ?? 1);
+          await countProviderUsage(
+            db,
+            operatorNodeId,
+            USAGE_DIMENSIONS.publishOperations,
+          );
+          if (publishAttempts > 1) {
+            await countProviderUsage(db, operatorNodeId, USAGE_DIMENSIONS.publishRetries);
+          }
           const publishStartedAt = Date.now();
           try {
             await target.publisher.publish(target.channel, "hint", hint, idempotencyKey);
             deliveries += 1;
+            await countProviderUsage(
+              db,
+              operatorNodeId,
+              USAGE_DIMENSIONS.deliveryOperations,
+            );
             recordProviderDelivery(target.publisher.name, {
               ok: true,
               latencyMs: Date.now() - publishStartedAt,
@@ -685,6 +724,18 @@ async function dispatchOutboxInternal(
               );
           } catch (error) {
             const message = String(error).slice(0, 180);
+            await countProviderUsage(
+              db,
+              operatorNodeId,
+              USAGE_DIMENSIONS.publishFailures,
+            );
+            if (/_(401|403|429)\b|\.(401|403|429)\b/.test(message)) {
+              await countProviderUsage(
+                db,
+                operatorNodeId,
+                USAGE_DIMENSIONS.providerRejections,
+              );
+            }
             recordProviderDelivery(target.publisher.name, {
               ok: false,
               latencyMs: Date.now() - publishStartedAt,
@@ -850,14 +901,22 @@ export async function publishUserHint(
   };
   const channel = userChannel(userId);
   await Promise.allSettled(
-    targets.map((entry) =>
-      entry.publisher.publish(
-        channel,
-        "hint",
-        payload,
-        data.callId ? `call:${data.callId}` : undefined,
-      ),
-    ),
+    targets.map(async (entry) => {
+      const nodeId = UUID_RE.test(entry.nodeId) ? entry.nodeId : null;
+      await countProviderUsage(db, nodeId, USAGE_DIMENSIONS.publishOperations);
+      try {
+        await entry.publisher.publish(
+          channel,
+          "hint",
+          payload,
+          data.callId ? `call:${data.callId}` : undefined,
+        );
+        await countProviderUsage(db, nodeId, USAGE_DIMENSIONS.deliveryOperations);
+      } catch (error) {
+        await countProviderUsage(db, nodeId, USAGE_DIMENSIONS.publishFailures);
+        throw error;
+      }
+    }),
   );
 }
 
@@ -914,7 +973,17 @@ export async function publishTypingHint(
     };
     const channel = userChannel(otherId);
     await Promise.allSettled(
-      targets.map((entry) => entry.publisher.publish(channel, "hint", payload)),
+      targets.map(async (entry) => {
+        const nodeId = UUID_RE.test(entry.nodeId) ? entry.nodeId : null;
+        await countProviderUsage(db, nodeId, USAGE_DIMENSIONS.publishOperations);
+        try {
+          await entry.publisher.publish(channel, "hint", payload);
+          await countProviderUsage(db, nodeId, USAGE_DIMENSIONS.deliveryOperations);
+        } catch (error) {
+          await countProviderUsage(db, nodeId, USAGE_DIMENSIONS.publishFailures);
+          throw error;
+        }
+      }),
     );
   });
 }

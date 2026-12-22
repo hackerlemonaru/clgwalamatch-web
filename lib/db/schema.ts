@@ -1234,6 +1234,50 @@ export const providerQuotaSamples = pgTable(
   ],
 );
 
+/**
+ * Durable monthly usage counters. Provider usage APIs are unavailable on some
+ * free plans, and disposable outbox hints expire after seven days. These rows
+ * accumulate what ChatMesh actually observed (publishes, deliveries, retries,
+ * connection allocations, provider rejections) for the current UTC month so
+ * admission never derives a month from short-lived records.
+ */
+export const providerUsageCounters = pgTable(
+  "provider_usage_counters",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    nodeId: uuid("node_id")
+      .notNull()
+      .references(() => providerNodes.id, { onDelete: "cascade" }),
+    dimension: text("dimension").notNull(),
+    periodStart: timestamp("period_start", { withTimezone: true }).notNull(),
+    value: doublePrecision("value").notNull().default(0),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("provider_usage_counters_node_dimension_period_unique").on(
+      t.nodeId,
+      t.dimension,
+      t.periodStart,
+    ),
+  ],
+);
+
+/** Durable distinct users per provider node and UTC month (for MAU quotas). */
+export const providerUsageMonthlyUsers = pgTable(
+  "provider_usage_monthly_users",
+  {
+    nodeId: uuid("node_id")
+      .notNull()
+      .references(() => providerNodes.id, { onDelete: "cascade" }),
+    periodStart: timestamp("period_start", { withTimezone: true }).notNull(),
+    userId: text("user_id").notNull(),
+    firstSeenAt: timestamp("first_seen_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.nodeId, t.periodStart, t.userId] })],
+);
+
 export const budgetReservations = pgTable(
   "budget_reservations",
   {

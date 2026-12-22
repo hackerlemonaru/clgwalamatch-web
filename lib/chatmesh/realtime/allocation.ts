@@ -4,6 +4,11 @@ import type { Database } from "@/lib/db";
 import { budgetReservations, providerNodes, realtimeSessions } from "@/lib/db/schema";
 import { latestQuotaAssessments } from "@/lib/chatmesh/registry";
 import {
+  incrementUsageCounter,
+  recordMonthlyActiveUser,
+  USAGE_DIMENSIONS,
+} from "@/lib/chatmesh/quota/counters";
+import {
   combineAdmission,
   type AdmissionLevel,
   type QuotaAssessment,
@@ -218,6 +223,23 @@ export async function allocateRealtimeSlot(
         expiresAt,
       },
     ]);
+    // Durable month-to-date accounting: allocation count and distinct MAU.
+    await incrementUsageCounter(
+      tx as unknown as Parameters<typeof incrementUsageCounter>[0],
+      {
+        nodeId: node.id,
+        dimension: USAGE_DIMENSIONS.connectionAllocations,
+        periodStart: now,
+      },
+    );
+    await recordMonthlyActiveUser(
+      tx as unknown as Parameters<typeof recordMonthlyActiveUser>[0],
+      {
+        nodeId: node.id,
+        userId: input.userId,
+        periodStart: now,
+      },
+    );
 
     const signed = signAssignmentGrant({
       userId: input.userId,
@@ -400,6 +422,14 @@ export async function confirmRealtimeLease(
         code: "CONNECTION_OWNERSHIP_CONFLICT" as const,
       };
     }
+    await recordMonthlyActiveUser(
+      tx as unknown as Parameters<typeof recordMonthlyActiveUser>[0],
+      {
+        nodeId: node.id,
+        userId: input.userId,
+        periodStart: now,
+      },
+    );
 
     await tx
       .update(budgetReservations)

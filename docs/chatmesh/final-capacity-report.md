@@ -252,7 +252,7 @@ With unpruned replication log at 500 heavy (13.05 GB/mo raw), compressed month-e
 
 - Cloud provider **used/remaining** values: 28 of 34 latest quota samples in `.secrets/capacity-inputs.json` have `used: null, unknown: true` (Neon compute/storage, Supabase connections/messages/MAU/egress/storage, Ably MAU, Cloudflare usage, R2 storage/ops). Only Ably daily stats and Supabase capacity-derived connection limits were measured.
 - NOVA replication target lag in single-DB staging (`null`); multi-node replication not enabled. Cloudflare A/B authority snapshot shows both standby, leases inactive; no live multi-controller failover.
-- Actual live Neon compute consumption/idle suspend was **re-measured after the distributed drill** (see §2.1): both endpoints idle; 540 s/466 s observed to suspend; 2 wake-ups each; provider project fields compute_time 2,702 s / 2,494 s. Billing-level monthly CU-hour totals remain unknown (`consumption_history` 404); storage fields read 0 but are not a billing statement. Realtime admission now uses conservative local-allocation estimates for Ably concurrent dimensions and Supabase (because current-usage APIs are unavailable); those are labelled `estimate` and are not provider usage measurements. The NOVA deployed quota bundle still needs redeployment from the final commit.
+- Actual live Neon compute consumption/idle suspend was **re-measured after the distributed drill** (see §2.1): both endpoints idle; 540 s/466 s observed to suspend; 2 wake-ups each; provider project fields compute_time 2,702 s / 2,494 s. Billing-level monthly CU-hour totals remain unknown (`consumption_history` 404); storage fields read 0 but are not a billing statement. Realtime admission now uses conservative local-allocation estimates for Ably concurrent dimensions and Supabase (because current-usage APIs are unavailable); those are labelled `estimate` and are not provider usage measurements. The fixed quota bundle is deployed on NOVA at commit `ba1218c` (§6).
 - Live monthly billing counters for Ably/Supabase/Cloudflare/R2 were not queried; plan limits come from vendor limits recorded 2026-12-21. Cloudflare A and B share one account quota; Supabase org egress/storage/2-active-project quotas are shared across projects.
 - Physical Android device capacity, browser memory beyond the E2E check, and 24-hour soak are not measured (60-minute soak only). NOVA optional outbox dispatch is deferred by host memory policy (`defer_optional_jobs=true`).
 
@@ -265,3 +265,118 @@ With unpruned replication log at 500 heavy (13.05 GB/mo raw), compressed month-e
 - Cloudflare: A and B share one 100k/day Worker/DO account quota; model uses 10% at 500 DAU (90% reserve). Do not assume A+B double quota; C undeployed. Observer/fenced-only is not automatic failover.
 - R2: 10 GB shared with media; rotate daily backups (7 copies ≈530 MB at 500 heavy active-only) and keep unpruned replication log off backups to avoid >50% consumption; actual R2 usage unknown.
 - NOVA: 3.3 GiB RAM laptop serves bounded ≤50-concurrent staging only (verified); not production-sized for 500 DAU. Outbox dispatch currently deferred by memory policy.
+
+## 6. Release Candidate Final Capacity Addendum (2026-12-22)
+
+Branch `feat/chatmesh`; latest runtime commit `ba1218c` (deploy `build_id=dDfi4yL8Qs352prRjTRIT`; API `server.js` sha256 `9f75b0818a9f28dc5bb9b957e0c9b2624f144840ac8a853df8aed7c54c721165`; quota collector sha256 `877adde8057482b5bc004db72c8b5b5f3e97f2598a36d98fcdb19bd24b17d330`); production untouched; extra spend ₹0. Evidence: `.secrets/rc-provider-admission.json` (all PASS), `.secrets/rc-browser-realtime-evidence.json`, `.secrets/rc-livekit-media.json`, `.secrets/rc-r2-auth.json`, `.secrets/rc-release-rehearsal.json`, `.secrets/rc-token-renewal-evidence.json`, `.secrets/rc-google-oauth.json`. Earlier §1–§5 measurements remain valid; this section supersedes only their readiness statements.
+
+### 6.1 Definitions
+
+- **DAU:** distinct signed-in users active in a day; basis for messages, HTTP, database and call workload.
+- **MAU:** monthly unique accounts counted against provider monthly-active quotas (Ably Free: 500 MAU/app). Tables assume MAU = DAU (conservative daily retention); if users rotate daily, MAU can approach 30 × DAU, so a 50 DAU closed beta must stay within a fixed invite cohort of ≤500 MAU or rotate slowly and keep Ably balanced across both apps.
+- **Concurrent users:** simultaneously online realtime sessions; basis for provider connections/channels and host memory. Online fraction model remains light/mod/heavy = 20%/50%/100% of DAU.
+- **Bands:** light 5, moderate 20, heavy 60 messages/user/day; 30-day month; 3 events/message; 1 personal channel/user; 2 realtime legs per online publication; 10× peak factor.
+- **Unknown is never zero.** Missing provider usage stays `null` and admission treats it as stop; estimates are labelled `estimate`.
+
+### 6.2 DAU workload: 50 / 100 / 250 / 500
+
+| DAU | Messages/mo (light/mod/heavy) | Events/mo (light/mod/heavy) | Avg msg/s heavy | 10× peak msg/s heavy | HTTP ops/mo heavy | DB queries/mo heavy | Active-only DB growth/mo (per DB at 50/50 split) | With unpruned log/mo (per DB, 50/50) |
+| --: | ----------------------------- | --------------------------- | --------------: | -------------------: | ----------------: | ------------------: | -----------------------------------------------: | -----------------------------------: |
+|  50 | 7,500 / 30,000 / 90,000       | 22,500 / 90,000 / 270,000   |           0.035 |                 0.35 |           918,000 |           4,050,000 |                          0.01 / 0.045 / 0.135 GB |              0.055 / 0.215 / 0.65 GB |
+| 100 | 15,000 / 60,000 / 180,000     | 45,000 / 180,000 / 540,000  |           0.069 |                 0.69 |         1,836,000 |           8,100,000 |                            0.02 / 0.09 / 0.27 GB |                0.11 / 0.43 / 1.30 GB |
+| 250 | 37,500 / 150,000 / 450,000    | 112,500 / 450,000 / 1.35M   |           0.174 |                 1.74 |         4,590,000 |          20,250,000 |                            0.06 / 0.23 / 0.68 GB |                0.27 / 1.09 / 3.26 GB |
+| 500 | 75,000 / 300,000 / 900,000    | 225,000 / 900,000 / 2.70M   |           0.347 |                 3.47 |         9,180,000 |          40,500,000 |                            0.11 / 0.45 / 1.35 GB |                0.54 / 2.18 / 6.53 GB |
+
+Measured local single-node throughput was 15.2–17.7 message commits/s and 124 HTTP ops/s; the 50 DAU heavy 10× peak (0.35 msg/s) is far below it. Provider quotas and disk I/O, not app throughput, bind capacity.
+
+### 6.3 Concurrency: 50 / 100 / 200 / 500 simultaneous users
+
+| Concurrent users (split 50/50) | Local measured HTTP result                         | Ably connections & channels per app (limit 500) |     Supabase connections per project (limit 200) |                                NOVA gateway connections (plan 750, not production-sized) |
+| ------------------------------ | -------------------------------------------------- | ----------------------------------------------: | -----------------------------------------------: | ---------------------------------------------------------------------------------------: |
+| 50                             | 1,200/1,200 OK, 0 429/5xx; 15.20 msg/s, p95 542 ms |                       25 (5% used, 95% reserve) |                   25 (12.5% used, 87.5% reserve) | 50 — bounded staging smoke PASS (400/400 OK, p95 2.72 s, available RAM ≥2.3 GiB, swap 0) |
+| 100                            | 1,600/1,600 OK; 16.99 msg/s, p95 974 ms            |                           50 (10%, 90% reserve) |                            50 (25%, 75% reserve) |                                                              100 — not validated on NOVA |
+| 200                            | 1,600/1,600 OK; 17.71 msg/s, p95 1,997 ms          |                          100 (20%, 80% reserve) |                           100 (50%, 50% reserve) |                                                              200 — not validated on NOVA |
+| 500                            | 4,000/4,000 OK; 15.47 msg/s, p95 5,996 ms          |                          250 (50%, 50% reserve) | **250 > 200 limit — EXCEEDS project cap (125%)** | 500 — plan allows 750 connections but host is a 3.3 GiB laptop; not production-validated |
+
+Unsplit (all users on one provider): Ably single app fits up to 500 concurrent at 100% with zero reserve, so balanced placement is mandatory; two Supabase projects together cap at 400 concurrent, so NOVA gateway/Ably or lower concurrency is mandatory above 400.
+
+### 6.4 Provider limits and status (RC verified 2026-12-22)
+
+| Provider / node                                                             | Verified free limit                                                                                                              | Current/estimated usage                                                                                                                                                                                             | RC status and verification                                                                                                                                 |
+| --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ably app 1 (`ably-clgwalamatch-1`)                                          | 500 MAU/mo, 500 concurrent connections, 500 concurrent channels, 500 msg/s, 6M messages/mo                                       | MAU 3/500; connections 1–2 measured; local-budget estimate 25/500 after RC runs; monthly messages low (<2k/6M)                                                                                                      | Healthy, admission allow; live browser publish/deliver PASS; limits unknown fields kept null                                                               |
+| Ably app 2 (`ably-clgwalamatch-2`)                                          | same as app 1                                                                                                                    | MAU 3/500; connections ~2 measured; estimate 25/500; messages <2k/6M                                                                                                                                                | Healthy, admission allow; live browser publish/deliver PASS                                                                                                |
+| Supabase primary (`supabase-clgwalamatch-realtime`)                         | 200 concurrent connections/project, 2M realtime messages/mo/project; org shared 5 GB egress, 1 GB storage, max 2 active projects | Connection estimate 10/200 (5%); monthly messages local estimate low; org egress/storage **unknown**                                                                                                                | `ACTIVE_HEALTHY`, admission allow via conservative estimate; live browser PASS                                                                             |
+| Supabase project 3 (`supabase-chatmesh-3`)                                  | same per-project limits; private-only Broadcast (public denied 403 by design)                                                    | Connection estimate 10/200 (5%); monthly messages low; org quotas shared                                                                                                                                            | `ACTIVE_HEALTHY`, admission allow; live private Broadcast + ES256 PASS                                                                                     |
+| Neon A2 / A3B (`neon-chatmesh-a2`, `neon-chatmesh-a3b`)                     | 100 CU-h/mo, 1 GB storage/project, 5 GB public transfer; account 20 GB shared                                                    | Usage **unknown** (`used: null`); prior measured ~0.19/0.17 CU-h; not used for realtime traffic                                                                                                                     | Healthy, admission stop for unknown compute/storage; staging mesh candidates only; not counted as extra capacity until verified                            |
+| Other Neon (`dev`, `ymca`, `renu`) and inactive Supabase (`sih`, `tracker`) | —                                                                                                                                | Unverified/inactive                                                                                                                                                                                                 | Not capacity                                                                                                                                               |
+| Cloudflare Workers + DO (A, B, C)                                           | 100k Worker + 100k DO requests/day on one account (A and B share); 5M rows read/day; C on separate account observer              | Usage **unknown**; model 20 req/DAU/day → 50 DAU = 1,000/day (1%)                                                                                                                                                   | A observer/fenced-only; B observer/fenced-only; C undeployed (404); no automatic failover; not active capacity                                             |
+| R2 (`cwm-profile-media`)                                                    | 10 GB storage shared with media/backups; operation limits unknown                                                                | Usage **unknown**; auth verified: unauth 401, signed PUT 200, outsider 404, signed GET/DELETE PASS, deletion job 7/7                                                                                                | Healthy; backups encrypted; actual growth unknown                                                                                                          |
+| LiveKit (`livekit`, `livekit-2`)                                            | Free participant-minute limits **unknown/unverified** (not exposed in tested flows)                                              | No sustained calls measured                                                                                                                                                                                         | Both projects fake-device WebRTC PASS (2 Chrome participants, remote audio/video, mute/camera toggles, isolation/cleanup); **physical devices not tested** |
+| NOVA gateway (`laptop-ws-gateway`)                                          | Plan 750 connections; host 3.3 GiB RAM laptop                                                                                    | 0 steady connections; 50-concurrent bounded staging verified; registry state `warning` (eligible only when telemetry has `deferOptionalJobs=false`); outbox dispatch deferred by host memory policy during high I/O | Staging/recovery only; **not production capacity**                                                                                                         |
+| Google OAuth                                                                | —                                                                                                                                | Initiation verified: staging 200 → `accounts.google.com/o/oauth2/v2/auth` with correct `redirect_uri`, state, client_id, code challenge; migration rehearsal preserved Google accounts/profiles                     | End-to-end Google consent callback not completed with a real Google account in RC automation                                                               |
+
+### 6.5 Neon storage/compute at 50 DAU and bands
+
+Per-project estimates at 50/50 split; 50 DAU compute uses the same conservative 0.25 CU assumption as 100 DAU. Actual cloud CU/storage remains unknown.
+
+| 50 DAU band | Active-only/project/mo | Time to 0.75 GB reserve | Time to 1 GB | With unpruned log/project/mo | Time to 1 GB (unpruned) | CU-h/project/mo (0.25 CU) |                     % of 100 CU-h |
+| ----------- | ---------------------: | ----------------------- | ------------ | ---------------------------: | ----------------------- | ------------------------: | --------------------------------: |
+| light       |                0.01 GB | >12 months              | >12 months   |                     0.055 GB | ~18 months              |                        60 |                               60% |
+| moderate    |               0.045 GB | ~16 months              | ~22 months   |                     0.215 GB | ~4.7 months             |                        90 | 90% (reserve breached; 75 usable) |
+| heavy       |               0.135 GB | ~5.6 months             | ~7.4 months  |                      0.65 GB | ~1.5 months             |                       120 |                    120% (~day 25) |
+
+At 50 heavy, free Neon storage is comfortable only with replication log pruning; continuous awake compute still exceeds the 25% reserve and breaches 100 CU-h around day 25. Keep beta usage bursty and monitor `provider_usage_samples`.
+
+### 6.6 Realtime messages and Cloudflare requests
+
+- **Ably billable messages (heavy, 100% online, 2 legs/pub, 50/50 split):** 50 DAU = 90k/mo/app (1.5% of 6M; 180k total); 100 = 180k/app (3%); 250 = 450k/app (7.5%); 500 = 900k/app (15%). Supabase realtime messages (2M/project/mo, 50/50 split): 50 heavy = 90k/project (4.5%); 100 = 180k (9%); 250 = 450k (22.5%); 500 = 900k (45%).
+- **Cloudflare Worker + DO requests/day (shared account, 20 req/DAU/day):** 50 DAU = 1,000 (1%); 100 = 2,000 (2%); 250 = 5,000 (5%); 500 = 10,000 (10%). DO rows read at 20/request: 20k / 40k / 100k / 200k of 5M/day (0.4%/0.8%/2%/4%). DO writes/duration/SQLite state remain <1% at 500 DAU. Actual usage unknown.
+
+### 6.7 R2 backups and media
+
+10 GB R2 is shared by encrypted backups, profile media and message media; actual usage is unknown.
+
+| DAU / band | Month-end raw DB (active-only) | Compressed daily backup (~2.8%) | 7-day rotation peak | 30 unrotated copies (approx) | Media model at 1 MB/DAU/month |
+| ---------- | -----------------------------: | ------------------------------: | ------------------: | ---------------------------: | ----------------------------: |
+| 50 light   |                        0.02 GB |                         ~0.6 MB |               ~4 MB |                        ~9 MB |                    0.05 GB/mo |
+| 50 heavy   |                        0.27 GB |                         ~7.6 MB |              ~53 MB |                      ~117 MB |                    0.05 GB/mo |
+| 100 heavy  |                        0.54 GB |                          ~15 MB |             ~106 MB |                      ~233 MB |                    0.10 GB/mo |
+| 250 heavy  |                        1.35 GB |                          ~38 MB |             ~265 MB |                      ~583 MB |                    0.25 GB/mo |
+| 500 heavy  |                        2.70 GB |                          ~76 MB |             ~530 MB |                     ~1.17 GB |                    0.50 GB/mo |
+
+Keep 7-day rotation plus daily backups; prune `replication_changes` after ack; media storage is not yet measured, so cap uploads and monitor R2. Offsite restore drill: 5,258 ms RTO, 22,466 ms RPO on fixture (no zero-loss claim); RC migration/backup rehearsal restored 28 rows/15 tables with 0 mismatches and preserved Google accounts, profiles, matches, history, R2 and LiveKit data.
+
+### 6.8 LiveKit participant-minutes model (1:1 voice/video calls)
+
+ChatMesh calls are 1:1: two participants per call. A call of M minutes consumes 2 × M participant-minutes regardless of audio/video. Free-tier participant-minute allowances for the two configured projects are **unknown and unverified**, so no call capacity is claimed.
+
+| Model                                                    | 50 DAU | 100 DAU | 250 DAU | 500 DAU |
+| -------------------------------------------------------- | -----: | ------: | ------: | ------: |
+| Low: 10% DAU/day × 5 min calls (2 participants, 30 days) |  1,500 |   3,000 |   7,500 |  15,000 |
+| Base: 20% DAU/day × 5 min                                |  3,000 |   6,000 |  15,000 |  30,000 |
+| Heavy: 30% DAU/day × 10 min                              |  9,000 |  18,000 |  45,000 |  90,000 |
+
+Check the LiveKit dashboard free participant-minute allowance before allowing calls in beta; do not pool free quotas across projects unless provider terms allow it. Fake-device WebRTC passed on both projects; physical-device media is unverified.
+
+### 6.9 NOVA resources
+
+3.3 GiB RAM laptop running loopback Postgres, API, gateway, agents and workers. Bounded 50-concurrent smoke passed (400/400 OK, p95 2,720 ms, available memory 2,474→min 2,301→2,388 MiB, swap 0, temp 38–40 °C). The host also showed `ata1` SATA write timeouts and a link hard reset during the RC browser run, stalling a Postgres commit for 37 seconds and causing a 30-second statement timeout; this is hardware/IO evidence that NOVA is staging/recovery only and not production-sized. Do not change OS/memory/swap/SMART settings per constraints.
+
+### 6.10 Safe closed-beta capacity and guardrails
+
+**Recommended closed-beta envelope: ≤50 DAU, ≤50 concurrent online users, ≤500 MAU (fixed invite cohort), balanced placement across Ably apps 1/2 and Supabase primary/project 3.** At this envelope heavy usage is 90,000 messages/month, 270,000 events, 459,000 HTTP ops, 4.05M DB queries (~0.035 msg/s average, 0.35 msg/s at 10× peak), 25 connections/channels per Ably app (5%), 25 connections/project Supabase (12.5%), 1,000 Cloudflare Worker+DO requests/day (1%), ≤0.135 GB/project/month Neon active growth (~0.65 GB unpruned), and backups <~53 MB at 7-day rotation. Guardrails:
+
+1. Invite-only cohort; if beta exceeds ~50 concurrent or ~50 DAU, re-measure before raising; never exceed 400 concurrent in total (Supabase 2 × 200) and never exceed 500 MAU per Ably app.
+2. Keep Ably placement balanced; keep channel hygiene (reuse scoped channels, alert at 20% free channels/connections).
+3. Monitor Neon CU-hours and storage per project (compute reserve is tight at continuous 50 heavy); prune replication log after ack; keep Neon unknown values as stop for admission until measured.
+4. Monitor R2 shared 10 GB (backups + media + deletion jobs), Supabase org 5 GB egress / 1 GB storage, Cloudflare shared 100k/day, and NOVA free disk/`ata1` errors.
+5. Keep maintenance running (collector cleans expired reservations/stale sessions and prunes hints). Alert on 429/5xx, pending hints > DAU, login 429 bursts from shared NAT.
+6. Restrict/observe calls until LiveKit free participant-minute limits are confirmed; media uploads capped and reviewed.
+7. Physical Android remains unverified; treat mobile web Chromium as the only tested mobile client.
+
+### 6.11 Remaining blockers and rollback
+
+- **Production NO-GO:** multi-node DatabaseMesh not staging-verified (NOVA single-DB, replication lag unknown); NOVA not production-sized and has observed disk stalls; free Neon compute/storage cannot support 250/500 heavy continuously; R2 10 GB shared with unknown media usage; LiveKit free-minute limits unknown; physical Android unverified; Cloudflare controllers are observer/fenced-only (no automatic failover); production-sized restore drill not done; Google OAuth consent callback not exercised end-to-end; actual cloud billing counters remain unknown.
+- **Closed-beta GO (limited):** only within the §6.10 envelope with guardrails, staging NOVA as the beta host at commit `ba1218c` (accepted non-zero RPO and single-node risk), and explicit acceptance that NOVA disk/IO could interrupt service.
+- **Rollback:** NOVA staging rollback directory `/var/lib/chatmesh/rollback/rc3-20261222T181813Z` holds the previous `bin/chatmesh-quota.mjs` and `.next`. Restore those files to `/opt/chatmesh/bin/chatmesh-quota.mjs` and `/opt/chatmesh/api/.next`, `systemctl restart chatmesh-api`, then rerun `systemctl start chatmesh-quota.service` and check `/api/healthz`, `/api/readyz`, gateway health and quota samples. Production rollback follows `docs/chatmesh/production-deployment-rollback-runbook.md`: keep flags off, stop traffic, restore the pre-deploy backup to a fresh DB and repoint `DATABASE_URL` (additive schema is compatible).

@@ -477,6 +477,54 @@ export async function promoteStagedPartition(input: {
     }
     await input.onAfterDelete?.();
 
+    // Pending realtime hints are coalesced per recipient per node. When this
+    // partition is imported to a target that already has a pending hint for the
+    // same recipient from another partition, or a stale row with the same id,
+    // the incoming hint supersedes it. Hints are content-free sync triggers;
+    // canonical messages and cursor sync make this lossless.
+    await tx.unsafe(
+      `with incoming as (
+         select row_data from partition_transfer_staging
+          where transfer_id = $1::uuid and table_name = 'outbox_events'
+       ), stale as (
+         select o.id
+           from outbox_events o
+          where o.id in (select (row_data->>'id')::uuid from incoming)
+             or (
+               o.status in ('pending', 'leased')
+               and o.dedupe_key is not null
+               and exists (
+                 select 1 from incoming i
+                  where i.row_data->>'dedupe_key' = o.dedupe_key
+                    and i.row_data->>'status' in ('pending', 'leased')
+               )
+             )
+       )
+       delete from outbox_deliveries where outbox_id in (select id from stale)`,
+      [transferId],
+    );
+    await tx.unsafe(
+      `with incoming as (
+         select row_data from partition_transfer_staging
+          where transfer_id = $1::uuid and table_name = 'outbox_events'
+       ), stale as (
+         select o.id
+           from outbox_events o
+          where o.id in (select (row_data->>'id')::uuid from incoming)
+             or (
+               o.status in ('pending', 'leased')
+               and o.dedupe_key is not null
+               and exists (
+                 select 1 from incoming i
+                  where i.row_data->>'dedupe_key' = o.dedupe_key
+                    and i.row_data->>'status' in ('pending', 'leased')
+               )
+             )
+       )
+       delete from outbox_events where id in (select id from stale)`,
+      [transferId],
+    );
+
     let rows = 0;
     for (const table of INSERT_ORDER) {
       const { columns, overriding } = await insertableColumns(target, table);
@@ -533,6 +581,41 @@ export async function promoteStagedPartition(input: {
     const combined = digests.map((d) => `${d.rows}:${d.checksum}`).join("|");
 
     if (input.recordBaselineFromNodeId) {
+      // A verified baseline snapshot replaces this partition on the target;
+      // any older change-log/work rows on the target for the partition are
+      // superseded and must not accumulate after ownership moves away.
+      await tx`delete from replication_changes where partition_key = ${partitionKey}`;
+      await tx`delete from replication_work where partition_key = ${partitionKey}`;
+      // A standby restored from the current writer must be fenced at that
+      // writer's epoch. A node that was a previous writer can retain a higher
+      // source-fence epoch; replication apply would reject the authorized
+      // writer's batches as stale. Old writer epochs remain rejected because
+      // writer authority requires exact epoch equality.
+      await tx`
+        insert into writer_fences
+          (partition_key, active_epoch, fenced_by, updated_at)
+        values (${partitionKey}, ${snapshot.sourceEpoch}::bigint, 'mesh_baseline_standby', now())
+        on conflict (partition_key) do update set
+          previous_epoch = case
+            when writer_fences.active_epoch > excluded.active_epoch
+              then writer_fences.active_epoch
+            else writer_fences.previous_epoch
+          end,
+          active_epoch = least(writer_fences.active_epoch, excluded.active_epoch),
+          fencing_token = case
+            when writer_fences.active_epoch > excluded.active_epoch then null
+            else writer_fences.fencing_token
+          end,
+          authority_valid_until = case
+            when writer_fences.active_epoch > excluded.active_epoch then null
+            else writer_fences.authority_valid_until
+          end,
+          fenced_by = case
+            when writer_fences.active_epoch > excluded.active_epoch then excluded.fenced_by
+            else writer_fences.fenced_by
+          end,
+          updated_at = now()
+      `;
       await tx`
         insert into replication_baselines
           (partition_key, source_node_id, transfer_id, baseline_epoch, tables, rows, checksum, verified, verified_at)

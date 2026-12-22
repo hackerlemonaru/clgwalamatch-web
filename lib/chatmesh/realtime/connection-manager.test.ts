@@ -9,6 +9,10 @@ import {
 } from "./connection-manager";
 import type { RealtimeClientConfig } from "./client-types";
 
+function jwt(payload: Record<string, unknown>): string {
+  return `${Buffer.from(JSON.stringify(payload)).toString("base64url")}.sig`;
+}
+
 function config(overrides: Partial<RealtimeClientConfig> = {}): RealtimeClientConfig {
   return {
     enabled: true,
@@ -38,6 +42,11 @@ type FakeHandle = ConnectionHandle & {
   closed: boolean;
   alive: boolean;
   fireLost: (reason: string, auth?: boolean) => void;
+};
+
+type MinimalHandle = ConnectionHandle & {
+  closed: boolean;
+  alive: boolean;
 };
 
 function fakeConnector() {
@@ -384,5 +393,241 @@ describe("centralized realtime connection manager", () => {
     tabA.destroy();
     tabB.destroy();
     void vi;
+  });
+
+  it("allocates a server grant before connecting Ably and Supabase providers", async () => {
+    const calls: { url: string; method: string; body?: string }[] = [];
+    const future = new Date(Date.now() + 600_000).toISOString();
+    const jwtToken = jwt({ exp: Math.floor(Date.now() / 1000) + 600 });
+    const fetchImpl = (async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input);
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
+      if (url.includes("/realtime/session/allocate")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              allocationId: "alloc-1",
+              connectionId: "conn-1",
+              grant: "grant-1",
+              channels: ["chatmesh:user:u1", "chatmesh:conv:c1"],
+              expiresAt: future,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("provider=ably1")) {
+        return new Response(JSON.stringify({ keyName: "app.key", mac: "signed" }), {
+          status: 200,
+        });
+      }
+      if (url.includes("provider=supa1")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            token: jwtToken,
+            expiresAt: Date.now() + 600_000,
+            channels: ["chatmesh:user:u1", "chatmesh:conv:c1"],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const seen: { id: string; credentialUrl: string }[] = [];
+    const connector: Connector = async (provider) => {
+      if (provider.adapter === "ably") {
+        seen.push({ id: provider.id, credentialUrl: provider.authUrl });
+      } else if (provider.adapter === "supabase") {
+        seen.push({ id: provider.id, credentialUrl: provider.tokenUrl });
+      } else {
+        seen.push({ id: provider.id, credentialUrl: provider.token });
+      }
+      const handle: MinimalHandle = {
+        closed: false,
+        alive: true,
+        expiresAt: Date.now() + 600_000,
+        close() {
+          this.closed = true;
+          this.alive = false;
+        },
+        isAlive() {
+          return this.alive && !this.closed;
+        },
+      };
+      return { handle };
+    };
+
+    const manager = new RealtimeConnectionManager({
+      connect: connector,
+      tabs: false,
+      fetchImpl,
+      baseBackoffMs: 5,
+      maxBackoffMs: 20,
+      healthIntervalMs: 10_000,
+      random: () => 0.5,
+    });
+    manager.setConfig({
+      enabled: true,
+      mode: "realtime",
+      scopeKey: "user:u1",
+      providers: [
+        {
+          id: "ably1",
+          adapter: "ably",
+          appId: "app",
+          channels: ["chatmesh:user:u1"],
+          clientId: "user:u1",
+          authUrl: "/api/chatmesh/realtime/token?provider=ably1",
+        },
+        {
+          id: "supa1",
+          adapter: "supabase",
+          url: "https://project.supabase.co",
+          anonKey: "publishable",
+          channels: ["chatmesh:user:u1"],
+          private: true,
+          tokenUrl: "/api/chatmesh/realtime/token?provider=supa1",
+        },
+      ],
+    });
+    const unsub = manager.subscribe(() => undefined);
+    await waitFor(() => manager.getState() === "connected");
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.id).toBe("ably1");
+    expect(seen[0]!.credentialUrl).toContain("/realtime/token");
+    expect(seen[0]!.credentialUrl).toContain("allocation=alloc-1");
+    expect(seen[0]!.credentialUrl).toContain("grant=grant-1");
+    const allocateCalls = calls.filter((c) => c.url.includes("/session/allocate"));
+    expect(allocateCalls).toHaveLength(1);
+    expect(allocateCalls[0]!.method).toBe("POST");
+    expect(allocateCalls[0]!.body).toContain('"providerId":"ably1"');
+    unsub();
+    manager.destroy();
+
+    // Supabase uses the same allocate + grant path when it is the only provider.
+    const supaManager = new RealtimeConnectionManager({
+      connect: connector,
+      tabs: false,
+      fetchImpl,
+      baseBackoffMs: 5,
+      maxBackoffMs: 20,
+      healthIntervalMs: 10_000,
+      random: () => 0.5,
+    });
+    supaManager.setConfig({
+      enabled: true,
+      mode: "realtime",
+      scopeKey: "user:u1",
+      providers: [
+        {
+          id: "supa1",
+          adapter: "supabase",
+          url: "https://project.supabase.co",
+          anonKey: "publishable",
+          channels: ["chatmesh:user:u1"],
+          private: true,
+          tokenUrl: "/api/chatmesh/realtime/token?provider=supa1",
+        },
+      ],
+    });
+    const unsubSupa = supaManager.subscribe(() => undefined);
+    await waitFor(() => supaManager.getState() === "connected");
+    const supaSeen = seen.at(-1)!;
+    expect(supaSeen.id).toBe("supa1");
+    expect(supaSeen.credentialUrl).toContain("allocation=alloc-1");
+    expect(supaSeen.credentialUrl).toContain("grant=grant-1");
+    unsubSupa();
+    supaManager.destroy();
+  });
+
+  it("refreshes an empty websocket token through allocation and connects with the fresh token", async () => {
+    const future = new Date(Date.now() + 600_000).toISOString();
+    const freshToken = jwt({ exp: Math.floor(Date.now() / 1000) + 600 });
+    const fetchImpl = (async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/realtime/session/allocate")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              allocationId: "alloc-ws",
+              connectionId: "conn-ws",
+              grant: "grant-ws",
+              channels: ["chatmesh:user:u1"],
+              expiresAt: future,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/realtime/token")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            token: freshToken,
+            expiresAt: Date.now() + 600_000,
+            channels: ["chatmesh:user:u1"],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+    let capturedToken = "";
+    let attempts = 0;
+    const connector: Connector = async (provider) => {
+      attempts += 1;
+      if (provider.adapter === "websocket") capturedToken = provider.token;
+      const handle: MinimalHandle = {
+        closed: false,
+        alive: true,
+        expiresAt: Date.now() + 600_000,
+        close() {
+          this.closed = true;
+          this.alive = false;
+        },
+        isAlive() {
+          return this.alive && !this.closed;
+        },
+      };
+      return { handle };
+    };
+    const manager = new RealtimeConnectionManager({
+      connect: connector,
+      tabs: false,
+      fetchImpl,
+      baseBackoffMs: 5,
+      healthIntervalMs: 10_000,
+      random: () => 0.5,
+    });
+    manager.setConfig({
+      enabled: true,
+      mode: "realtime",
+      scopeKey: "user:u1",
+      providers: [
+        {
+          id: "ws1",
+          adapter: "websocket",
+          url: "wss://gw.invalid/ws",
+          token: "",
+          channels: ["chatmesh:user:u1"],
+          refreshUrl: "/api/chatmesh/realtime/token?provider=ws1",
+        },
+      ],
+    });
+    const unsub = manager.subscribe(() => undefined);
+    await waitFor(() => manager.getState() === "connected");
+    expect(attempts).toBe(1);
+    expect(capturedToken).toBe(freshToken);
+    expect(manager.snapshot().authBlocked).toBe(false);
+    unsub();
+    manager.destroy();
   });
 });

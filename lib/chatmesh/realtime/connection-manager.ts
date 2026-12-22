@@ -1043,6 +1043,7 @@ export class RealtimeConnectionManager {
   private async tryProviders(config: RealtimeClientConfig): Promise<void> {
     this.connecting = true;
     try {
+      let currentConfig = config;
       const count = config.providers.length;
       let lastError: "auth" | "network" | "timeout" | "disabled" = "network";
       let allAuth = true;
@@ -1050,23 +1051,32 @@ export class RealtimeConnectionManager {
         if (this.destroyed || this.subscribers.size === 0) return;
         if (!this.isLeader && this.tabsEnabled) return;
         const index = (this.providerIndex + offset) % count;
-        const provider = config.providers[index]!;
-        // B47/B54: a websocket provider never bootstraps or reconnects with an
-        // unallocated or expired token. Allocation reserves quota first and
-        // returns a signed grant bound to the user/session/connection.
-        if (
-          provider.adapter === "websocket" &&
-          (provider.token === "" || this.isTokenExpired(provider.token))
-        ) {
+        const provider = currentConfig.providers[index]!;
+        // B47/B54: a provider never bootstraps or reconnects without an active
+        // server allocation + signed grant. Allocation reserves quota first and
+        // returns the grant that every token endpoint requires. Ably and
+        // Supabase use the same credential path as the WebSocket gateway.
+        const needsCredentials =
+          provider.adapter === "websocket"
+            ? provider.token === "" || this.isTokenExpired(provider.token)
+            : provider.adapter === "ably"
+              ? !provider.authUrl.includes("allocation=") ||
+                this.pendingAllocation?.providerId !== provider.id
+              : provider.adapter === "supabase"
+                ? !provider.tokenUrl.includes("allocation=") ||
+                  this.pendingAllocation?.providerId !== provider.id
+                : false;
+        if (needsCredentials) {
           const refreshed = await this.refreshProviderToken(provider);
           if (refreshed.changed) {
             this.applyRefreshedProvider(index, refreshed.provider, provider);
+            currentConfig = this.effectiveConfig() ?? currentConfig;
             // Retry this same provider now that fresh credentials arrived.
             offset -= 1;
             continue;
           }
-          // Expired token with no refresh: never call connect() with it, and
-          // move on to the next eligible provider instead.
+          // Expired/unavailable credentials with no refresh: never call
+          // connect() with them, and move on to the next eligible provider.
           lastError = "auth";
           continue;
         }
@@ -1171,53 +1181,56 @@ export class RealtimeConnectionManager {
   private async refreshProviderToken(
     provider: RealtimeClientProvider,
   ): Promise<RefreshProviderResult> {
-    if (provider.adapter === "websocket" && provider.refreshUrl) {
-      const conversationId = providerConversationId(provider);
-      const key = `${this.scopeKey}:${provider.id}:${conversationId ?? ""}`;
-      const inflight = tokenFlight();
-      const existing = inflight.get(key);
-      if (existing) {
-        // Single-flight across managers and rapid refresh/reconnect calls.
-        this.metrics.tokenRequestsDeduped += 1;
-        const resolved = await existing;
-        return {
-          provider: resolved.provider.id === provider.id ? resolved.provider : provider,
-          changed:
-            resolved.changed &&
-            resolved.provider.adapter === "websocket" &&
-            resolved.provider.token !== provider.token,
-        };
-      }
-      const task = this.acquireProviderCredentials(provider, conversationId);
-      inflight.set(key, task);
-      try {
-        return await task;
-      } finally {
-        if (inflight.get(key) === task) inflight.delete(key);
-      }
+    const baseUrl =
+      provider.adapter === "ably"
+        ? provider.authUrl
+        : provider.adapter === "supabase"
+          ? provider.tokenUrl
+          : provider.refreshUrl;
+    if (!baseUrl) return { provider, changed: false };
+    const conversationId = providerConversationId(provider);
+    const key = `${this.scopeKey}:${provider.id}:${conversationId ?? ""}`;
+    const inflight = tokenFlight();
+    const existing = inflight.get(key);
+    if (existing) {
+      // Single-flight across managers and rapid refresh/reconnect calls.
+      this.metrics.tokenRequestsDeduped += 1;
+      const resolved = await existing;
+      return {
+        provider: resolved.provider.id === provider.id ? resolved.provider : provider,
+        changed: resolved.changed && resolved.provider.id === provider.id,
+      };
     }
-    if (provider.adapter === "supabase") {
-      // The connector fetches a fresh scoped JWT from tokenUrl on each attempt.
-      return { provider, changed: false };
+    const task = this.acquireProviderCredentials(provider, conversationId);
+    inflight.set(key, task);
+    try {
+      return await task;
+    } finally {
+      if (inflight.get(key) === task) inflight.delete(key);
     }
-    // Ably SDK mints a fresh TokenRequest through authUrl on reconnect.
-    return { provider, changed: false };
   }
 
   /**
    * Allocates a server-side connection/channel reservation (atomic quota
-   * enforcement) and then mints the scoped provider token using the signed
-   * grant. Tokens are never fetched without an active allocation.
+   * enforcement) and returns provider credentials bound to the signed grant:
+   * - websocket: short-lived signed token
+   * - Ably: authUrl with allocation + grant for the SDK TokenRequest fetch
+   * - Supabase: tokenUrl with allocation + grant for the private JWT fetch
    */
   private async acquireProviderCredentials(
-    provider: Extract<RealtimeClientProvider, { adapter: "websocket" }>,
+    provider: RealtimeClientProvider,
     conversationId: string | null,
   ): Promise<RefreshProviderResult> {
+    const baseUrl =
+      provider.adapter === "ably"
+        ? provider.authUrl
+        : provider.adapter === "supabase"
+          ? provider.tokenUrl
+          : provider.refreshUrl;
     try {
       const fetchImpl = this.fetchImpl;
-      const refreshUrl = provider.refreshUrl;
-      if (!fetchImpl || !refreshUrl) return { provider, changed: false };
-      const tokenEndpoint = new URL(refreshUrl, "http://localhost");
+      if (!fetchImpl || !baseUrl) return { provider, changed: false };
+      const tokenEndpoint = new URL(baseUrl, "http://localhost");
       const allocateEndpoint = new URL(tokenEndpoint.toString());
       allocateEndpoint.pathname = allocateEndpoint.pathname.replace(
         /\/realtime\/token$/,
@@ -1250,10 +1263,54 @@ export class RealtimeConnectionManager {
       if (!allocBody.ok || !alloc?.allocationId || !alloc.connectionId || !alloc.grant) {
         return { provider, changed: false };
       }
-      const tokenUrl = new URL(refreshUrl, "http://localhost");
+      if (
+        this.pendingAllocation &&
+        this.pendingAllocation.connectionId !== alloc.connectionId
+      ) {
+        void this.releaseAllocation(this.pendingAllocation.connectionId);
+      }
+      const tokenUrl = new URL(baseUrl, "http://localhost");
       tokenUrl.searchParams.set("provider", provider.id);
       tokenUrl.searchParams.set("allocation", alloc.allocationId);
       tokenUrl.searchParams.set("grant", alloc.grant);
+      const expiresAtMs = Date.parse(alloc.expiresAt ?? "");
+      const pendingAllocation: PendingAllocation = {
+        providerId: provider.id,
+        allocationId: alloc.allocationId,
+        connectionId: alloc.connectionId,
+        grant: alloc.grant,
+        expiresAt: Number.isFinite(expiresAtMs) ? expiresAtMs : this.now() + 600_000,
+      };
+      if (provider.adapter === "ably") {
+        // The Ably SDK performs the GET itself and receives a signed TokenRequest.
+        this.pendingAllocation = pendingAllocation;
+        return {
+          provider: {
+            ...provider,
+            authUrl: tokenUrl.toString(),
+            channels:
+              Array.isArray(alloc.channels) && alloc.channels.length > 0
+                ? alloc.channels
+                : provider.channels,
+          },
+          changed: true,
+        };
+      }
+      if (provider.adapter === "supabase") {
+        // The Supabase connector fetches this URL for a fresh private JWT.
+        this.pendingAllocation = pendingAllocation;
+        return {
+          provider: {
+            ...provider,
+            tokenUrl: tokenUrl.toString(),
+            channels:
+              Array.isArray(alloc.channels) && alloc.channels.length > 0
+                ? alloc.channels
+                : provider.channels,
+          },
+          changed: true,
+        };
+      }
       this.metrics.tokenRequests += 1;
       const res = await fetchImpl(tokenUrl.toString(), {
         cache: "no-store",
@@ -1275,16 +1332,13 @@ export class RealtimeConnectionManager {
         await this.releaseAllocation(alloc.connectionId);
         return { provider, changed: false };
       }
-      const expiresAtMs =
-        typeof body.expiresAt === "number"
-          ? body.expiresAt
-          : Date.parse(alloc.expiresAt ?? "");
+      const bodyExpiresAt =
+        typeof body.expiresAt === "number" ? body.expiresAt : expiresAtMs;
       this.pendingAllocation = {
-        providerId: provider.id,
-        allocationId: alloc.allocationId,
-        connectionId: alloc.connectionId,
-        grant: alloc.grant,
-        expiresAt: Number.isFinite(expiresAtMs) ? expiresAtMs : this.now() + 600_000,
+        ...pendingAllocation,
+        expiresAt: Number.isFinite(bodyExpiresAt)
+          ? bodyExpiresAt
+          : pendingAllocation.expiresAt,
       };
       const channels =
         Array.isArray(body.channels) && body.channels.length > 0

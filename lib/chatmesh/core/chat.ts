@@ -188,7 +188,9 @@ async function enqueueOutbox(
     values (${input.conversationId}::uuid, ${input.topic}, ${payloadJson}::jsonb, ${dedupeKey}, 'pending', ${now.toISOString()}::timestamptz)
     on conflict (dedupe_key) where status = 'pending' and dedupe_key is not null
     do update set
-      conversation_id = excluded.conversation_id,
+      -- Keep the pending hint pinned to the conversation/partition that created
+      -- it. The latest conversation/watermark is carried in payload; moving the
+      -- row across partitions would make partition transfer collide on the id.
       topic = excluded.topic,
       payload = excluded.payload,
       available_at = case

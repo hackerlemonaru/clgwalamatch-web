@@ -286,7 +286,9 @@ async function readEligibleChanges(
            rc.table_name, rc.op, rc.row_data, rc.old_data
       from replication_changes rc, snap
      where rc.partition_key = ${partitionKey}
-       and rc.epoch = ${epoch}::bigint
+       -- Replay unacknowledged changes from earlier epochs on this same writer
+       -- node (rollback/epoch bump) as well as the current epoch.
+       and rc.epoch <= ${epoch}::bigint
        and (
          coalesce(rc.xact_id::text::bigint, 0) > ${cursor.xid}::bigint
          or (coalesce(rc.xact_id::text::bigint, 0) = ${cursor.xid}::bigint
@@ -333,7 +335,7 @@ async function pendingChangeStats(
            ) as oldest
       from replication_changes rc, snap
      where rc.partition_key = ${partitionKey}
-       and rc.epoch = ${epoch}::bigint
+       and rc.epoch <= ${epoch}::bigint
        and (
          coalesce(rc.xact_id::text::bigint, 0) > ${cursor.xid}::bigint
          or (coalesce(rc.xact_id::text::bigint, 0) = ${cursor.xid}::bigint
@@ -1173,16 +1175,11 @@ export async function pruneReplicationLog(
         delete from replication_changes rc
          using snap
          where rc.partition_key = ${placement.partitionKey}
+           and rc.epoch <= ${epoch}::bigint
            and (
-             rc.epoch < ${epoch}::bigint
-             or (
-               rc.epoch = ${epoch}::bigint
-               and (
-                 coalesce(rc.xact_id::text::bigint, 0) < ${minAck.xid}::bigint
-                 or (coalesce(rc.xact_id::text::bigint, 0) = ${minAck.xid}::bigint
-                     and rc.id <= ${minAck.id}::bigint)
-               )
-             )
+             coalesce(rc.xact_id::text::bigint, 0) < ${minAck.xid}::bigint
+             or (coalesce(rc.xact_id::text::bigint, 0) = ${minAck.xid}::bigint
+                 and rc.id <= ${minAck.id}::bigint)
            )
            and (rc.xact_id is null or rc.xact_id < snap.xmin)
         returning rc.id::text as id

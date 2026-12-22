@@ -447,6 +447,16 @@ export class DatabaseMesh {
       await cleanupPartitionStaging(target, input.partitionKey);
       await cleanupPartitionStaging(source, input.partitionKey);
 
+      // The demoted source's old-epoch change log is superseded by the
+      // target snapshot and is no longer read by replication (the writer is
+      // now the target). Best-effort cleanup prevents stale log growth.
+      try {
+        await source.sql`delete from replication_changes where partition_key = ${input.partitionKey}`;
+        await source.sql`delete from replication_work where partition_key = ${input.partitionKey}`;
+      } catch {
+        // Recoverable cleanup; retention/maintenance can remove leftovers.
+      }
+
       const cutoverAt = new Date();
       await updateTransfer("completed", {
         cutoverAt,

@@ -55,6 +55,13 @@ function nodeSecret(node: { secretRef: string | null }): string | null {
   return value && value.length > 0 ? value : null;
 }
 
+/** Optional test/staging override; defaults keep production TTLs unchanged. */
+function realtimeTokenTtlSeconds(defaultSeconds: number): number {
+  const raw = Number(process.env.CHAT_REALTIME_TOKEN_TTL_SECONDS ?? "");
+  if (!Number.isFinite(raw) || raw < 30) return defaultSeconds;
+  return Math.min(3600, Math.floor(raw));
+}
+
 function supabaseSigningFromNode(config: Record<string, unknown>): {
   privateJwk?: string;
   secret?: string;
@@ -163,7 +170,7 @@ export async function GET(request: Request) {
             channels.map((channel) => [channel, ["subscribe"]]),
           ),
           clientId: `user:${auth.userId}`,
-          ttlMs: 60 * 60 * 1000,
+          ttlMs: realtimeTokenTtlSeconds(3600) * 1000,
         });
         return NextResponse.json(tokenRequest, {
           headers: { "Cache-Control": "no-store" },
@@ -184,14 +191,14 @@ export async function GET(request: Request) {
           privateJwk: signing.privateJwk,
           kid: signing.kid,
           issuer: signing.issuer,
-          ttlSeconds: 600,
+          ttlSeconds: realtimeTokenTtlSeconds(600),
           allocationId,
         });
         return NextResponse.json(
           {
             ok: true,
             token,
-            expiresAt: Date.now() + 600_000,
+            expiresAt: Date.now() + realtimeTokenTtlSeconds(600) * 1000,
             channels,
             allocationId,
           },
@@ -214,7 +221,7 @@ export async function GET(request: Request) {
         const token = signWsToken({
           userId: auth.userId,
           channels,
-          ttlSeconds: 600,
+          ttlSeconds: realtimeTokenTtlSeconds(600),
           audience,
           sessionId: auth.sessionId ?? undefined,
           allocationId,
@@ -228,7 +235,9 @@ export async function GET(request: Request) {
             token,
             allocationId,
             expiresAt:
-              typeof payload.exp === "number" ? payload.exp * 1000 : Date.now() + 600_000,
+              typeof payload.exp === "number"
+                ? payload.exp * 1000
+                : Date.now() + realtimeTokenTtlSeconds(600) * 1000,
             channels,
           },
           { headers: { "Cache-Control": "no-store" } },

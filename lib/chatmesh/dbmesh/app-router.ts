@@ -100,6 +100,22 @@ const AUTHORITY_LEASE_MS = Math.max(
   1000,
   Math.min(60_000, Number(process.env.CHATMESH_AUTHORITY_LEASE_MS ?? 15_000) || 15_000),
 );
+/**
+ * Clock-skew guard between the control database, the app process and partition
+ * nodes. The writer transaction checks its own DB clock against
+ * authorityValidUntil, and the app checks locally before reusing a lease. The
+ * stored expiry includes this skew allowance; local reuse subtracts it, so a
+ * skewed app clock renews early instead of reusing an expired lease or failing
+ * closed. Production default is small; staging can raise it when a laptop
+ * clock differs from cloud DB clocks.
+ */
+const AUTHORITY_CLOCK_SKEW_MS = Math.max(
+  0,
+  Math.min(
+    300_000,
+    Number(process.env.CHATMESH_AUTHORITY_CLOCK_SKEW_MS ?? 2_000) || 2_000,
+  ),
+);
 
 function rawNodeDefsFromEnv(): {
   defs: { name: string; url: string }[];
@@ -500,7 +516,8 @@ export async function prepareWriterAuthority(
     );
   }
   const token = placement.fencingToken ?? randomUUID();
-  const validUntil = placement.authorityValidUntil?.getTime() ?? 0;
+  const validUntil =
+    (placement.authorityValidUntil?.getTime() ?? 0) - AUTHORITY_CLOCK_SKEW_MS;
   if (placement.fencingToken === token && validUntil > Date.now() + 1000) {
     return placement;
   }
@@ -511,7 +528,7 @@ export async function prepareWriterAuthority(
     const updated = await ctx.control
       .update(databasePlacements)
       .set({
-        authorityValidUntil: sql`now() + (${AUTHORITY_LEASE_MS} * interval '1 millisecond')`,
+        authorityValidUntil: sql`now() + (${AUTHORITY_LEASE_MS + AUTHORITY_CLOCK_SKEW_MS} * interval '1 millisecond')`,
         authorityHolder: `app:${process.pid}`,
         fencingToken: token,
         version: sql`${databasePlacements.version} + 1`,
@@ -554,7 +571,8 @@ export async function prepareWriterAuthority(
     }
     if (
       fresh.fencingToken === token &&
-      (fresh.authorityValidUntil?.getTime() ?? 0) > Date.now() + 1000
+      (fresh.authorityValidUntil?.getTime() ?? 0) - AUTHORITY_CLOCK_SKEW_MS >
+        Date.now() + 1000
     ) {
       return fresh;
     }

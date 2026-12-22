@@ -238,6 +238,8 @@ export function Thread({
   const fileRef = useRef<HTMLInputElement>(null);
   const readTimerRef = useRef<number | null>(null);
   const syncingRef = useRef(false);
+  const syncQueuedRef = useRef(false);
+  const syncNowRef = useRef<() => Promise<void>>(async () => {});
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -523,10 +525,18 @@ export function Thread({
    * Hidden tabs make zero requests; a send triggers an immediate sync.
    */
   const syncNow = useCallback(async () => {
-    if (syncingRef.current || cancelledRef.current) return;
+    if (cancelledRef.current) return;
+    if (syncingRef.current) {
+      // A hint that arrives while a sync is in flight must not be lost: the
+      // connected safety poll is 60 s, so run one more sync as soon as this
+      // one finishes.
+      syncQueuedRef.current = true;
+      return;
+    }
     syncingRef.current = true;
     try {
       for (let page = 0; page < 5; page += 1) {
+        let maxEventSeq = 0;
         const response = await fetch(
           `/api/chatmesh/sync?conversation=${matchId}&after=${cursorRef.current}`,
           { cache: "no-store" },
@@ -548,6 +558,11 @@ export function Thread({
         }
         const events = payload.data.events ?? [];
         for (const event of events) {
+          if (event.type === "message.created") {
+            const raw = event.payload.message as { sequence?: unknown } | undefined;
+            const seq = Number(raw?.sequence ?? event.seq ?? 0);
+            if (Number.isFinite(seq) && seq > maxEventSeq) maxEventSeq = seq;
+          }
           if (event.type === "message.hidden" && event.actorId === meId) {
             setMessages((current) =>
               current.filter((message) => message.id !== event.payload.messageId),
@@ -560,11 +575,25 @@ export function Thread({
           cursorRef.current = payload.data.nextCursor;
         }
         if (events.length > 0) {
+          // Use the applied event sequence because messagesRef updates on the
+          // next render; otherwise a freshly synced message can be skipped
+          // and delivered is never posted until another event arrives.
+          const seq = Math.max(maxDisplayedSeq(), maxEventSeq);
+          if (seq > receiptSeqRef.current) {
+            receiptSeqRef.current = Math.max(receiptSeqRef.current, seq);
+            void postReceipt("delivered", seq);
+          }
+        }
+        // Retry delivered on any later sync (for example after a failed POST
+        // or after a refocus) even when no new events arrived.
+        if (events.length === 0) {
           const seq = maxDisplayedSeq();
           if (seq > receiptSeqRef.current) {
             receiptSeqRef.current = Math.max(receiptSeqRef.current, seq);
             void postReceipt("delivered", seq);
           }
+        }
+        if (events.length > 0 || document.hasFocus()) {
           scheduleReadReceipt();
         }
         if (!payload.data.hasMore) break;
@@ -573,6 +602,10 @@ export function Thread({
       // Offline is not an error screen. The next tick retries.
     } finally {
       syncingRef.current = false;
+      if (syncQueuedRef.current && !cancelledRef.current) {
+        syncQueuedRef.current = false;
+        void syncNowRef.current();
+      }
     }
   }, [
     applyEvent,
@@ -583,6 +616,7 @@ export function Thread({
     postReceipt,
     scheduleReadReceipt,
   ]);
+  syncNowRef.current = syncNow;
 
   const realtimeStatus = useRealtimeHint(
     realtime,

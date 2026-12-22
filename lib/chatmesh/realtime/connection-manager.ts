@@ -643,6 +643,7 @@ export class RealtimeConnectionManager {
   private authBlocked = false;
   private authRefreshTried = false;
   private connecting = false;
+  private reconcileQueued = false;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private healthTimer: ReturnType<typeof setInterval> | null = null;
@@ -842,6 +843,12 @@ export class RealtimeConnectionManager {
     const config = this.effectiveConfig();
     const nextFingerprint = config ? providerFingerprint(config) : "off";
     if (nextFingerprint === this.fingerprint) return;
+    if (this.connecting) {
+      // Never tear down or release a pending allocation while its token is
+      // still being fetched; reconcile again after this attempt finishes.
+      this.reconcileQueued = true;
+      return;
+    }
     this.authBlocked = false;
     this.authRefreshTried = false;
     this.attempt = 0;
@@ -1181,6 +1188,10 @@ export class RealtimeConnectionManager {
       }
     } finally {
       this.connecting = false;
+      if (this.reconcileQueued && !this.destroyed) {
+        this.reconcileQueued = false;
+        this.reconcileConfig();
+      }
     }
   }
 

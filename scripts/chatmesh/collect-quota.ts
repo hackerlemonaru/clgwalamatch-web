@@ -624,6 +624,10 @@ withDbFeature("quota_collection", main)
         JSON.stringify(snapshotDbMetrics(), null, 2),
       );
     }
+    // Exit explicitly: the HTTP/DB pools keep idle sockets for four minutes,
+    // which exceeds the oneshot service start timeout even after all samples
+    // are recorded.
+    process.exit(0);
   })
   .catch((error) => {
     console.error(

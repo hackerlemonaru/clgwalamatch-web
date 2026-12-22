@@ -149,6 +149,13 @@ function sanitizeConfig(config: RealtimeClientConfig): RealtimeClientConfig {
 
 /* ----------------------------- transports ----------------------------- */
 
+/** Relative realtime endpoints resolve against the page origin in a browser. */
+function realtimeFetchOrigin(): string {
+  return typeof window !== "undefined" && window.location?.origin
+    ? window.location.origin
+    : "http://localhost";
+}
+
 async function connectAblyProvider(
   provider: Extract<RealtimeClientProvider, { adapter: "ably" }>,
   handlers: ManagerHandlers,
@@ -1230,7 +1237,7 @@ export class RealtimeConnectionManager {
     try {
       const fetchImpl = this.fetchImpl;
       if (!fetchImpl || !baseUrl) return { provider, changed: false };
-      const tokenEndpoint = new URL(baseUrl, "http://localhost");
+      const tokenEndpoint = new URL(baseUrl, realtimeFetchOrigin());
       const allocateEndpoint = new URL(tokenEndpoint.toString());
       allocateEndpoint.pathname = allocateEndpoint.pathname.replace(
         /\/realtime\/token$/,
@@ -1269,7 +1276,7 @@ export class RealtimeConnectionManager {
       ) {
         void this.releaseAllocation(this.pendingAllocation.connectionId);
       }
-      const tokenUrl = new URL(baseUrl, "http://localhost");
+      const tokenUrl = new URL(baseUrl, realtimeFetchOrigin());
       tokenUrl.searchParams.set("provider", provider.id);
       tokenUrl.searchParams.set("allocation", alloc.allocationId);
       tokenUrl.searchParams.set("grant", alloc.grant);

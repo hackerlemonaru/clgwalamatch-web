@@ -40,7 +40,9 @@ export async function incrementUsageCounter(
 ): Promise<void> {
   const amount = input.amount ?? 1;
   if (!(amount > 0) || !Number.isFinite(amount)) return;
-  const periodStart = input.periodStart ?? usagePeriodStart();
+  // Always key to the UTC month boundary, even when the caller passes the
+  // operation timestamp (for example a realtime allocation time).
+  const periodStart = usagePeriodStart(input.periodStart ?? new Date());
   await db.execute(sql`
     insert into provider_usage_counters (node_id, dimension, period_start, value, updated_at)
     values (${input.nodeId}::uuid, ${input.dimension}, ${periodStart.toISOString()}::timestamptz, ${amount}, now())
@@ -54,7 +56,7 @@ export async function recordMonthlyActiveUser(
   input: { nodeId: string; userId: string; periodStart?: Date },
 ): Promise<void> {
   if (!input.nodeId || !input.userId) return;
-  const periodStart = input.periodStart ?? usagePeriodStart();
+  const periodStart = usagePeriodStart(input.periodStart ?? new Date());
   await db.execute(sql`
     insert into provider_usage_monthly_users (node_id, period_start, user_id, first_seen_at)
     values (${input.nodeId}::uuid, ${periodStart.toISOString()}::timestamptz, ${input.userId}, now())
@@ -88,7 +90,11 @@ export async function readDurableMonthlyUsage(
   now: Date = new Date(),
 ): Promise<DurableMonthlyUsage> {
   const periodStart = usagePeriodStart(now);
+  const periodEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
   const iso = periodStart.toISOString();
+  const endIso = periodEnd.toISOString();
+  // Range + distinct aggregation also repairs rows written with a mid-month
+  // timestamp before period normalization, without a destructive migration.
   const counters = firstRow(
     await db.execute(sql`
       select
@@ -100,14 +106,16 @@ export async function readDurableMonthlyUsage(
         coalesce(sum(value) filter (where dimension = 'connection_allocations_month'), 0) as connection_allocations
       from provider_usage_counters
       where node_id = ${nodeId}::uuid
-        and period_start = ${iso}::timestamptz
+        and period_start >= ${iso}::timestamptz
+        and period_start < ${endIso}::timestamptz
     `),
   );
   const users = firstRow(
     await db.execute(sql`
-      select count(*)::int as mau from provider_usage_monthly_users
+      select count(distinct user_id)::int as mau from provider_usage_monthly_users
       where node_id = ${nodeId}::uuid
-        and period_start = ${iso}::timestamptz
+        and period_start >= ${iso}::timestamptz
+        and period_start < ${endIso}::timestamptz
     `),
   );
   return {

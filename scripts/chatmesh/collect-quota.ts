@@ -34,6 +34,8 @@ import { providerNodes } from "@/lib/db/schema";
 import { latestQuotaAssessments, recordQuotaSample } from "@/lib/chatmesh/registry";
 import { combineAdmission, type QuotaSample } from "@/lib/chatmesh/quota/engine";
 import { readDurableMonthlyUsage } from "@/lib/chatmesh/quota/counters";
+import { releaseExpiredReservations } from "@/lib/chatmesh/realtime/allocation";
+import { expireStaleRealtimeSessions } from "@/lib/chatmesh/realtime/session";
 
 type SampleInput = Omit<QuotaSample, "measuredAt"> & { measuredAt?: string };
 
@@ -632,6 +634,14 @@ async function main() {
     );
   }
   const db = getDb();
+  // Expired quota reservations and stale realtime leases must not stay active.
+  // Active-budget queries already ignore expired rows; this also bounds the
+  // ledger by marking them released/expired on every scheduled collector run.
+  const releasedReservations = await releaseExpiredReservations(db);
+  const expiredSessions = await expireStaleRealtimeSessions(db);
+  console.log(
+    `maintenance: released_expired_reservations=${releasedReservations} expired_stale_sessions=${expiredSessions}`,
+  );
   const nodes = await db.select().from(providerNodes);
   let total = 0;
   // Collect in parallel: sequential 12s fetch timeouts across many nodes can

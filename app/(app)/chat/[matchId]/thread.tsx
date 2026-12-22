@@ -211,6 +211,7 @@ export function Thread({
   const receiptSeqRef = useRef(
     Math.max(initialReceipts.myReadSequence, initialReceipts.myDeliveredSequence),
   );
+  const readSeqRef = useRef(initialReceipts.myReadSequence);
   const cursorRef = useRef(initialCursor);
   const cancelledRef = useRef(false);
   const [muted, setMuted] = useState(initialMuted);
@@ -325,8 +326,11 @@ export function Thread({
     readTimerRef.current = window.setTimeout(() => {
       if (document.visibilityState !== "visible" || !document.hasFocus()) return;
       const seq = maxDisplayedSeq();
-      if (seq > receiptSeqRef.current) {
-        receiptSeqRef.current = seq;
+      // Read is tracked separately from delivered: a message that arrives while
+      // this tab is unfocused advances delivered first, and Seen must still be
+      // sent when the tab is focused again.
+      if (seq > readSeqRef.current) {
+        readSeqRef.current = seq;
         void postReceipt("read", seq);
       }
     }, 800);
@@ -504,6 +508,7 @@ export function Thread({
             payload.data.myReadSequence,
             payload.data.myDeliveredSequence,
           );
+          readSeqRef.current = Math.max(readSeqRef.current, payload.data.myReadSequence);
         }
       }
     } catch {

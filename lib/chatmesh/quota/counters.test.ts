@@ -104,6 +104,24 @@ describe.skipIf(!hasDb)("durable monthly provider usage counters", () => {
       amount: 99,
       periodStart: new Date("2026-11-01T00:00:00.000Z"),
     });
+    // A mid-month timestamp (for example an allocation time) normalizes to the
+    // same UTC month row and must not create a second monthly bucket.
+    await incrementUsageCounter(db, {
+      nodeId: node.id,
+      dimension: USAGE_DIMENSIONS.connectionAllocations,
+      amount: 3,
+      periodStart: new Date("2026-12-22T17:41:48.898Z"),
+    });
+    await recordMonthlyActiveUser(db, {
+      nodeId: node.id,
+      userId: "user-a",
+      periodStart: new Date("2026-12-22T17:41:48.898Z"),
+    });
+    await recordMonthlyActiveUser(db, {
+      nodeId: node.id,
+      userId: "user-c",
+      periodStart: new Date("2026-12-22T17:45:00.000Z"),
+    });
 
     const usage = await readDurableMonthlyUsage(
       db as unknown as Parameters<typeof readDurableMonthlyUsage>[0],
@@ -113,7 +131,7 @@ describe.skipIf(!hasDb)("durable monthly provider usage counters", () => {
     expect(usage.publishOperations).toBe(5);
     expect(usage.deliveryOperations).toBe(4);
     expect(usage.publishRetries).toBe(1);
-    expect(usage.connectionAllocations).toBe(2);
-    expect(usage.mauMonth).toBe(2);
+    expect(usage.connectionAllocations).toBe(5);
+    expect(usage.mauMonth).toBe(3);
   });
 });

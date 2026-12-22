@@ -673,7 +673,8 @@ export class RealtimeConnectionManager {
     this.setIntervalFn = options.setIntervalFn ?? ((fn, ms) => setInterval(fn, ms));
     this.clearIntervalFn = options.clearIntervalFn ?? ((timer) => clearInterval(timer));
     this.fetchImpl =
-      options.fetchImpl ?? (typeof fetch !== "undefined" ? fetch : undefined);
+      options.fetchImpl ??
+      (typeof fetch !== "undefined" ? fetch.bind(globalThis) : undefined);
     this.idleGraceMs = options.idleGraceMs ?? 5000;
     this.baseBackoffMs = options.baseBackoffMs ?? 1000;
     this.maxBackoffMs = options.maxBackoffMs ?? 60_000;

@@ -482,7 +482,11 @@ async function dispatchOutboxInternal(
         deliveries: 0,
       };
     }
-    const activeTotal = await countActiveRealtimeSessions(db);
+    // Sessions live in the control database even when outbox rows are claimed
+    // on a mesh partition node. Counting on `db` (nodeDb) returned 0 in mesh
+    // mode and silently stopped every realtime hint (no message, receipt or
+    // typing delivery until cursor polling).
+    const activeTotal = await countActiveRealtimeSessions(getDb());
     if (activeTotal === 0) {
       return {
         claimed: 0,

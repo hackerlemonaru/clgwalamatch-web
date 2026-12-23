@@ -626,22 +626,25 @@ async function ensureFence(
         throw initError ?? new Error(`Fence row missing for ${partitionKey}`);
       }
     }
-    if (row.activeEpoch < placement.ownershipEpoch) {
+    let current = row;
+    if (current.activeEpoch < placement.ownershipEpoch) {
       await adapter.setFenceEpoch(
         partitionKey,
         placement.ownershipEpoch,
         "app-router:sync_fence",
         { fencingToken: token },
       );
-      row = await adapter.readFenceRow(partitionKey);
+      const refreshed = await adapter.readFenceRow(partitionKey);
+      if (!refreshed) throw new Error(`Fence row missing for ${partitionKey}`);
+      current = refreshed;
     }
-    if (row.activeEpoch > placement.ownershipEpoch) {
+    if (current.activeEpoch > placement.ownershipEpoch) {
       throw new MeshRouteError(
         "PAUSED",
-        `Fence epoch ${row.activeEpoch} is ahead of placement ${placement.ownershipEpoch}`,
+        `Fence epoch ${current.activeEpoch} is ahead of placement ${placement.ownershipEpoch}`,
       );
     }
-    if (row.activeEpoch === placement.ownershipEpoch && token) {
+    if (current.activeEpoch === placement.ownershipEpoch && token) {
       await adapter.ensureFenceToken(partitionKey, placement.ownershipEpoch, token);
     }
   } catch (error) {

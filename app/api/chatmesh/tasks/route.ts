@@ -7,12 +7,13 @@ import {
   runCloudBackup,
 } from "@/lib/chatmesh/backup/cloud-backup";
 import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
+import { runRealtimeSelfTest } from "@/lib/chatmesh/realtime/self-test";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-type TaskName = "outbox" | "quota" | "backup" | "freshness" | "all";
+type TaskName = "outbox" | "quota" | "backup" | "freshness" | "realtime" | "all";
 
 function authorized(request: Request): boolean {
   const secret = process.env.CHATMESH_TASK_SECRET ?? process.env.CRON_SECRET;
@@ -60,6 +61,11 @@ async function runTask(
     const freshness = await checkAuthoritativeBackupFreshness();
     return { task, freshness };
   }
+  if (task === "realtime") {
+    await validateCloudTarget("cloud-realtime");
+    const results = await runRealtimeSelfTest();
+    return { task, ok: results.every((result) => result.ok), results };
+  }
   // `all` is a bounded acceptance helper: one pass of each background job.
   await validateCloudTarget("cloud-outbox");
   const dispatched = await dispatchOutbox({ limit: 50 });
@@ -78,7 +84,14 @@ export async function POST(request: Request) {
     body = {};
   }
   const rawTask = (body.task ?? "outbox").toLowerCase();
-  const allowed: TaskName[] = ["outbox", "quota", "backup", "freshness", "all"];
+  const allowed: TaskName[] = [
+    "outbox",
+    "quota",
+    "backup",
+    "freshness",
+    "realtime",
+    "all",
+  ];
   if (!allowed.includes(rawTask as TaskName)) {
     return NextResponse.json({ ok: false, error: "unknown_task" }, { status: 400 });
   }
@@ -89,14 +102,15 @@ export async function POST(request: Request) {
     const freshness = result.freshness as
       { ok?: boolean; alert?: string | null } | undefined;
     const staleAlert = task === "freshness" && freshness && !freshness.ok;
+    const selfTestFailed = result.ok === false;
     return NextResponse.json(
       {
-        ok: !staleAlert,
-        durationMs: Date.now() - startedAt,
         ...result,
+        ok: !staleAlert && !selfTestFailed,
+        durationMs: Date.now() - startedAt,
       },
       {
-        status: staleAlert ? 503 : 200,
+        status: staleAlert || selfTestFailed ? 503 : 200,
         headers: { "cache-control": "no-store" },
       },
     );
@@ -119,7 +133,7 @@ export async function GET() {
     {
       ok: true,
       endpoint: "chatmesh-cloud-tasks",
-      tasks: ["outbox", "quota", "backup", "freshness", "all"],
+      tasks: ["outbox", "quota", "backup", "freshness", "realtime", "all"],
       auth: "POST with Authorization: Bearer <CHATMESH_TASK_SECRET>",
     },
     { headers: { "cache-control": "no-store" } },

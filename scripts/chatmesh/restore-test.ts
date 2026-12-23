@@ -118,9 +118,16 @@ async function main() {
     url: sourceUrlRaw,
     operation: "restore-test",
   });
+  // The fresh restore target does not exist yet: validate the server live via
+  // the admin database and validate the target URL by classification only.
+  await assertDatabaseTarget({
+    url: adminUrl.toString(),
+    operation: "restore-test",
+  });
   await assertDatabaseTarget({
     url: targetUrlRaw,
     operation: "restore-test",
+    connect: false,
   });
 
   const key = backupEncryptionKey();
@@ -164,7 +171,14 @@ async function main() {
     if (rawStream) {
       const peeked = await peekStream(rawStream, 4);
       if (isStreamingEnvelope(peeked.head)) {
-        encryptedStream = peeked.rest;
+        // peekStream consumed the magic prefix; feed it back before the rest or
+        // the decryptor sees a corrupt envelope.
+        encryptedStream = Readable.from(
+          (async function* () {
+            yield peeked.head;
+            for await (const chunk of peeked.rest) yield chunk;
+          })(),
+        );
       } else {
         const chunks: Buffer[] = [peeked.head];
         for await (const chunk of peeked.rest) {

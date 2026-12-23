@@ -45,9 +45,22 @@ const RUN_ID = `${Date.now().toString(36)}`;
 const PASSWORD = "E2ePass123!";
 
 if (!DATABASE_URL) throw new Error("DATABASE_URL is required");
+const ALLOW_STAGING = arg("allow-staging", "0") === "1";
 const dbUrl = new URL(DATABASE_URL);
-if (!["127.0.0.1", "localhost", "::1"].includes(dbUrl.hostname)) {
-  throw new Error("final-load refuses a non-loopback DATABASE_URL");
+const isLoopback = ["127.0.0.1", "localhost", "::1"].includes(dbUrl.hostname);
+if (!isLoopback) {
+  if (!ALLOW_STAGING) {
+    throw new Error("final-load refuses a non-loopback DATABASE_URL");
+  }
+  const precheck = await assertDatabaseTarget({
+    url: DATABASE_URL,
+    operation: "final-load",
+  });
+  if (precheck.classification.role !== "staging") {
+    throw new Error(
+      `final-load allows non-loopback only for verified staging targets (got ${precheck.classification.role})`,
+    );
+  }
 }
 if (MAX_USERS < 2 || MAX_USERS > 1000) throw new Error("users must be 2..1000");
 

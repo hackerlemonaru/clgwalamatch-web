@@ -29,8 +29,13 @@ targetUrl.pathname = `/${dbName}`;
 async function main() {
   const startedAt = Date.now();
   await assertDatabaseTarget({
+    url: adminUrl.toString(),
+    operation: "restore-scale-fixture",
+  });
+  await assertDatabaseTarget({
     url: targetUrl.toString(),
     operation: "restore-scale-fixture",
+    connect: false,
   });
   const admin = postgres(adminUrl.toString(), { max: 1 });
   await admin.unsafe(`drop database if exists "${dbName}" with (force)`);

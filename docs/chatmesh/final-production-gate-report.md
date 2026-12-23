@@ -7,6 +7,10 @@ Deployed revision: build `dmicBYTq8UZEEHeC9UxXn` on staging NOVA
 Production: **not touched** — no production `main` deploy, no production DB writes. Extra spend: **₹0**.
 Evidence root: `.secrets/` (gitignored; never committed).
 
+> **2026-12-23 Phase 5 addendum:** see `docs/chatmesh/phase5-report.md` for the latest optimization,
+> control-plane failover, Mode A–D, physical soak/DR evidence and the 50-user load failure on `b247a06`.
+> Closed beta and production remain **NO-GO**; offload remains disabled.
+>
 > **2026-12-23 cloud-activation addendum:** see `docs/chatmesh/cloud-activation-addendum.md`.
 > It supersedes this report's earlier stale-backup, cloud-not-deployed and pre-existing
 > capacity statements. Cloud-only staging now passes HTTP/realtime/backup/restore checks,

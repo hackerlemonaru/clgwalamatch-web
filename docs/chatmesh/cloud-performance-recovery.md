@@ -1,5 +1,12 @@
 # ChatMesh Cloud Performance Recovery (sin1) — Evidence and Verdicts
 
+> **2026-12-23 Phase 5 update:** `docs/chatmesh/phase5-report.md` supersedes the load/browser status in this
+> document. Phase 5 fixed mesh outbox session counting and partition filtering plus the 15-minute quota
+> scheduler; cloud browser realtime passed 17/17 cloud-applicable steps (4 documented skips). The 50-user
+> staged load on deployment `b247a06` failed with 463 HTTP 5xx (safety stop; 100/200/500 not run), so the
+> 60-minute application soak is not done and closed beta remains NO-GO. The production-target staging alias
+> moved from `2022fd9` to `b247a06` (`dpl_Ca28Ji9CySpSFC72L5FUUN96wuJq`).
+
 Date: 2026-12-23
 Branch: `feat/chatmesh`
 Latest deployed commit: `2022fd9d15952ff9f12f076d60104934972ccd65`

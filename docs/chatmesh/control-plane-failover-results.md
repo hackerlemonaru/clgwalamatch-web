@@ -1,5 +1,10 @@
 # Control-Plane Failover Results — Phase 4B
 
+> **2026-12-23 Phase 5 update:** signed `/v1/routing` discovery and endpoint failover/circuit-breaker
+> evidence on all three controllers is in `docs/chatmesh/phase5-report.md` §2 (primary down, secondary
+> down, all controllers unreachable, cached/expired lease). Authority remains operator-fenced; automatic
+> authority takeover is still not enabled.
+
 Date: 2026-12-21. Three independent Cloudflare Workers/Durable Objects (A, B, C)
 are deployed and registered. Live evidence: `.secrets/control-plane-consistency.json`,
 script `.secrets/control-plane-consistency.ts` (captured 08:27:15Z).

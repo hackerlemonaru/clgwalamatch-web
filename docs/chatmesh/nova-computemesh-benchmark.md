@@ -1,5 +1,10 @@
 # NOVA ↔ POCO M6 5G ComputeMesh — Benchmark Evidence
 
+> **2026-12-23 Phase 5 update:** sections 1–5 below describe the earlier pre-install scope. Physical POCO
+> verification, stage timings, Mode B–D comparisons, bandwidth and soak results are in
+> `docs/chatmesh/phase5-report.md`. Measured Mode C throughput (0.83–1.43 tasks/s) is far below local Node
+> (2,234.85 tasks/s); offload remains disabled and physical 1-hour soak results are summarized there.
+
 Date: 2026-12-23
 **Honest scope:** the Android APK builds and the daemon/protocol/scheduler were exercised end-to-end against a synthetic protocol peer over loopback. The physical POCO APK could **not** be installed because MIUI's **Install via USB** switch is off (`INSTALL_FAILED_USER_RESTRICTED: Install canceled by user`); ADB input injection is also blocked (`persist.security.adbinput=0`). No root/bootloader/security bypass was used. Therefore on-phone execution latency, phone CPU/RAM during tasks, and real NOVA↔POCO TCP numbers are **not verified**.
 

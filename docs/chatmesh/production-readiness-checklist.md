@@ -1,5 +1,11 @@
 # ChatMesh Production Readiness Checklist
 
+> **2026-12-23 Phase 5 status:** latest evidence and the merge-readiness checklist are in
+> `docs/chatmesh/phase5-report.md`. Cloud staging browser realtime is **17/17 cloud-applicable PASS with 4
+> documented N/A skips**, control-plane signed discovery/failover passed live DR checks, and the 50-user
+> staged cloud load failed with 463 HTTP 5xx (safety stop before 100/200/500). Closed beta and production
+> remain **NO-GO**.
+
 Date: 2026-12-23 (final release-engineering gate; RC update 2026-12-22; original acceptance pass 2026-12-21)
 Branch: `feat/chatmesh` (latest cloud staging deployment `dpl_H3rKJqhnKBUy3iMxsaGAKzgKcgp8`, source commit `2022fd9d15952ff9f12f076d60104934972ccd65`, sin1 staging project; production untouched). **NO-GO for production promotion right now.** Closed beta is **NO-GO** per the final stability addendum at the end of this file; the earlier §9 GO-limited cloud-only verdict is superseded. NOVA is excluded as the sole authoritative database or backup because of its SATA/controller fault evidence.
 Status legend: ☑ done/verified; ◐ partial or limited scope; ☐ not done / unverified.

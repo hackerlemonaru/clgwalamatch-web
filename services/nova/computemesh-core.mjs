@@ -90,6 +90,64 @@ export const DEFAULT_LIMITS = {
   rttSoftMs: 1500,
 };
 
+/**
+ * Pure host resource guard used by the NOVA companion daemon. The daemon
+ * samples /proc/meminfo, /proc/pressure/memory and /proc/loadavg; dispatch
+ * pauses when NOVA itself is under pressure so optional phone work can never
+ * push the laptop into swap or starve mandatory services.
+ */
+export function evaluateHostGuard(input = {}) {
+  const availableMemMiB =
+    typeof input.availableMemMiB === "number" && Number.isFinite(input.availableMemMiB)
+      ? input.availableMemMiB
+      : null;
+  const memoryPsi10 =
+    typeof input.memoryPsi10 === "number" && Number.isFinite(input.memoryPsi10)
+      ? input.memoryPsi10
+      : null;
+  const load1 =
+    typeof input.load1 === "number" && Number.isFinite(input.load1) ? input.load1 : null;
+  const minAvailableMemMiB =
+    typeof input.minAvailableMemMiB === "number" && Number.isFinite(input.minAvailableMemMiB)
+      ? input.minAvailableMemMiB
+      : 300;
+  const maxMemoryPsi10 =
+    typeof input.maxMemoryPsi10 === "number" && Number.isFinite(input.maxMemoryPsi10)
+      ? input.maxMemoryPsi10
+      : 20;
+  if (availableMemMiB !== null && availableMemMiB < minAvailableMemMiB) {
+    return {
+      ok: false,
+      reason: "host_memory_low",
+      availableMemMiB,
+      memoryPsi10,
+      load1,
+      minAvailableMemMiB,
+      maxMemoryPsi10,
+    };
+  }
+  if (memoryPsi10 !== null && memoryPsi10 >= maxMemoryPsi10) {
+    return {
+      ok: false,
+      reason: "host_memory_psi_high",
+      availableMemMiB,
+      memoryPsi10,
+      load1,
+      minAvailableMemMiB,
+      maxMemoryPsi10,
+    };
+  }
+  return {
+    ok: true,
+    reason: null,
+    availableMemMiB,
+    memoryPsi10,
+    load1,
+    minAvailableMemMiB,
+    maxMemoryPsi10,
+  };
+}
+
 function clamp(value, min, max, fallback) {
   const number = Number(value);
   if (!Number.isFinite(number)) return fallback;
@@ -444,6 +502,8 @@ export class ComputeMeshScheduler {
     this.stopped = false;
     this.authFailures = 0;
     this.lastError = null;
+    this.hostGuard = evaluateHostGuard({});
+    this.timings = new Map();
     this.stats = {
       offered: 0,
       accepted: 0,
@@ -456,6 +516,87 @@ export class ComputeMeshScheduler {
       duplicateEnqueues: 0,
       authFailures: 0,
       throttlePaused: 0,
+    };
+  }
+
+  setHostGuard(guard) {
+    this.hostGuard = evaluateHostGuard(guard ?? {});
+    return this.hostGuard;
+  }
+
+  noteTiming(taskId, phase, at) {
+    if (!taskId) return;
+    let entry = this.timings.get(taskId);
+    if (!entry) {
+      entry = { createdAt: null };
+      this.timings.set(taskId, entry);
+    }
+    if (phase === "createdAt" && entry.createdAt === null) entry.createdAt = at;
+    else if (entry[phase] === undefined || entry[phase] === null) entry[phase] = at;
+    while (this.timings.size > 500) {
+      const oldest = this.timings.keys().next().value;
+      if (oldest === undefined) break;
+      this.timings.delete(oldest);
+    }
+  }
+
+  timingFor(task) {
+    const entry = this.timings.get(task.id);
+    const createdAt = entry?.createdAt ?? task.created_at;
+    const offeredAt = entry?.offeredAt ?? null;
+    const acceptedAt = entry?.acceptedAt ?? null;
+    const firstProgressAt = entry?.firstProgressAt ?? null;
+    const resultAt = entry?.resultAt ?? null;
+    const errorAt = entry?.errorAt ?? null;
+    const terminalAt = resultAt ?? errorAt;
+    return {
+      createdAt,
+      offeredAt,
+      acceptedAt,
+      firstProgressAt,
+      resultAt,
+      errorAt,
+      queueDelayMs: offeredAt !== null ? Math.max(0, offeredAt - createdAt) : null,
+      offerToAcceptMs:
+        offeredAt !== null && acceptedAt !== null ? Math.max(0, acceptedAt - offeredAt) : null,
+      acceptToResultMs:
+        acceptedAt !== null && terminalAt !== null
+          ? Math.max(0, terminalAt - acceptedAt)
+          : null,
+      offerToResultMs:
+        offeredAt !== null && terminalAt !== null ? Math.max(0, terminalAt - offeredAt) : null,
+      totalMs:
+        terminalAt !== null ? Math.max(0, terminalAt - createdAt) : null,
+    };
+  }
+
+  timingSummary() {
+    const collect = (field, status) => {
+      const values = [];
+      for (const [taskId] of this.timings) {
+        const task = this.store.get(taskId);
+        if (!task || task.status !== status) continue;
+        const value = this.timingFor(task)[field];
+        if (typeof value === "number" && Number.isFinite(value)) values.push(value);
+      }
+      if (values.length === 0) return null;
+      values.sort((a, b) => a - b);
+      const quantile = (q) =>
+        Math.round(values[Math.min(values.length - 1, Math.max(0, Math.floor(q * (values.length - 1))))]);
+      return {
+        n: values.length,
+        p50: quantile(0.5),
+        p95: quantile(0.95),
+        max: Math.round(values[values.length - 1]),
+      };
+    };
+    return {
+      tracked: this.timings.size,
+      queueDelayMs: collect("queueDelayMs", "completed"),
+      offerToAcceptMs: collect("offerToAcceptMs", "completed"),
+      acceptToResultMs: collect("acceptToResultMs", "completed"),
+      offerToResultMs: collect("offerToResultMs", "completed"),
+      totalMs: collect("totalMs", "completed"),
     };
   }
 
@@ -569,6 +710,7 @@ export class ComputeMeshScheduler {
       maxAttempts: input.maxAttempts ?? this.limits.maxAttempts,
       now,
     });
+    if (!duplicate) this.noteTiming(task.id, "createdAt", task.created_at);
     this.stats.duplicateEnqueues += duplicate ? 1 : 0;
     return { ok: true, task: this.publicTask(task), duplicate };
   }
@@ -589,6 +731,8 @@ export class ComputeMeshScheduler {
       result: this.store.readResult(task),
       createdAt: task.created_at,
       updatedAt: task.updated_at,
+      completedAt: task.status === "completed" ? task.updated_at : null,
+      timing: this.timingFor(task),
     };
   }
 
@@ -597,6 +741,7 @@ export class ComputeMeshScheduler {
   }
 
   computeThrottle(now) {
+    if (!this.hostGuard.ok) return { workers: 0, reason: `host_guard:${this.hostGuard.reason}` };
     if (!this.connected || this.lastHeartbeatAt === null) return { workers: 0, reason: "phone_unavailable" };
     if (now - this.lastHeartbeatAt > this.limits.heartbeatStaleMs) {
       return { workers: 0, reason: "heartbeat_stale" };
@@ -741,6 +886,8 @@ export class ComputeMeshScheduler {
         leaseUntil,
         offeredAt: now,
       });
+      this.noteTiming(task.id, "createdAt", task.created_at);
+      this.noteTiming(task.id, "offeredAt", now);
       this.stats.offered += 1;
       const sent = await this.send("task_offer", offer);
       if (!sent) {
@@ -884,6 +1031,7 @@ export class ComputeMeshScheduler {
         }
         if (task.status === "offered") {
           this.store.update(task.id, { status: "executing", updated_at: now });
+          this.noteTiming(task.id, "acceptedAt", now);
           this.stats.accepted += 1;
         }
         break;
@@ -893,6 +1041,7 @@ export class ComputeMeshScheduler {
         if (lease && lease.fencingToken === payload.fencingToken) {
           lease.leaseUntil = now + Math.min(this.limits.leaseMs, 30_000);
           this.store.update(payload.taskId, { lease_until: lease.leaseUntil, updated_at: now });
+          this.noteTiming(payload.taskId, "firstProgressAt", now);
         }
         break;
       }
@@ -937,6 +1086,7 @@ export class ComputeMeshScheduler {
           updated_at: now,
         });
         this.outstanding.delete(task.id);
+        this.noteTiming(task.id, "resultAt", now);
         this.stats.completed += 1;
         break;
       }
@@ -948,6 +1098,7 @@ export class ComputeMeshScheduler {
           break;
         }
         const message = String(payload.error ?? "executor_error").slice(0, 200);
+        this.noteTiming(task.id, "errorAt", now);
         if (task.attempts < task.max_attempts) {
           this.store.update(task.id, {
             status: "queued",
@@ -992,8 +1143,8 @@ export class ComputeMeshScheduler {
     });
   }
 
-  status(now = this.now()) {
-    const throttle = this.computeThrottle(now);
+  status(now = this.now(), overrideThrottle = null) {
+    const throttle = overrideThrottle ?? this.computeThrottle(now);
     return {
       capturedAt: new Date(now).toISOString(),
       nodeId: this.nodeId,
@@ -1024,6 +1175,8 @@ export class ComputeMeshScheduler {
         leaseMs: this.limits.leaseMs,
       },
       lastError: this.lastError,
+      hostGuard: this.hostGuard,
+      timings: this.timingSummary(),
       transport: "persistent authenticated TCP (primary) / adb forward (dev)",
     };
   }

@@ -9,6 +9,7 @@
  */
 import net from "node:net";
 import http from "node:http";
+import os from "node:os";
 import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { timingSafeEqual } from "node:crypto";
@@ -22,6 +23,7 @@ import {
   ComputeMeshScheduler,
   DAEMON_VERSION,
   TaskStore,
+  evaluateHostGuard,
 } from "./computemesh-core.mjs";
 
 const env = process.env;
@@ -42,6 +44,9 @@ const config = {
   pingMs: Number(env.COMPUTEMESH_PING_MS ?? 5_000),
   statusMs: Number(env.COMPUTEMESH_STATUS_MS ?? 2_000),
   storageMaxBytes: Number(env.COMPUTEMESH_STORAGE_MAX_BYTES ?? 8 * 1024 * 1024),
+  hostGuardEnabled: env.COMPUTEMESH_HOST_GUARD !== "0",
+  hostMemFloorMiB: Number(env.COMPUTEMESH_HOST_MEM_FLOOR_MIB ?? 300),
+  hostMaxPsiMemory: Number(env.COMPUTEMESH_HOST_PSI_MEMORY_MAX ?? 20),
   tokenFile: env.COMPUTEMESH_TOKEN_FILE ?? "",
   token: env.COMPUTEMESH_TOKEN ?? "",
 };
@@ -97,6 +102,57 @@ function log(message) {
   console.log(`computemesh[${new Date().toISOString()}]: ${message}`);
 }
 
+/** Reads bounded local host pressure metrics for the NOVA resource guard. */
+function readHostMetrics() {
+  let availableMemMiB = null;
+  let memoryPsi10 = null;
+  let rssMiB = null;
+  let load1 = null;
+  try {
+    const meminfo = readFileSync("/proc/meminfo", "utf8");
+    const match = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB/m);
+    if (match) availableMemMiB = Math.round((Number(match[1]) / 1024) * 10) / 10;
+  } catch {
+    // non-Linux test hosts: leave unknown
+  }
+  try {
+    const psi = readFileSync("/proc/pressure/memory", "utf8");
+    const match = psi.match(/^some avg10=([0-9.]+)/m);
+    if (match) memoryPsi10 = Number(match[1]);
+  } catch {
+    // PSI optional
+  }
+  try {
+    load1 = Math.round(os.loadavg()[0] * 100) / 100;
+  } catch {
+    // optional
+  }
+  try {
+    rssMiB = Math.round((process.memoryUsage.rss() / 1048576) * 10) / 10;
+  } catch {
+    // optional
+  }
+  return { availableMemMiB, memoryPsi10, load1, rssMiB };
+}
+
+let hostMetrics = readHostMetrics();
+
+function refreshHostGuard() {
+  hostMetrics = readHostMetrics();
+  if (!config.hostGuardEnabled) {
+    scheduler.setHostGuard({});
+    return;
+  }
+  const guard = scheduler.setHostGuard({
+    availableMemMiB: hostMetrics.availableMemMiB,
+    memoryPsi10: hostMetrics.memoryPsi10,
+    load1: hostMetrics.load1,
+    minAvailableMemMiB: config.hostMemFloorMiB,
+    maxMemoryPsi10: config.hostMaxPsiMemory,
+  });
+  if (!guard.ok) scheduler.lastError = `host_guard:${guard.reason}`;
+}
+
 function safeEqual(left, right) {
   const a = Buffer.from(String(left ?? ""));
   const b = Buffer.from(String(right ?? ""));
@@ -124,7 +180,8 @@ scheduler.setSend(sendEnvelope);
 
 function scheduleReconnect() {
   if (shuttingDown || reconnectTimer) return;
-  const delay = reconnectDelayMs;
+  // Exponential backoff with bounded jitter prevents reconnect storms.
+  const delay = Math.round(reconnectDelayMs * (0.75 + Math.random() * 0.5));
   reconnectDelayMs = Math.min(10_000, Math.round(reconnectDelayMs * 1.6));
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
@@ -243,6 +300,10 @@ function writeStatusFile() {
           messagesOut: daemonStats.messagesOut,
         },
         workloadsSupported: WORKLOADS,
+        hostMetrics,
+        hostGuard: scheduler.hostGuard,
+        rssMiB: hostMetrics.rssMiB,
+        tickMs: config.tickMs,
         memoryBudgetMiB: config.memoryBudgetMiB,
         recoveryStorageMiB: config.recoveryStorageMiB,
         paused: scheduler.paused,
@@ -426,8 +487,13 @@ async function main() {
   });
   connectTransport();
   let lastPruneAt = 0;
+  let lastHostSampleAt = 0;
   const tickTimer = setInterval(() => {
     if (shuttingDown) return;
+    if (Date.now() - lastHostSampleAt >= 1_000) {
+      lastHostSampleAt = Date.now();
+      refreshHostGuard();
+    }
     if (Date.now() - lastPruneAt > 60_000) {
       lastPruneAt = Date.now();
       try {
@@ -462,9 +528,10 @@ async function main() {
     clearInterval(statusTimer);
     void shutdown("sigint");
   });
+  refreshHostGuard();
   writeStatusFile();
   log(
-    `started node=${config.nodeId} phone=${config.phoneNodeId} target=${config.phoneHost}:${config.phonePort} workers=${Math.min(4, Math.max(1, config.maxWorkers))} memoryBudget=${config.memoryBudgetMiB}MiB`,
+    `started node=${config.nodeId} phone=${config.phoneNodeId} target=${config.phoneHost}:${config.phonePort} workers=${Math.min(4, Math.max(1, config.maxWorkers))} memoryBudget=${config.memoryBudgetMiB}MiB tick=${config.tickMs}ms hostGuard=${config.hostGuardEnabled ? `on floor=${config.hostMemFloorMiB}MiB psi=${config.hostMaxPsiMemory}` : "off"}`,
   );
 }
 

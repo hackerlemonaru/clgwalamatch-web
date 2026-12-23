@@ -60,3 +60,7 @@ Explicitly excluded from the phone:
 2. Private Wi-Fi TCP is the selected normal transport; ADB forward is a development fallback. AOA/USB remains a documented alternative only.
 3. Conservative initial limits are appropriate for the 6 GB phone: 1–2 workers, 320 MiB steady memory budget (up to 400 MiB initial), 250 MiB recovery artifact storage, no CPU-force knob.
 4. Physical device installation and end-to-end on-phone benchmarking are blocked on the owner enabling MIUI **Install via USB** and unlocking the device for the APK install; the daemon/protocol/scheduler were exercised against a synthetic protocol peer over loopback as documented in `nova-computemesh-benchmark.md`.
+
+## 6. Final status note (2026-12-23, commit `2022fd9`)
+
+B99–B106 are implemented and compiled; the isolated NOVA companion service is installed (private Node 24.19.0, enabled) but inactive because the pairing token is missing. Physical phone package is still absent with MIUI install blocked and ADB input disabled; no root/bypass was used. Cloud staging load 2/5/10/25/50 is clean (1,422/1,422, 0 5xx) and multi-writer cluster backup/restore passed with 2 active writers; physical on-device, transport, resource-comparison and soak measurements remain unverified and phone compute must not be counted as available.

@@ -69,3 +69,10 @@ Batch of 20 checksum tasks with synthetic 20 ms execution each, 2 workers: **1,0
 
 - **ComputeMesh auxiliary node (source + protocol + scheduler + registry): READY FOR OWNER-ASSISTED DEVICE BRING-UP.** Build, protocol validation, scheduler tests, live daemon integration, and registry registration pass.
 - **Physical POCO node: NOT VERIFIED** until the owner enables MIUI Install via USB / USB debugging (Security settings) and installs the APK. Do not count phone compute capacity as available before that evidence exists.
+
+## 6. Final stability pass status (2026-12-23, commit `2022fd9`)
+
+- NOVA isolated companion service is installed with private Node 24.19.0 and enabled, but inactive because `/etc/chatmesh-computemesh/computemesh.token` is missing; no real NOVA↔phone link exists yet.
+- Physical phone status rechecked: ADB device `6086625f` online, `in.chatmesh.computemesh` absent, `persist.security.adbinput=0`, MIUI install still `INSTALL_FAILED_USER_RESTRICTED`. Therefore none of the real phone benchmarks, transport tests (NOVA↔phone Wi-Fi, ADB-forward USB, AOA, USB local networking), resource comparisons (Cloud / Cloud+NOVA / Cloud+POCO / Cloud+NOVA+POCO), disconnect/cloud-only, or 1 h/6 h/24 h soaks could be measured. No offload benefit is claimed.
+- Synthetic daemon loopback re-verified 11/11 checks including encrypted-at-rest sensitive task payloads and admission with fresh telemetry + eligible workload (34 tasks, max 2 workers), evidence `.secrets/daemon-live-test.mjs`. APK rebuilt 3,952,233 bytes sha256 `8f591e04ba96d60fce25a26fec48e1631f4e284aeb41cc1c2a2921bb50841ec4`.
+- Cloud-only staging load is now clean for 2/5/10/25/50 users (1,422/1,422, 0 5xx); see `cloud-performance-recovery.md` §6. This does not change the physical-node verdict above.

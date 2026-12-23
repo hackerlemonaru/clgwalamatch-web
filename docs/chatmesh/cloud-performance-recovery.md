@@ -2,9 +2,9 @@
 
 Date: 2026-12-23
 Branch: `feat/chatmesh`
-Latest deployed commit: `f649e37683ca9e25a25ac7dbbf8cf65aa4e6b36b`
+Latest deployed commit: `2022fd9d15952ff9f12f076d60104934972ccd65`
 Staging app: `https://chatmesh-staging-cloud.vercel.app` (Vercel project `chatmesh-staging-cloud`, team `team_rJxJRH1D9kEUOpz08ErUTAFw`)
-Deployments: `dpl_DFRkQgxVBdt7vvRFL8NC5prLCBNj` (READY, sin1, alias assigned; f649e37) — earlier this session `dpl_Am6K9...` (73eca9d), `dpl_B52pt...` (3d92e57).
+Deployments: `dpl_H3rKJqhnKBUy3iMxsaGAKzgKcgp8` (READY, sin1, production target on the staging project, alias assigned; 2022fd9). Previous this session: `dpl_ECPXzGAFHwaZyRyD6hkEUiaN2EC2` (4d0ef52), `dpl_CuJmeQeoEgD9xN4JW4335ctpwUGD` (b472572), `dpl_4yYoxiXcKx48qM6zaWGHYwwPrdrH` (68fb4ab), `dpl_DFRkQgxVBdt7vvRFL8NC5prLCBNj` (f649e37). Earlier target=staging preview deployments were NOT public and did not update the main staging alias; production-target deployments on this staging-only project carry `CHATMESH_ENVIRONMENT=staging` and the staging database.
 Scope: staging only. Production `main`, production data, production deployments, NOVA host, SSH/cloudflared, ZRAM/swap and phone security settings were not changed. Extra spend: ₹0.
 
 ## 1. Baseline vs recovered measurements
@@ -106,3 +106,65 @@ Local synthetic stages 100/200/500 were not run because lower cloud stages did n
 - **Closed beta:** **NO-GO** until cloud 5/10/25/50 stages pass with zero unexplained 5xx, Vercel runtime logs are accessible (or 5xx reproduced/fixed), B97 conv-1f checkpoint is repaired/verified, cloud browser 21/21 + owner-assisted OAuth + physical mic/camera call are completed, and the physical POCO install is owner-completed.
 - **Production:** **NO-GO** (no production changes, no automatic DB failover, free-tier capacity, and the open items above).
 - **ComputeMesh auxiliary node:** source/APK/daemon/protocol/scheduler/registry ready for owner-assisted bring-up; physical phone compute capacity remains unverified and must not be counted as available.
+
+## 6. Final stability pass and measured results (2026-12-23, commit `2022fd9`)
+
+This section supersedes the cloud load and B97 verdicts in sections 2 and 5. Earlier load runs were against the old `f649e37` alias until the staging project's production-target deployment was refreshed; they did not include request tracing. All measurements below are from `dpl_H3rKJqhnKBUy3iMxsaGAKzgKcgp8` (commit `2022fd9`) against `https://chatmesh-staging-cloud.vercel.app`.
+
+### 6.1 Request tracing and 5xx root cause
+
+- Added AsyncLocalStorage request tracing (`lib/chatmesh/observability/request-trace.ts`): request id, endpoint, auth timing, placement timing/count, db node, pool wait vs SQL execution, query count/timing, lock wait, sanitized SQL error class, status/error code, background dispatch contention/time; no credentials, cookies, message bodies or private media. Inbox returns `x-request-id` on success and sanitized JSON errors; `request_trace` emits one content-free structured line per request. Postgres.js clients use a wrapped `unsafe()` plus debug hook to separate pool wait from SQL execution.
+- The 5xx failures were reproduced and classified with a temporary staging-only error detail (removed before the final commit): first-use conversation provisioning raced across concurrent serverless invocations. Two concurrent requests for a new match both called `setFenceEpoch(epoch=1)`; the loser received `chatmesh_epoch_not_advanced: active=1 requested=1`, wrapped as `Writer node unreachable while checking fence`. Concurrent calls also rotated the control fencing token because the CAS retry did not reuse a fresh placement's existing valid token.
+- Fixes: `prepareWriterAuthority` reuses an existing valid token/lease after CAS retry; `ensureFence` treats a concurrent same-epoch initialization as success only when the re-read fence row matches the placement epoch; first-use placement creation now starts strictly above any existing writer fence on the chosen node; inbox mesh errors return HTTP 503 with a sanitized code instead of escaping as an empty 500.
+- Staging fence repair: an audit found stale `writer_fences` rows from earlier operator drills ahead of recreated epoch-1 placements. Existing control placements were raised monotonically above all observed node fences with version/steady/writer CAS (conv-1a 1→3, conv-6f 1→4, conv-fd 1→4); the writer fences were then advanced to the same epoch with a fresh control token, bounded lease and stored proof. No fence was lowered. Proof: `.secrets/fence-audit.json`, `.secrets/poison-partitions.json`, `.secrets/staging-fence-repair.json`, `.secrets/staging-writer-fence-reconcile.json`.
+- Vercel runtime log retrieval via the connected integration still times out (`VERCEL_GET_DEPLOYMENT_LOGS2` read timeout), so raw server `request_trace` lines remain an open observability gap; the error classes were proven through the staging response diagnostic and the fixes are verified by clean load and integrity runs.
+
+### 6.2 Safety-gated cloud load stages (final)
+
+Harness: `scripts/chatmesh/final-load.ts` with `--allow-staging=1`; safety stop on any 5xx, any other failure, p95 > 5000 ms or success ratio < 95%. Each level starts from fresh fixture users/pairs. All five stages passed with zero 5xx, zero 429 and zero other failures; total 1,422/1,422 operations.
+
+| Stage    | Attempted / OK | p50 / p95 / p99       | msg/s | 5xx | 429 | Other |
+| -------- | -------------- | --------------------- | ----- | --- | --- | ----- |
+| 2 users  | 51 / 51        | 365 / 739 / 1256 ms   | 0.50  | 0   | 0   | 0     |
+| 5 users  | 145 / 145      | 314 / 519 / 616 ms    | 1.62  | 0   | 0   | 0     |
+| 10 users | 290 / 290      | 320 / 503 / 671 ms    | 3.05  | 0   | 0   | 0     |
+| 25 users | 375 / 375      | 718 / 1369 / 1550 ms  | 3.44  | 0   | 0   | 0     |
+| 50 users | 561 / 561      | 1052 / 2193 / 3210 ms | 2.27  | 0   | 0   | 0     |
+
+Queue growth (outbox pending before→after) was 0 for every stage. Evidence: `.secrets/cloud-load-staged.json`, `.secrets/cloud-load-stage-{2,5,10,25,50}.json`, `.secrets/cloud-load-staged-final.log`; safety threshold was not tripped (`stopped:false`). These runs do not replace 1 h / 6 h / 24 h soaks, which were not run.
+
+### 6.3 Authoritative-node and replication verification
+
+- B97 `conv-1f` repair: fresh verified reverse baseline A2→A3B at writer epoch 8 using `establishReplicationBaseline` (transfer `b70cea99-b7d9-4092-948f-b172903a1927`, 14 rows, 13 checksums, maxChangeId 0; `.secrets/cloud-baseline-repair.out`). Target checkpoint now records `source_epoch=8`; the old control mirror row still shows epoch 4 but no manual checkpoint metadata was advanced.
+- Distributed integrity after repair and final load + multi-writer fixture (`.secrets/distributed-integrity-repaired.json`, `.secrets/cloud-integrity-final-2.log`): **ok=true, 122 placements, 2 nodes, 166 conversations checked, 154 replica checks, 0 failures**. Checked placements, writer fences, acknowledged messages, sequences, receipt events, inbox projections and replica integrity. Writer fences match placement epochs (only non-writer replicas retain lower fences).
+- Local cross-process race test (`.secrets/inbox-race-multi.mjs`): 4 rounds × 10 concurrent worker processes against fresh cloud staging conversations, 40/40 OK after the fix.
+
+### 6.4 Multi-writer cluster backup and independent restore
+
+Created one real fixture conversation on the second active writer (`neon-chatmesh-a3b`, placement `conv-28`, epoch 1, 1 message) so the cluster has two active writer nodes, then ran a cloud staging backup and independent local restore:
+
+- Backup (`.secrets/cloud-backup-multiwriter.json`): ok, 4.42 s server / 5.87 s wall, control 4,727 rows / 69 tables, cluster `nodeCount: 2`, `neon-chatmesh-a2` 20,361 rows (121 writer epochs) + `neon-chatmesh-a3b` 5,510 rows (1 writer epoch), 122 placements, encrypted AES-256-GCM artifacts with sha256 recorded.
+- Independent restore without NOVA (`.secrets/cluster-restore-multiwriter.json`, `.secrets/cluster-restore-multiwriter.log`): **ok, failures=0** — control 4,727 rows, 2 node artifacts restored (20,361 + 5,510 rows), 122 placements cross-checked, checksums/counts/integrity true for both nodes.
+
+### 6.5 ComputeMesh B99–B106 and NOVA status
+
+- B99 admission evaluator + Android/Core telemetry status: code and unit tests pass; registry node `poco-m6-5g-01` is quarantined when its status file is missing; real admission waits for physical phone telemetry.
+- B100 offload client/integrations (authenticated loopback tasks, checksum/compression, image resize, encrypted recovery store) compiled; offload remains disabled by default and no measured offload benefit exists yet.
+- B101 isolated NOVA companion install: private Node 24.19.0 runtime `/opt/chatmesh/computemesh/runtime/bin/node` (NOVA system Node stays v20.19.2), directories `/etc/chatmesh-computemesh`, `/run/chatmesh-computemesh`, `/var/lib/chatmesh/computemesh`, `/opt/chatmesh/computemesh`; systemd unit `chatmesh-computemesh.service` enabled but **inactive** because `/etc/chatmesh-computemesh/computemesh.token` is missing (owner must pair the phone). Existing NOVA services/timers were not changed.
+- B102–B104: daemon TaskStore encrypts sensitive payloads/results at rest with token-derived AES-256-GCM, bounded retention/count/bytes, redaction on no-secret; Android strips sensitive keys and re-executes redacted results; image dimensions/bytes checked before decode with sampling, OOM handling and guaranteed recycle; Android debug APK rebuilt (3,952,233 bytes, sha256 `8f591e04ba96d60fce25a26fec48e1631f4e284aeb41cc1c2a2921bb50841ec4`).
+- Physical phone remains blocked: ADB device `6086625f` online, package absent, `persist.security.adbinput=0`, MIUI `INSTALL_FAILED_USER_RESTRICTED`. No Kotlin runtime/Keystore/foreground-service/thermal/Wi-Fi/USB tests or 1 h/6 h/24 h soaks were executed on hardware.
+- Synthetic daemon loopback test `.secrets/daemon-live-test.mjs`: 11/11 checks true including `sensitiveEncryptedAtRest` and `admittedWithFreshTelemetryAndWorkload`, 34 tasks, max 2 workers.
+
+### 6.6 Final code checks
+
+- Full Vitest on final code (`TEST_DATABASE_URL` local PostgreSQL): **50 files / 253 tests passed, exit 0**, 218.09 s (`.secrets/vitest-full-final.log`, `.secrets/vitest-full-final.exit`).
+- `pnpm exec tsc --noEmit`: exit 0 (`.secrets/tsc-final.log`). Focused `failover.test.ts`: 7/7 PASS after the provisioning/fence changes (`.secrets/vitest-failover-fence-epoch.log`).
+- Source commits on `feat/chatmesh`: `f3d9ed1`, `68fb4ab`, `45c05f3`, `b472572`, `166337d`, `2022fd9`; production `main`, production data, NOVA SSH/cloudflared/ZRAM/swap, and phone security settings were not changed; extra spend ₹0.
+
+### 6.7 Final verdicts after this pass
+
+- **Cloud staging sin1 burst stability:** **PASS** for measured 2/5/10/25/50-user stages (1,422/1,422, 0 5xx); 1 h/6 h/24 h soaks still not run. Raw Vercel runtime log retrieval remains blocked, so the `request_trace` lines must be observed in the Vercel dashboard or after log integration is fixed.
+- **B97 distributed integrity:** **PASS** on current staging (122 placements, 166 conversations, 154 replica checks, 0 failures; `conv-1f` checkpoint source epoch 8).
+- **Multi-writer cluster backup/restore:** **PASS** (2 active writer nodes, 122 placements, 0 failures).
+- **Closed beta:** still **NO-GO** — remaining blockers are cloud browser realtime 21/21 on the latest staging deployment, live Google OAuth consent/callback, physical Android mic/camera call, physical ComputeMesh phone install/runtime/transport/soak, and measured offload benefit. The prior cloud 5xx/B97 blockers are closed.
+- **Production:** **NO-GO** (unchanged; no production changes, no automatic failover, free-tier capacity, physical/OAuth verification gaps).

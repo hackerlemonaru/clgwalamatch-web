@@ -36,3 +36,9 @@ Legend: **PASS (test)** = executed in scheduler unit tests or live daemon+synthe
 - Auxiliary ComputeMesh control-plane failure handling: **PASS in automated + live synthetic-peer tests** (all core safety cases).
 - Physical device failure matrix: **INCOMPLETE / BLOCKED on owner-assisted MIUI install**; no claim of phone thermal/memory/storage soak behavior on hardware.
 - Cloud staging B97 integrity: **NOT CLEAN** (1 stale checkpoint finding); failure matrix must not mark distributed DB integrity fully green.
+
+## Final stability pass update (2026-12-23, commit `2022fd9`)
+
+- **B97 finding closed:** `conv-1f` was repaired with a verified reverse baseline A2→A3B at writer epoch 8 (transfer `b70cea99-b7d9-4092-948f-b172903a1927`); final distributed integrity is **ok=true, 122 placements, 2 nodes, 166 conversations, 154 replica checks, 0 failures** (`.secrets/distributed-integrity-repaired.json`). Stale staging fences were advanced monotonically with CAS proof (conv-1a→3, conv-6f→4, conv-fd→4) and writer fences reconciled to the same epochs.
+- **Cloud staging 5xx closed:** request tracing found concurrent first-use provisioning (`chatmesh_epoch_not_advanced` and token rotation); fixed with token reuse, idempotent same-epoch fence init, new placements above stale writer fences and sanitized 503 inbox errors. Cloud load stages 2/5/10/25/50 passed 1,422/1,422 with 0 5xx; multi-writer cluster backup/restore passed with 2 active writer nodes and 0 failures.
+- **Rows still BLOCKED on hardware:** physical POCO install/runtime/Kotlin tests (Keystore, pairing, foreground service, screen-off, task execution, battery/thermal/memory/lifecycle), real phone↔NOVA transports and resource/soak comparisons. Device is online but package is absent (`INSTALL_FAILED_USER_RESTRICTED`, `persist.security.adbinput=0`); no root/bypass. NOVA companion service is enabled but inactive (pairing token missing).

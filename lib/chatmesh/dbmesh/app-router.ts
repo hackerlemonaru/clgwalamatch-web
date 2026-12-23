@@ -608,6 +608,7 @@ async function ensureFence(
   try {
     let row = await adapter.readFenceRow(partitionKey);
     if (!row) {
+      let initError: unknown = null;
       try {
         await adapter.setFenceEpoch(
           partitionKey,
@@ -617,10 +618,12 @@ async function ensureFence(
         );
       } catch (error) {
         // Concurrent first-use provisioning may initialize the same epoch.
-        // It is only safe to continue when the winning row has that epoch.
-        const fresh = await adapter.readFenceRow(partitionKey);
-        if (!fresh) throw error;
-        row = fresh;
+        // The re-read below decides whether the winner matches this placement.
+        initError = error;
+      }
+      row = await adapter.readFenceRow(partitionKey);
+      if (!row) {
+        throw initError ?? new Error(`Fence row missing for ${partitionKey}`);
       }
     }
     if (row.activeEpoch < placement.ownershipEpoch) {

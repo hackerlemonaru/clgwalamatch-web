@@ -234,7 +234,7 @@ export class ComputeMeshClient {
     const enqueued = await this.enqueue(input);
     const taskId = enqueued.task.id;
     const deadlineAt = enqueued.task.deadlineAt;
-    const pollMs = Math.max(25, input.pollMs ?? 100);
+    const pollMs = Math.max(10, input.pollMs ?? 25);
     for (;;) {
       const task = await this.getTask(taskId);
       if (!task) throw new Error("computemesh_task_disappeared");

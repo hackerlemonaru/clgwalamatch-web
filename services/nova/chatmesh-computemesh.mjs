@@ -40,7 +40,7 @@ const config = {
   memoryBudgetMiB: Number(env.COMPUTEMESH_MEMORY_BUDGET_MIB ?? 320),
   recoveryStorageMiB: Number(env.COMPUTEMESH_RECOVERY_STORAGE_MIB ?? 250),
   leaseMs: Number(env.COMPUTEMESH_LEASE_MS ?? 15_000),
-  tickMs: Number(env.COMPUTEMESH_TICK_MS ?? 500),
+  tickMs: Number(env.COMPUTEMESH_TICK_MS ?? 100),
   pingMs: Number(env.COMPUTEMESH_PING_MS ?? 5_000),
   statusMs: Number(env.COMPUTEMESH_STATUS_MS ?? 2_000),
   storageMaxBytes: Number(env.COMPUTEMESH_STORAGE_MAX_BYTES ?? 8 * 1024 * 1024),
@@ -87,6 +87,7 @@ let shuttingDown = false;
 let reconnectDelayMs = 500;
 let reconnectTimer = null;
 let authFailing = false;
+let immediateTickQueued = false;
 let lastStatusWriteError = null;
 const replayWindow = new ReplayWindow();
 const daemonStats = {
@@ -178,6 +179,24 @@ async function sendEnvelope(envelope) {
 
 scheduler.setSend(sendEnvelope);
 
+/**
+ * Dispatch immediately after a enqueue or completion instead of waiting for
+ * the next polling tick. Coalesces bursts so many completions cannot start
+ * overlapping ticks; failures are logged and the periodic tick remains the
+ * safety net.
+ */
+function queueImmediateTick() {
+  if (immediateTickQueued || shuttingDown) return;
+  immediateTickQueued = true;
+  setImmediate(() => {
+    immediateTickQueued = false;
+    if (shuttingDown) return;
+    void scheduler.tick().catch((error) => {
+      log(`tick failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  });
+}
+
 function scheduleReconnect() {
   if (shuttingDown || reconnectTimer) return;
   // Exponential backoff with bounded jitter prevents reconnect storms.
@@ -246,6 +265,9 @@ function connectTransport() {
       if (envelope.type === "hello_ack") {
         // Immediate tick after handshake so queued work starts without a full tick delay.
         await scheduler.tick();
+      } else if (envelope.type === "task_result" || envelope.type === "task_error") {
+        // A finished task frees a worker slot; start the next queued task now.
+        queueImmediateTick();
       }
     }
   });
@@ -430,6 +452,8 @@ const controlServer = http.createServer(async (req, res) => {
         sendJson(res, result.error === "queue_full" ? 429 : 400, { ok: false, error: result.error });
         return;
       }
+      // Start eligible queued work immediately instead of waiting for the next tick.
+      if (!result.duplicate) queueImmediateTick();
       sendJson(res, 201, { ok: true, task: result.task, duplicate: result.duplicate });
       return;
     }

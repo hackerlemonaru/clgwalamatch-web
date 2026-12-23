@@ -482,8 +482,19 @@ export async function resolvePlacementForConversation(
   let placement = await ctx.mesh.getPlacement(partitionKey);
   if (!placement) {
     const nodeId = explicitInitialNode(ctx, partitionKey);
+    // A bucket can retain a writer fence from an earlier placement that was
+    // removed. New ownership must start strictly above that fence instead of
+    // reusing epoch 1 and failing closed forever.
+    let initialEpoch = 1;
+    const chosen = ctx.adapters.get(nodeId);
+    if (chosen) {
+      const fence = await chosen.readFenceRow(partitionKey).catch(() => null);
+      if (fence && fence.activeEpoch >= initialEpoch) {
+        initialEpoch = fence.activeEpoch + 1;
+      }
+    }
     try {
-      await ctx.mesh.ensurePlacement(partitionKey, nodeId, 1);
+      await ctx.mesh.ensurePlacement(partitionKey, nodeId, initialEpoch);
     } catch {
       // Concurrent first-use creation: re-read below.
     }

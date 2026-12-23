@@ -18,10 +18,15 @@ export type DbProbeResult = {
     error?: string;
   };
   warm: {
-    poolAcquireColdMs: number | null;
-    sqlExecColdMs: number | null;
+    /** First app-pool query: pool open + TLS/auth + SQL (cold). */
+    appPoolColdQueryMs: number | null;
+    /** Warm postgres.js reserve() acquire wait (postgres.js only opens the
+     * first connection on a real query, so cold acquire is measured as the
+     * cold app query above). */
     poolAcquireWarmMs: number | null;
     sqlExecWarmMs: number | null;
+    poolAcquireSecondMs: number | null;
+    sqlExecSecondMs: number | null;
     serverAddr: string | null;
   };
   lockWait: {
@@ -42,10 +47,11 @@ export async function runDbProbe(): Promise<DbProbeResult> {
     ok: false,
     cold: { connectAuthQueryMs: null, serverAddr: null, serverVersion: null },
     warm: {
-      poolAcquireColdMs: null,
-      sqlExecColdMs: null,
+      appPoolColdQueryMs: null,
       poolAcquireWarmMs: null,
       sqlExecWarmMs: null,
+      poolAcquireSecondMs: null,
+      sqlExecSecondMs: null,
       serverAddr: null,
     },
     lockWait: { probeHeldMs: null, timedOutAsExpected: false },
@@ -88,35 +94,39 @@ export async function runDbProbe(): Promise<DbProbeResult> {
     await coldSql.end({ timeout: 2 }).catch(() => undefined);
   }
 
-  // 2. Warm pool: acquire a reserved connection twice to separate pool wait
-  // from SQL execution. The reused client is the application pool.
+  // 2. Application pool: first query opens the pooled connection; later
+  // reserve() calls separate warm pool wait from SQL execution.
   const sql = getSqlClient();
   try {
-    const acquire1Started = performance.now();
-    const reserved1 = await withPerf("db_pool_acquire_cold", () => sql.reserve());
-    result.warm.poolAcquireColdMs = round(performance.now() - acquire1Started);
-    try {
-      const query1Started = performance.now();
-      const rows = await withPerf(
-        "db_sql_exec_cold",
-        () =>
-          reserved1<{ addr: string | null }[]>`
+    const appColdStarted = performance.now();
+    const coldRows = await withPerf(
+      "db_app_pool_cold_query",
+      () =>
+        sql<{ addr: string | null }[]>`
           select coalesce(inet_server_addr()::text, 'local') as addr
         `,
-      );
-      result.warm.sqlExecColdMs = round(performance.now() - query1Started);
-      result.warm.serverAddr = rows[0]?.addr ?? null;
+    );
+    result.warm.appPoolColdQueryMs = round(performance.now() - appColdStarted);
+    result.warm.serverAddr = coldRows[0]?.addr ?? null;
+
+    const acquire1Started = performance.now();
+    const reserved1 = await withPerf("db_pool_acquire_warm", () => sql.reserve());
+    result.warm.poolAcquireWarmMs = round(performance.now() - acquire1Started);
+    try {
+      const query1Started = performance.now();
+      await withPerf("db_sql_exec_warm", () => reserved1`select 1`);
+      result.warm.sqlExecWarmMs = round(performance.now() - query1Started);
     } finally {
       reserved1.release();
     }
 
     const acquire2Started = performance.now();
-    const reserved2 = await withPerf("db_pool_acquire_warm", () => sql.reserve());
-    result.warm.poolAcquireWarmMs = round(performance.now() - acquire2Started);
+    const reserved2 = await withPerf("db_pool_acquire_second", () => sql.reserve());
+    result.warm.poolAcquireSecondMs = round(performance.now() - acquire2Started);
     try {
       const query2Started = performance.now();
-      await withPerf("db_sql_exec_warm", () => reserved2`select 1`);
-      result.warm.sqlExecWarmMs = round(performance.now() - query2Started);
+      await withPerf("db_sql_exec_second", () => reserved2`select 1`);
+      result.warm.sqlExecSecondMs = round(performance.now() - query2Started);
     } finally {
       reserved2.release();
     }

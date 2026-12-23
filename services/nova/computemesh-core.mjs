@@ -504,6 +504,7 @@ export class ComputeMeshScheduler {
     this.lastError = null;
     this.hostGuard = evaluateHostGuard({});
     this.timings = new Map();
+    this.tickInFlight = null;
     this.stats = {
       offered: 0,
       accepted: 0,
@@ -782,6 +783,16 @@ export class ComputeMeshScheduler {
   }
 
   async tick(now = this.now()) {
+    // Serialize ticks: an immediate post-enqueue/completion tick must never
+    // run concurrently with the periodic tick and double-offer a queued task.
+    if (this.tickInFlight) return this.tickInFlight;
+    this.tickInFlight = this.runTick(now).finally(() => {
+      this.tickInFlight = null;
+    });
+    return this.tickInFlight;
+  }
+
+  async runTick(now = this.now()) {
     if (this.stopped) return;
     // Expire deadlines and leases.
     for (const task of this.store.nonTerminal()) {

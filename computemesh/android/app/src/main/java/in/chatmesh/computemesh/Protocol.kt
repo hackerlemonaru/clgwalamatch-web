@@ -152,21 +152,27 @@ object Protocol {
         val iv = ByteArray(12).also { random.nextBytes(it) }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
-        val encrypted = cipher.doFinal(canonicalJson(payload).toByteArray(Charsets.UTF_8))
+        val sealed = cipher.doFinal(canonicalJson(payload).toByteArray(Charsets.UTF_8))
+        require(sealed.size > 16) { "invalid_sealed_payload" }
+        // Node protocol v1 uses three dot-separated parts: iv.ciphertext.tag.
+        // JCE returns ciphertext||tag from doFinal, so split the 16-byte tag.
+        val ciphertext = sealed.copyOfRange(0, sealed.size - 16)
+        val tag = sealed.copyOfRange(sealed.size - 16, sealed.size)
         val encoder = Base64.getEncoder()
-        return "${encoder.encodeToString(iv)}.${encoder.encodeToString(encrypted)}"
+        return "${encoder.encodeToString(iv)}.${encoder.encodeToString(ciphertext)}.${encoder.encodeToString(tag)}"
     }
 
     private fun open(sealed: String, key: ByteArray): JSONObject {
         val parts = sealed.split(".")
-        require(parts.size == 2) { "invalid_sealed_payload" }
+        require(parts.size == 3) { "invalid_sealed_payload" }
         val decoder = Base64.getDecoder()
         val iv = decoder.decode(parts[0])
-        val encrypted = decoder.decode(parts[1])
-        require(iv.size == 12 && encrypted.size > 16) { "invalid_sealed_payload" }
+        val ciphertext = decoder.decode(parts[1])
+        val tag = decoder.decode(parts[2])
+        require(iv.size == 12 && tag.size == 16) { "invalid_sealed_payload" }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
-        val plaintext = cipher.doFinal(encrypted)
+        val plaintext = cipher.doFinal(ciphertext + tag)
         return JSONObject(String(plaintext, Charsets.UTF_8))
     }
 

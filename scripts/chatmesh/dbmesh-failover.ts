@@ -33,6 +33,7 @@ import { setDefaultResultOrder } from "node:dns";
 setDefaultResultOrder("ipv4first");
 import postgres from "postgres";
 import { loadChatmeshEnv } from "./env";
+import { assertDatabaseTargets } from "@/lib/chatmesh/safety/database-identity";
 
 loadChatmeshEnv();
 
@@ -128,6 +129,14 @@ async function build() {
     throw new Error(
       "node URLs are required (CHAT_NEON_DATABASE_URL_2 / CHAT_NEON_DATABASE_URL_3B)",
     );
+  await assertDatabaseTargets({
+    targets: [
+      { label: "control", url: process.env.DATABASE_URL },
+      { label: "A", url: urls.A },
+      { label: "B", url: urls.B },
+    ],
+    operation: "dbmesh-failover",
+  });
   const rows = await control.select().from(providerNodes);
   const rowA = rows.find((row) => row.name === names.A);
   const rowB = rows.find((row) => row.name === names.B);

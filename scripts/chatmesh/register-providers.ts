@@ -9,6 +9,7 @@
  */
 import { and, eq } from "drizzle-orm";
 import { loadChatmeshEnv } from "./env";
+import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
 
 loadChatmeshEnv();
 
@@ -37,30 +38,92 @@ async function main() {
       "DATABASE_URL is required (override it explicitly for local staging)",
     );
   }
+  await assertDatabaseTarget({
+    url: process.env.DATABASE_URL,
+    operation: "register-providers",
+  });
   const e = process.env;
+  const cloudStaging =
+    e.CHATMESH_ENVIRONMENT === "staging" || e.CHATMESH_CLOUD_STAGING === "1";
   const definitions: Definition[] = [
+    // Isolated disposable Neon staging data nodes used by the cloud-only
+    // DatabaseMesh routing path. Defaults match app-router (CHAT_NEON_DATABASE_URL_2/_3B).
     {
       kind: "neon",
-      name: "neon-clgwalamatch-dev",
+      name: "neon-chatmesh-a2",
       roles: ["core", "chat-store"],
-      quotaScope: `neon:${e.CHAT_NEON_PROJECT_ID}`,
+      quotaScope: "neon:autumn-sky-09715974",
       endpoint: "https://console.neon.tech",
-      secretRef: "CHAT_NEON_API_KEY",
+      secretRef: "CHAT_NEON_DATABASE_URL_2",
       region: "aws-ap-southeast-1",
-      priority: 90,
+      priority: 100,
       config: {
         provider: "neon",
-        orgId: e.CHAT_NEON_ORG_ID,
-        projectId: e.CHAT_NEON_PROJECT_ID,
-        projectName: "clgwalamatch-dev",
-        apiKeyEnv: "CHAT_NEON_API_KEY",
+        orgId: "org-sweet-shape-38461797",
+        projectId: "autumn-sky-09715974",
+        projectName: "chatmesh-staging-a2",
+        databaseUrlEnv: "CHAT_NEON_DATABASE_URL_2",
+        apiKeyEnv: "CHAT_NEON_API_KEY_2",
         plan: "free",
-        apiBase: "https://console.neon.tech/api/v2",
         freeLimits: { compute_hours_month: 100, storage_gb: 1 },
-        note: "Verified free-plan project. Production DATABASE_URL is untouched.",
+        capabilities: ["chat-store"],
+        permissions: ["chat-write"],
+        placementEligible: true,
+        note: "Disposable staging data node A2 (non-production).",
       },
       activate: true,
     },
+    {
+      kind: "neon",
+      name: "neon-chatmesh-a3b",
+      roles: ["core", "chat-store"],
+      quotaScope: "neon:misty-night-26457364",
+      endpoint: "https://console.neon.tech",
+      secretRef: "CHAT_NEON_DATABASE_URL_3B",
+      region: "aws-ap-southeast-1",
+      priority: 95,
+      config: {
+        provider: "neon",
+        orgId: "org-royal-wildflower-93254553",
+        projectId: "misty-night-26457364",
+        projectName: "chatmesh-staging-a3",
+        databaseUrlEnv: "CHAT_NEON_DATABASE_URL_3B",
+        apiKeyEnv: "CHAT_NEON_API_KEY_3",
+        plan: "free",
+        freeLimits: { compute_hours_month: 100, storage_gb: 1 },
+        capabilities: ["chat-store"],
+        permissions: ["chat-write"],
+        placementEligible: true,
+        note: "Disposable staging data node A3B (non-production).",
+      },
+      activate: true,
+    },
+    ...(cloudStaging
+      ? []
+      : [
+          {
+            kind: "neon",
+            name: "neon-clgwalamatch-dev",
+            roles: ["core", "chat-store"] as NodeRole[],
+            quotaScope: `neon:${e.CHAT_NEON_PROJECT_ID}`,
+            endpoint: "https://console.neon.tech",
+            secretRef: "CHAT_NEON_API_KEY",
+            region: "aws-ap-southeast-1",
+            priority: 90,
+            config: {
+              provider: "neon",
+              orgId: e.CHAT_NEON_ORG_ID,
+              projectId: e.CHAT_NEON_PROJECT_ID,
+              projectName: "clgwalamatch-dev",
+              apiKeyEnv: "CHAT_NEON_API_KEY",
+              plan: "free",
+              apiBase: "https://console.neon.tech/api/v2",
+              freeLimits: { compute_hours_month: 100, storage_gb: 1 },
+              note: "Verified free-plan project. Production DATABASE_URL is untouched.",
+            },
+            activate: true,
+          },
+        ]),
     {
       kind: "neon",
       name: "neon-renu-dalal-account",
@@ -260,7 +323,7 @@ async function main() {
         maxConnections: 750,
         note: "Native WebSocket gateway on NOVA. Dynamically deprioritized or drained from NOVA telemetry.",
       },
-      activate: Boolean(e.CHAT_LAPTOP_GATEWAY_URL),
+      activate: !cloudStaging && Boolean(e.CHAT_LAPTOP_GATEWAY_URL),
     },
     {
       kind: "cloudflare-do",

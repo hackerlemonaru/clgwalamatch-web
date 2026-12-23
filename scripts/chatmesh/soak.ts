@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import postgres from "postgres";
+import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
 
 /**
  * Application-level synthetic workload harness.
@@ -113,6 +114,7 @@ function logProc(tag: string, message: string) {
 }
 
 async function main() {
+  await assertDatabaseTarget({ url: DATABASE_URL, operation: "soak" });
   const matchId = readFileSync(".secrets/e2e-match-id.txt", "utf8").trim();
   const sql = postgres(DATABASE_URL, { max: 2 });
   const login = await fetch(`${BASE}/api/auth/sign-in/email`, {

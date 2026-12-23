@@ -18,6 +18,7 @@ import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import postgres from "postgres";
 import { hashPassword } from "better-auth/crypto";
+import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
 
 function arg(name: string, fallback = ""): string {
   const hit = process.argv.find((item) => item.startsWith(`--${name}=`));
@@ -455,6 +456,7 @@ async function runStage(
 }
 
 async function main() {
+  await assertDatabaseTarget({ url: DATABASE_URL, operation: "final-load" });
   const started = Date.now();
   const setupStarted = Date.now();
   const setup = (await setupFixtures()) as unknown as {

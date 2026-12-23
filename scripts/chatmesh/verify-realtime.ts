@@ -8,6 +8,7 @@
  * Prints only status/latency, never keys or tokens.
  */
 import { loadChatmeshEnv } from "./env";
+import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
 
 loadChatmeshEnv();
 
@@ -252,6 +253,10 @@ async function verifySupabase(label = "primary", suffix = ""): Promise<Result> {
 
 async function main() {
   if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required");
+  await assertDatabaseTarget({
+    url: process.env.DATABASE_URL,
+    operation: "verify-realtime",
+  });
   const results: Result[] = [];
 
   const key1 = process.env.CHAT_ABLY_API_KEY;

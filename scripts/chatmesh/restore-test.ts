@@ -17,6 +17,7 @@ import { open, readFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import postgres from "postgres";
 import { loadChatmeshEnv } from "./env";
+import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
 
 loadChatmeshEnv();
 
@@ -113,6 +114,14 @@ async function main() {
   const targetUrl = new URL(sourceUrl.toString());
   targetUrl.pathname = `/${targetDb}`;
   const targetUrlRaw = targetUrl.toString();
+  await assertDatabaseTarget({
+    url: sourceUrlRaw,
+    operation: "restore-test",
+  });
+  await assertDatabaseTarget({
+    url: targetUrlRaw,
+    operation: "restore-test",
+  });
 
   const key = backupEncryptionKey();
 

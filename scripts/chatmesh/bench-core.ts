@@ -9,6 +9,7 @@
 import { writeFileSync } from "node:fs";
 import { sql } from "drizzle-orm";
 import { loadChatmeshEnv } from "./env";
+import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
 
 loadChatmeshEnv();
 
@@ -55,6 +56,10 @@ function summary(values: number[]) {
 
 async function main() {
   if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required");
+  await assertDatabaseTarget({
+    url: process.env.DATABASE_URL,
+    operation: "bench-core",
+  });
   const db = getDb();
   const maxUsers = Math.max(...LEVELS);
   const pairs: { matchId: string; userA: string; userB: string }[] = [];

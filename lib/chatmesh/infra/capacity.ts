@@ -73,7 +73,7 @@ export type CapacityLimits = {
 export const DEFAULT_CAPACITY_LIMITS: CapacityLimits = {
   neonProjects: 2,
   neonComputeHoursPerProjectMonth: 100,
-  neonStorageGbPerProject: 0.5,
+  neonStorageGbPerProject: 1,
   ablyMessageLimitMonth: 6_000_000,
   ablyConnectionLimitPerApp: 200,
   ablyApps: 2,

@@ -5,6 +5,7 @@
  * Usage: DATABASE_URL=postgres://... npx tsx scripts/chatmesh/dr-fixture.ts
  */
 import postgres from "postgres";
+import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
 
 const url = process.env.DATABASE_URL;
 if (!url) throw new Error("DATABASE_URL required");
@@ -17,6 +18,7 @@ const MATCH_ID = "aaaaaaaa-1111-4111-8111-111111111111";
 const PROVIDER_ID = "bbbbbbbb-2222-4222-8222-222222222222";
 
 async function main() {
+  await assertDatabaseTarget({ url, operation: "dr-fixture" });
   await sql`insert into users (id, name, email, email_verified, dob, age_verified_at, gender, consent_at)
     values
       ('dr-u1', 'DR User 1', 'dr1@dr.invalid', true, '2003-01-01', now(), 'man', now()),

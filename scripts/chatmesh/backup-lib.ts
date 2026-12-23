@@ -68,6 +68,15 @@ export type DumpManifest = {
   watermarks?: Record<string, unknown>;
   totalRows: number;
   encryption: "AES-256-GCM";
+  /** Identity of the source database recorded at backup time (no secrets). */
+  source?: {
+    host: string;
+    database: string;
+    fingerprint: string;
+    environment: string;
+    objectPrefix: string;
+    trigger: string;
+  };
 };
 
 export async function listTables(sql: Sql): Promise<string[]> {
@@ -809,6 +818,7 @@ function hashTap(algorithm: "sha256" | "sha1" = "sha256") {
 export async function* streamDailyDumpLines(
   sql: Sql,
   createdAt = new Date(),
+  source?: DumpManifest["source"],
 ): AsyncGenerator<string, void, void> {
   const tables = await orderTablesByDependency(sql, await listTables(sql));
   const reserved = await sql.reserve();
@@ -875,6 +885,7 @@ export async function* streamDailyDumpLines(
       watermarks: await collectWatermarks(sql),
       totalRows: tableCounts.reduce((sum, entry) => sum + entry.rows, 0),
       encryption: "AES-256-GCM",
+      ...(source ? { source } : {}),
     };
     yield `${JSON.stringify({ _manifest: manifest })}\n`;
   } finally {
@@ -903,11 +914,12 @@ export async function streamDailyBackup(input: {
   objectKey: string;
   key: Buffer;
   createdAt?: Date;
+  source?: DumpManifest["source"];
 }): Promise<StreamingBackupResult> {
   const createdAt = input.createdAt ?? new Date();
   let manifest: DumpManifest | null = null;
   async function* linesWithManifest() {
-    for await (const line of streamDailyDumpLines(input.sql, createdAt)) {
+    for await (const line of streamDailyDumpLines(input.sql, createdAt, input.source)) {
       if (line.includes('"_manifest"')) {
         try {
           manifest = (JSON.parse(line) as { _manifest: DumpManifest })._manifest;

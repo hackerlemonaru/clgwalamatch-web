@@ -12,6 +12,7 @@
  */
 import { eq } from "drizzle-orm";
 import { loadChatmeshEnv } from "./env";
+import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
 
 loadChatmeshEnv();
 
@@ -30,6 +31,10 @@ const UPSERT = process.argv.includes("--upsert");
 
 async function main() {
   if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required");
+  await assertDatabaseTarget({
+    url: process.env.DATABASE_URL,
+    operation: "db-placement",
+  });
   const db = getDb();
   const nodes = await db.select().from(providerNodes);
   const chatNodes = nodes.filter((node) => node.roles.includes("chat-store"));

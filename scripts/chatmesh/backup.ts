@@ -15,6 +15,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { statfs } from "node:fs/promises";
 import postgres from "postgres";
 import { loadChatmeshEnv } from "./env";
+import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
 
 loadChatmeshEnv();
 
@@ -60,6 +61,12 @@ function compactStamp(date: Date): string {
 async function main() {
   const databaseUrl = arg("database-url") ?? process.env.DATABASE_URL;
   if (!databaseUrl) throw new Error("DATABASE_URL is required");
+  // backup.ts writes a backup_runs row into the source database, so validate
+  // the target before creating a client or mutating anything.
+  const guard = await assertDatabaseTarget({
+    url: databaseUrl,
+    operation: "backup",
+  });
   const kind = (arg("kind") ?? "daily") as "checkpoint" | "daily";
   if (kind !== "checkpoint" && kind !== "daily") {
     throw new Error("--kind must be checkpoint or daily");
@@ -120,6 +127,9 @@ async function main() {
     idle_timeout: 5,
     debug: () => recordDbQuery(),
   });
+  console.log(
+    `backup target: ${guard.classification.role} fp=${guard.identity.fingerprint}`,
+  );
   const startedAt = new Date();
   const day = startedAt.toISOString().slice(0, 10);
   const stamp = compactStamp(startedAt);
@@ -145,6 +155,14 @@ async function main() {
         objectKey,
         key,
         createdAt: startedAt,
+        source: {
+          host: guard.classification.urlIdentity.hostname,
+          database: guard.identity.database,
+          fingerprint: guard.identity.fingerprint,
+          environment: guard.classification.role,
+          objectPrefix: prefix,
+          trigger: `cli:${kind}`,
+        },
       });
       manifest = streamed.manifest;
       const gzipHash = streamed.gzipSha256;

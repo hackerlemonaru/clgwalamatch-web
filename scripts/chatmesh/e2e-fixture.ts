@@ -5,6 +5,7 @@
  */
 import postgres from "postgres";
 import { hashPassword } from "better-auth/crypto";
+import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
 
 const url = process.env.DATABASE_URL;
 if (!url) throw new Error("DATABASE_URL required");
@@ -17,6 +18,7 @@ const PASSWORD = "E2ePass123!";
 export const MATCH_ID = "9237f358-beef-4369-908c-549cc273a021";
 
 async function main() {
+  await assertDatabaseTarget({ url, operation: "e2e-fixture" });
   await sql`insert into colleges (id, name, city, state, metro, verified, students_approx)
     values (1, 'E2E Test College', 'New Delhi', 'Delhi', 'Delhi', true, 1000)
     on conflict (id) do nothing`;

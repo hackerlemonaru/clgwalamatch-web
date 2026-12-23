@@ -1,43 +1,66 @@
-/** Emits the DAU x workload zero-cost capacity forecast as JSON. */
-import { writeFileSync } from "node:fs";
-import { dauCapacityForecast } from "@/lib/chatmesh/infra/capacity-forecast";
+/**
+ * Emits the DAU x workload zero-cost capacity forecast JSON and Markdown.
+ *
+ *   pnpm tsx scripts/chatmesh/capacity-forecast.ts
+ *   pnpm tsx scripts/chatmesh/capacity-forecast.ts --update-docs
+ *
+ * Report tables must come from this script; do not edit forecast numbers by
+ * hand inside the Markdown report markers.
+ */
+import { readFileSync, writeFileSync } from "node:fs";
+import {
+  buildCapacityForecastReport,
+  renderCapacityForecastMarkdown,
+  replaceGeneratedCapacityBlock,
+} from "@/lib/chatmesh/infra/capacity-forecast-report";
 
+const args = process.argv.slice(2);
 const periodStart = new Date(
   Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1),
 );
-const rows = dauCapacityForecast({ periodStart });
-const output = {
-  generatedAt: new Date().toISOString(),
-  periodStart: periodStart.toISOString(),
-  provider: "neon-free",
-  assumptions: {
-    computeHoursPerProjectMonth: 100,
-    storageGbPerProject: 1,
-    minCu: 0.25,
-    fixedSuspendSeconds: 300,
-    reserveFraction: 0.25,
-    baseStorageEstimateGb: 0.25,
-    storageCapNote:
-      "Neon Free: 100 CU-h/project/month, 1 GB storage/project, 20 GB total across projects; storage metric missing/zero on Free project API, so 0.25 GB is a labelled estimate, not a measured zero.",
-  },
-  rows,
-};
+const report = buildCapacityForecastReport({ periodStart });
+const markdown = renderCapacityForecastMarkdown(report);
+
 const outPath =
   process.env.CAPACITY_FORECAST_OUT ?? ".secrets/final-capacity-forecast.json";
-writeFileSync(outPath, JSON.stringify(output, null, 2));
+const markdownPath =
+  process.env.CAPACITY_FORECAST_MD_OUT ?? ".secrets/final-capacity-forecast.md";
+writeFileSync(outPath, JSON.stringify(report, null, 2));
+writeFileSync(markdownPath, `${markdown}\n`);
+
+if (args.includes("--update-docs")) {
+  const docs = [
+    "docs/chatmesh/final-capacity-report.md",
+    "docs/chatmesh/final-production-gate-report.md",
+  ];
+  for (const path of docs) {
+    const current = readFileSync(path, "utf8");
+    writeFileSync(path, replaceGeneratedCapacityBlock(current, markdown));
+    console.log(`updated ${path}`);
+  }
+}
+
 console.log(
   JSON.stringify(
     {
       outPath,
-      rows: rows.map((row) => ({
+      markdownPath,
+      formulaVersion: report.formulaVersion,
+      rows: report.rows.map((row) => ({
         dau: row.dau,
         workload: row.workload,
         activeHoursPerDay: row.activeHoursPerDay,
+        standbyActiveHoursPerDay: row.standbyActiveHoursPerDay,
         perNodeComputeCuHoursMonth: row.perNodeComputeCuHoursMonth,
-        remainingReservePerNodeCuHours: row.remainingReservePerNodeCuHours,
-        exhaustionDate: row.exhaustionDate,
+        standbyReplicationComputeCuHoursMonth: row.standbyReplicationComputeCuHoursMonth,
+        hardCapExhaustionDay: row.hardCapExhaustionDay,
+        safeBudgetExhaustionDay: row.safeBudgetExhaustionDay,
         storageGrowthGbPerNodeMonth: row.storageGrowthGbPerNodeMonth,
-        storageDaysToFull: row.storageDaysToFull,
+        storageAt30DaysGbPerNode: row.storageAt30DaysGbPerNode,
+        storageSafeBudgetExhaustionDay: row.storageSafeBudgetExhaustionDay,
+        storageHardCapExhaustionDay: row.storageHardCapExhaustionDay,
+        clusterComputeCuHoursMonth: row.cluster.computeCuHoursMonth,
+        clusterHardCapExhaustionDay: row.cluster.hardCapExhaustionDay,
         bottlenecks: row.bottlenecks,
       })),
     },

@@ -10,6 +10,7 @@
  */
 import postgres from "postgres";
 import { applyMigrationsToUrl } from "@/lib/chatmesh/dbmesh/adapters";
+import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
 
 const baseUrl = process.env.SCALE_BASE_URL ?? "postgres://cwm@127.0.0.1:56432";
 const dbName = (process.env.SCALE_DB ?? "cwm_final_scale_src").replace(
@@ -27,6 +28,10 @@ targetUrl.pathname = `/${dbName}`;
 
 async function main() {
   const startedAt = Date.now();
+  await assertDatabaseTarget({
+    url: targetUrl.toString(),
+    operation: "restore-scale-fixture",
+  });
   const admin = postgres(adminUrl.toString(), { max: 1 });
   await admin.unsafe(`drop database if exists "${dbName}" with (force)`);
   await admin.unsafe(`create database "${dbName}"`);

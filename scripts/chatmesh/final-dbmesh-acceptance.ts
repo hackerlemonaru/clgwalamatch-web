@@ -16,6 +16,7 @@ import { randomUUID } from "node:crypto";
 import postgres from "postgres";
 import { sql } from "drizzle-orm";
 import { loadChatmeshEnv } from "./env";
+import { assertDatabaseTargets } from "@/lib/chatmesh/safety/database-identity";
 
 loadChatmeshEnv();
 
@@ -148,6 +149,14 @@ async function main() {
       throw new Error(`unexpected production marker in node ${label}`);
     }
   }
+  await assertDatabaseTargets({
+    targets: [
+      { label: "control", url: controlUrl },
+      { label: "A", url: urlA },
+      { label: "B", url: urlB },
+    ],
+    operation: "final-dbmesh-acceptance",
+  });
   const controlMigrations = await prepareControlDatabase(controlUrl);
   const control = getDb();
   const suffix = randomUUID().slice(0, 8);

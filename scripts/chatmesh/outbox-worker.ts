@@ -21,6 +21,7 @@ import { snapshotDbMetrics, withDbFeature } from "@/lib/db/metrics";
  */
 import { existsSync, readFileSync } from "node:fs";
 import { loadChatmeshEnv } from "./env";
+import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
 
 loadChatmeshEnv();
 
@@ -69,6 +70,11 @@ async function sleep(ms: number) {
 }
 
 async function main() {
+  if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required");
+  await assertDatabaseTarget({
+    url: process.env.DATABASE_URL,
+    operation: "outbox-worker",
+  });
   getDb();
   console.log(
     `outbox-worker started: poll=${POLL_MS}ms maxIdle=${MAX_IDLE_MS}ms once=${ONCE}`,

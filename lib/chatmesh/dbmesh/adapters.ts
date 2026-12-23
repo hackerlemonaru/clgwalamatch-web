@@ -209,6 +209,11 @@ export async function applyMigrationsToUrl(
   url: string,
   dir = path.join(process.cwd(), "drizzle"),
 ): Promise<{ applied: number; skipped: number }> {
+  // Mandatory target guard before any migration DDL (create schema/table or
+  // migration statements). Fails closed on production/unknown cloud targets.
+  const { assertDatabaseTarget } =
+    await import("@/lib/chatmesh/safety/database-identity");
+  await assertDatabaseTarget({ url, operation: "migrations" });
   const sql = postgres(url, {
     max: 1,
     connect_timeout: 15,

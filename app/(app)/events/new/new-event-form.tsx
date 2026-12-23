@@ -79,7 +79,10 @@ export function NewEventForm({ hostName }: { hostName: string }) {
     .filter(Boolean)
     .slice(0, 5);
 
-  const minStart = useMemo(() => localStamp(new Date(Date.now() - 60 * 60 * 1000)), []);
+  const [minStart, setMinStart] = useState("");
+  useEffect(() => {
+    setMinStart(localStamp(new Date(Date.now() - 60 * 60 * 1000)));
+  }, []);
 
   async function uploadBanner(file: File) {
     setBannerError(null);

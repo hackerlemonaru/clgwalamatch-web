@@ -1,7 +1,9 @@
 "use client";
 
 import { motion } from "framer-motion";
+import { formatClock, formatDay, formatDayLabel, dayKey } from "@/lib/format-time";
 import { haptic } from "@/lib/haptics";
+import { useMountedNow } from "@/lib/use-mounted-now";
 import {
   ArrowLeft,
   Bell,
@@ -105,27 +107,6 @@ type Attachment = {
   mime: string;
 };
 
-const DAY = new Intl.DateTimeFormat("en-IN", {
-  weekday: "short",
-  day: "numeric",
-  month: "short",
-});
-const CLOCK = new Intl.DateTimeFormat("en-IN", { hour: "numeric", minute: "2-digit" });
-
-function dayKey(iso: string) {
-  const date = new Date(iso);
-  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
-}
-
-function dayLabel(iso: string) {
-  const date = new Date(iso);
-  const today = new Date();
-  const yesterday = new Date(Date.now() - 86_400_000);
-  if (dayKey(iso) === dayKey(today.toISOString())) return "Today";
-  if (dayKey(iso) === dayKey(yesterday.toISOString())) return "Yesterday";
-  return DAY.format(date);
-}
-
 function mediaUrl(key: string) {
   return `/api/media/${key.split("/").map(encodeURIComponent).join("/")}`;
 }
@@ -197,6 +178,7 @@ export function Thread({
   realtime: RealtimeClientConfig;
 }) {
   const router = useRouter();
+  const nowMs = useMountedNow();
   const [messages, setMessages] = useState<Message[]>(initialMessages);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
@@ -1289,9 +1271,7 @@ export function Thread({
         },
         {
           label: "Sent",
-          value: `${DAY.format(new Date(infoTarget.createdAt))} · ${CLOCK.format(
-            new Date(infoTarget.createdAt),
-          )}`,
+          value: `${formatDay(infoTarget.createdAt)} · ${formatClock(infoTarget.createdAt)}`,
         },
         ...(infoTarget.sender === meId
           ? [
@@ -1306,7 +1286,7 @@ export function Thread({
             ]
           : []),
         ...(infoTarget.editedAt
-          ? [{ label: "Edited", value: CLOCK.format(new Date(infoTarget.editedAt)) }]
+          ? [{ label: "Edited", value: formatClock(infoTarget.editedAt) }]
           : []),
         {
           label: "Status",
@@ -1435,7 +1415,10 @@ export function Thread({
             <div className="my-2 flex items-center gap-3">
               <span className="h-px flex-1 bg-white/6" />
               <span className="text-disabled bg-white/5 px-2 py-0.5 text-[9.5px] font-bold tracking-wide uppercase">
-                {dayLabel(group.messages[0]?.createdAt ?? new Date().toISOString())}
+                {formatDayLabel(
+                  group.messages[0]?.createdAt ?? new Date().toISOString(),
+                  nowMs,
+                )}
               </span>
               <span className="h-px flex-1 bg-white/6" />
             </div>
@@ -1523,7 +1506,7 @@ export function Thread({
                         <span className="text-[8.5px] italic">edited</span>
                       ) : null}
                       <span className="text-[9px] font-medium tabular-nums">
-                        {CLOCK.format(new Date(message.createdAt))}
+                        {formatClock(message.createdAt)}
                       </span>
                       {mine ? (
                         message.failed ? (

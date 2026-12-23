@@ -38,6 +38,12 @@ export type ControlSnapshot = {
     config: Record<string, unknown>;
   };
   lease: { holderId: string; expiresAt: number; authorityEpoch?: number } | null;
+  authority?: {
+    controllerId: string | null;
+    epoch: number;
+    expiresAt: number;
+    fenceToken?: string;
+  } | null;
   updatedAt: string;
   signature: string;
 };
@@ -157,10 +163,21 @@ export function selectAuthoritativeSnapshot(
       candidates: 0,
     };
   }
+  const holdsAuthority = (item: ControlSnapshot) =>
+    Boolean(item.authority?.controllerId) &&
+    (item.authority?.controllerId === item.controller ||
+      item.authority?.controllerId === item.account);
+  const leaseActive = (item: ControlSnapshot) =>
+    Number(item.authority?.expiresAt ?? 0) > now;
+  // A converged standby has the same epoch/version/payload but no local
+  // authority. Prefer the controller that actually holds the durable authority
+  // so ownership operations are not misrouted to a standby.
   const sorted = [...valid].sort(
     (a, b) =>
       b.authorityEpoch - a.authorityEpoch ||
       b.version - a.version ||
+      Number(leaseActive(b)) - Number(leaseActive(a)) ||
+      Number(holdsAuthority(b)) - Number(holdsAuthority(a)) ||
       a.account.localeCompare(b.account),
   );
   const top = sorted[0]!;
@@ -343,6 +360,11 @@ export class AuxiliaryController {
     const live = this.now() <= entry.validUntil;
     if (!live)
       return { admitted: false, code: "STALE_CONTROL_SNAPSHOT", source: "cache" };
+    // Independent controllers that disagree at the same epoch are split-brain:
+    // never make new admissions from a conflicted composition.
+    if (entry.conflict) {
+      return { admitted: false, code: "CONTROL_SNAPSHOT_CONFLICT", source: "live" };
+    }
     const breaker = entry.snapshot.payload.circuitBreakers?.[providerId];
     if (breaker?.state === "open") {
       return { admitted: false, code: "CIRCUIT_OPEN", source: live ? "live" : "cache" };
@@ -405,6 +427,7 @@ export class AuxiliaryController {
     alreadyCurrent: string[];
     unavailable: string[];
     refused?: string;
+    failed?: { label: string; code?: string }[];
   }> {
     const authority = await this.authoritative();
     if (authority.conflict) {
@@ -415,12 +438,14 @@ export class AuxiliaryController {
         alreadyCurrent: [],
         unavailable: authority.unavailable,
         refused: "same_epoch_conflict",
+        failed: [],
       };
     }
     const { snapshots, unavailable } = await this.collectSnapshots();
     const byAccount = new Map(snapshots.map((item) => [item.account, item]));
     const updated: string[] = [];
     const alreadyCurrent: string[] = [];
+    const failed: { label: string; code?: string }[] = [];
     for (const endpoint of this.endpoints) {
       const label = endpoint.label.toUpperCase();
       const current = byAccount.get(label);
@@ -445,6 +470,7 @@ export class AuxiliaryController {
       });
       const result = await this.signedOperation(endpoint, op);
       if (result.ok) updated.push(label);
+      else failed.push({ label, code: String(result.code ?? "update_failed") });
     }
     return {
       authorityEpoch: authority.snapshot.authorityEpoch,
@@ -452,6 +478,7 @@ export class AuxiliaryController {
       updated,
       alreadyCurrent,
       unavailable,
+      failed,
     };
   }
 

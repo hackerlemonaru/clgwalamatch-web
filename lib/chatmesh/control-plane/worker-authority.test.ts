@@ -451,4 +451,122 @@ describe("Cloudflare control-plane Worker authority core (B85, tested state mach
       ).body.code,
     ).toBe("NOT_AUTHORITY");
   });
+
+  it("B93: standby accepts signed snapshot catch-up without write authority and rejects stale or conflicting updates", () => {
+    const now = 50_000_000;
+    const policy = {
+      leaseMs: 10_000,
+      maxLeaseMs: 40_000,
+      clockSkewMs: 1000,
+      opMaxSkewMs: 5000,
+    };
+    const state = core.createInitialState(now, "controller-a");
+    const controllerBState = core.createInitialState(now, "controller-b");
+    // Authority moves to B at epoch 2 on B's independent durable store.
+    expect(
+      core.applyOperation(
+        controllerBState,
+        "controller-b",
+        op(
+          "authority.failover",
+          1,
+          { toController: "controller-b", epoch: 2, forceFence: true },
+          now + 100,
+        ),
+        now + 100,
+        policy,
+      ).status,
+    ).toBe(200);
+    const payload = {
+      registry: { r: 1 },
+      providers: { p: 1 },
+      quotaReservations: {},
+      placements: { part: { writerNodeId: "node-a", ownershipEpoch: 2 } },
+      circuitBreakers: {},
+      config: {},
+      replicatedVersion: 5,
+    };
+    // Standby A accepts the newer signed replica even though it has no lease.
+    const applied = core.applyOperation(
+      state,
+      "controller-a",
+      op("snapshot.update", 2, payload, now + 2000),
+      now + 2000,
+      policy,
+    );
+    expect(applied.status).toBe(200);
+    expect(applied.body.version).toBe(5);
+    expect((state.authority as { epoch: number }).epoch).toBe(2);
+    expect((state.authority as { expiresAt: number }).expiresAt).toBe(0);
+    expect((state.authority as { controllerId: string | null }).controllerId).toBeNull();
+    expect(
+      (state.payload as { placements: Record<string, { writerNodeId: string }> })
+        .placements.part?.writerNodeId,
+    ).toBe("node-a");
+    // Replication never grants ownership writes.
+    expect(
+      core.applyOperation(
+        state,
+        "controller-a",
+        op(
+          "placement.assign",
+          2,
+          { partitionKey: "part", writerNodeId: "node-a", ownershipEpoch: 3 },
+          now + 2100,
+        ),
+        now + 2100,
+        policy,
+      ).body.code,
+    ).toBe("NOT_AUTHORITY");
+    // Older versions and equal-version divergent payloads are rejected.
+    expect(
+      core.applyOperation(
+        state,
+        "controller-a",
+        op("snapshot.update", 2, { ...payload, replicatedVersion: 4 }, now + 2200),
+        now + 2200,
+        policy,
+      ).body.code,
+    ).toBe("STALE_SNAPSHOT_VERSION");
+    expect(
+      core.applyOperation(
+        state,
+        "controller-a",
+        op(
+          "snapshot.update",
+          2,
+          { ...payload, replicatedVersion: 5, registry: { r: 2 } },
+          now + 2300,
+        ),
+        now + 2300,
+        policy,
+      ).body.code,
+    ).toBe("SNAPSHOT_CONFLICT");
+    // A higher signed epoch fences an active lower-epoch local authority lease.
+    const controllerB = core.createInitialState(now, "controller-b");
+    expect(
+      core.applyOperation(
+        controllerB,
+        "controller-c",
+        op("snapshot.update", 2, payload, now + 3000),
+        now + 3000,
+        policy,
+      ).status,
+    ).toBe(200);
+    expect((controllerB.authority as { expiresAt: number }).expiresAt).toBe(0);
+    expect(
+      core.applyOperation(
+        controllerB,
+        "controller-b",
+        op(
+          "placement.assign",
+          2,
+          { partitionKey: "part", writerNodeId: "node-b", ownershipEpoch: 2 },
+          now + 3100,
+        ),
+        now + 3100,
+        policy,
+      ).body.code,
+    ).toBe("NOT_AUTHORITY");
+  });
 });

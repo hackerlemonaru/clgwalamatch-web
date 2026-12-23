@@ -297,6 +297,166 @@ describe("control-plane consistency protocol", () => {
     ).toHaveLength(1);
   });
 
+  it("prefers the authority holder when converged snapshots tie on epoch/version/payload", () => {
+    const now = Date.now();
+    const holder: ControlSnapshot = {
+      ...snapshot("B", 6, 38),
+      authority: {
+        controllerId: "control-b",
+        epoch: 6,
+        expiresAt: now + 30_000,
+      },
+    };
+    const standby: ControlSnapshot = {
+      ...snapshot("A", 6, 38),
+      authority: { controllerId: null, epoch: 6, expiresAt: 0 },
+    };
+    const selection = selectAuthoritativeSnapshot([standby, holder], now);
+    expect(selection.conflict).toBe(false);
+    expect(selection.snapshot?.account).toBe("B");
+    // After the lease expires the durable authority holder is still preferred.
+    const expired = selectAuthoritativeSnapshot(
+      [standby, { ...holder, authority: { ...holder.authority!, expiresAt: now - 1 } }],
+      now,
+    );
+    expect(expired.snapshot?.account).toBe("B");
+  });
+
+  it("fails closed admissions and ownership when live controllers disagree at the same epoch", async () => {
+    const a = snapshot("A", 5, 12);
+    const b = snapshot("B", 5, 12, { registry: { conflicting: { state: "healthy" } } });
+    const endpoints: ControllerEndpoint[] = [
+      { label: "A", url: "https://conflict-a.invalid" },
+      { label: "B", url: "https://conflict-b.invalid" },
+    ];
+    const conflictFetch = (async (url: string | URL | Request) => {
+      const body = String(url).includes("conflict-a") ? a : b;
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    const aux = new AuxiliaryController({
+      endpoints,
+      signingKey: SECRET,
+      fetchImpl: conflictFetch,
+      now: () => Date.now(),
+    });
+    const authority = await aux.authoritative();
+    expect(authority.conflict).toBe(true);
+    expect(authority.reason).toBe("same_epoch_conflict");
+    expect(aux.admissionDecision("p1", 1)).toEqual({
+      admitted: false,
+      code: "CONTROL_SNAPSHOT_CONFLICT",
+      source: "live",
+    });
+    const placement = await aux.assignPlacement("part", "n2", 3);
+    expect(placement.ok).toBe(false);
+    expect(placement.code).toBe("CONTROL_SNAPSHOT_CONFLICT_OWNERSHIP_REFUSED");
+    expect(await aux.reconcile()).toMatchObject({
+      refused: "same_epoch_conflict",
+      updated: [],
+    });
+  });
+
+  it("bounds admissions and refuses ownership when controllers are unavailable, then reconciles a returning observer", async () => {
+    let now = Date.now();
+    let bUp = false;
+    let cUp = false;
+    let bVersion = 5;
+    const ops: { url: string; type: string }[] = [];
+    const failingFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith("/v1/op")) {
+        const op = JSON.parse(String(init?.body)) as { type: string };
+        ops.push({ url: target, type: op.type });
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (target.includes("c-a")) {
+        return new Response(JSON.stringify(snapshot("A", 5, 10)), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (target.includes("c-b")) {
+        if (!bUp) throw new Error("controller_b_unavailable");
+        return new Response(JSON.stringify(snapshot("B", 5, bVersion)), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (target.includes("c-c")) {
+        if (!cUp) throw new Error("controller_c_unavailable");
+        return new Response(JSON.stringify(snapshot("C", 5, 10)), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error("unexpected_url");
+    }) as typeof fetch;
+    const endpoints: ControllerEndpoint[] = [
+      { label: "A", url: "https://c-a.invalid" },
+      { label: "B", url: "https://c-b.invalid" },
+      { label: "C", url: "https://c-c.invalid" },
+    ];
+    const aux = new AuxiliaryController({
+      endpoints,
+      signingKey: SECRET,
+      fetchImpl: failingFetch,
+      now: () => now,
+    });
+    const degraded = await aux.authoritative();
+    expect(degraded.degraded).toBe(true);
+    expect(degraded.unavailable).toEqual(["B", "C"]);
+    // A valid signed snapshot still permits bounded read admissions.
+    expect(aux.admissionDecision("p1", 1)).toEqual({ admitted: true, source: "live" });
+    // Ownership changes fail closed while any controller is unavailable.
+    expect(await aux.assignPlacement("part", "n2", 3)).toMatchObject({
+      ok: false,
+      code: "DEGRADED_CONTROL_PLANE_OWNERSHIP_REFUSED",
+    });
+    // After the bounded snapshot lease expires, admissions also fail closed.
+    now = Date.parse(degraded.snapshot.expiresAt) + 1_000;
+    expect(aux.admissionDecision("p1", 1)).toMatchObject({
+      admitted: false,
+      code: "STALE_CONTROL_SNAPSHOT",
+    });
+
+    // Observers return with an older version; reconciliation catches the
+    // lagging controller up while the current one is already caught up.
+    now = Date.now();
+    bUp = true;
+    cUp = true;
+    ops.length = 0;
+    const reconciled = await aux.reconcile();
+    expect(reconciled).toMatchObject({
+      authorityEpoch: 5,
+      source: "A",
+      updated: ["B"],
+      alreadyCurrent: expect.arrayContaining(["A", "C"]),
+      unavailable: [],
+      failed: [],
+    });
+    expect(ops).toContainEqual({
+      url: "https://c-b.invalid/v1/op",
+      type: "snapshot.update",
+    });
+    bVersion = 10;
+    const recovered = await aux.authoritative();
+    expect(recovered.degraded).toBe(false);
+    expect(recovered.conflict).toBe(false);
+    expect(aux.admissionDecision("p1", 1)).toEqual({ admitted: true, source: "live" });
+    const assignment = await aux.assignPlacement("part", "n2", 3);
+    expect(assignment.ok).toBe(true);
+    expect(ops).toContainEqual({
+      url: "https://c-a.invalid/v1/op",
+      type: "placement.assign",
+    });
+  });
+
   it("signs operations deterministically for verification and rejects tampering", () => {
     const op = signControlOperation(SECRET, {
       type: "placement.assign",

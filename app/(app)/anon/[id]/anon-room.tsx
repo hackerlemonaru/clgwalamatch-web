@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { Fragment, useEffect, useRef, useState } from "react";
+import { dayKey, formatClock, formatWeekdayDate } from "@/lib/format-time";
 import { Sheet } from "@/components/ui/sheet";
 import {
   leaveAnonymousChat,
@@ -28,8 +29,6 @@ type Message = {
   createdAt: string;
   pending?: boolean;
 };
-
-const CLOCK = new Intl.DateTimeFormat("en-IN", { hour: "numeric", minute: "2-digit" });
 
 const REPORT_REASONS = [
   { value: "harassment", label: "Harassment or threats" },
@@ -285,20 +284,14 @@ export function AnonRoom({
               const mine = message.sender === "me";
               const previous = messages[index - 1];
               const newDay =
-                !previous ||
-                new Date(previous.createdAt).toDateString() !==
-                  new Date(message.createdAt).toDateString();
+                !previous || dayKey(previous.createdAt) !== dayKey(message.createdAt);
               return (
                 <Fragment key={message.id}>
                   {newDay ? (
                     // Full-width separator: a date inside a bubble column sits
                     // off to one side and reads like part of the message.
                     <li className="text-disabled my-2 text-center text-[10px] font-semibold tracking-wide uppercase">
-                      {new Date(message.createdAt).toLocaleDateString("en-IN", {
-                        weekday: "short",
-                        day: "numeric",
-                        month: "short",
-                      })}
+                      {formatWeekdayDate(message.createdAt)}
                     </li>
                   ) : null}
                   <motion.li
@@ -325,7 +318,7 @@ export function AnonRoom({
                           mine ? "text-right" : "text-left",
                         ].join(" ")}
                       >
-                        {CLOCK.format(new Date(message.createdAt))}
+                        {formatClock(message.createdAt)}
                       </span>
                     </div>
                   </motion.li>

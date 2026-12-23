@@ -34,10 +34,16 @@ import { providerNodes } from "@/lib/db/schema";
 import { latestQuotaAssessments, recordQuotaSample } from "@/lib/chatmesh/registry";
 import { combineAdmission, type QuotaSample } from "@/lib/chatmesh/quota/engine";
 import { readDurableMonthlyUsage } from "@/lib/chatmesh/quota/counters";
+import { neonProjectUsageSamples } from "@/lib/chatmesh/quota/neon-usage";
 import { releaseExpiredReservations } from "@/lib/chatmesh/realtime/allocation";
 import { expireStaleRealtimeSessions } from "@/lib/chatmesh/realtime/session";
 
 type SampleInput = Omit<QuotaSample, "measuredAt"> & { measuredAt?: string };
+
+const NEON_STORAGE_ESTIMATE_GB = Math.max(
+  0.05,
+  Number(process.env.CHAT_NEON_STORAGE_ESTIMATE_GB ?? 0.25) || 0.25,
+);
 
 function monthEnd(): string {
   const now = new Date();
@@ -547,6 +553,26 @@ async function collectNeon(
     };
   }
   if (apiKey) {
+    // Free-plan project metrics are available even though consumption_history
+    // is paid-only. Prefer provider project-detail metrics and label any
+    // missing storage metric as a conservative estimate, never verified zero.
+    const projectResponse = await fetchJson(
+      `https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}`,
+      { authorization: `Bearer ${apiKey}` },
+    );
+    const projectDetail =
+      ((projectResponse.data as { project?: Record<string, unknown> } | null)?.project as
+        Record<string, unknown> | undefined) ?? null;
+    if (projectDetail) {
+      const fromProject = neonProjectUsageSamples({
+        project: projectDetail,
+        computeLimit,
+        storageLimit,
+        fallbackResetsAt: monthEnd(),
+        storageEstimateGb: NEON_STORAGE_ESTIMATE_GB,
+      });
+      if (fromProject) return fromProject;
+    }
     // Consumption history needs org_id; the Free plan may return 404. When it
     // is unavailable, usage remains unknown (not zero).
     const query = orgId ? `org_id=${encodeURIComponent(orgId)}&` : "";
@@ -593,14 +619,14 @@ async function collectNeon(
           computeLimit,
           monthEnd(),
           "cumulative",
-          `provider_http=${historyResponse.status ?? "none"};error=${historyResponse.error ?? "no_metrics"}`,
+          `provider_http=${historyResponse.status ?? "none"};error=${historyResponse.error ?? "no_metrics"};project_detail_http=${projectResponse.status ?? "none"};project_detail_error=${projectResponse.error ?? "no_metrics"}`,
         ),
         unknownSample(
           "database_storage_gb",
           storageLimit,
           null,
           "current",
-          `provider_http=${historyResponse.status ?? "none"};error=${historyResponse.error ?? "no_metrics"}`,
+          `provider_http=${historyResponse.status ?? "none"};error=${historyResponse.error ?? "no_metrics"};project_detail_http=${projectResponse.status ?? "none"};project_detail_error=${projectResponse.error ?? "no_metrics"}`,
         ),
       ],
       measured: false,

@@ -6,6 +6,8 @@ import Image from "next/image";
 import Link from "next/link";
 import { useState } from "react";
 import { LikeBackButton } from "@/components/app/like-back-button";
+import { relativeStamp } from "@/lib/format-time";
+import { useMountedNow } from "@/lib/use-mounted-now";
 
 export type MatchTile = {
   matchId: string;
@@ -31,19 +33,6 @@ function firstName(name: string) {
   return name.split(" ")[0] ?? name;
 }
 
-function stamp(iso: string | null): string {
-  if (!iso) return "";
-  const date = new Date(iso);
-  const minutes = Math.round((Date.now() - date.getTime()) / 60000);
-  if (minutes < 1) return "now";
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours}h`;
-  const days = Math.round(hours / 24);
-  if (days < 7) return `${days}d`;
-  return date.toLocaleDateString("en-IN", { day: "numeric", month: "short" });
-}
-
 /**
  * The old Matches tab, folded into Chat. Collapsed by default so the inbox
  * still opens on conversations; one tap reveals the same photo grid and the
@@ -56,6 +45,7 @@ export function MatchesSection({
   matches: MatchTile[];
   likes: LikeTile[];
 }) {
+  const nowMs = useMountedNow();
   const [open, setOpen] = useState(false);
 
   return (
@@ -204,7 +194,10 @@ export function MatchesSection({
                               {match.lastMessage ?? "Say hi 👋"}
                             </p>
                             <p className="text-disabled mt-1 text-[9px] font-semibold">
-                              {stamp(match.lastMessageAt ?? match.matchedAt)}
+                              {relativeStamp(
+                                match.lastMessageAt ?? match.matchedAt,
+                                nowMs,
+                              )}
                             </p>
                           </div>
                         </div>

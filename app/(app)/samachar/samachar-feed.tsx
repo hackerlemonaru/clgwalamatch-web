@@ -4,8 +4,10 @@ import { AnimatePresence, motion } from "framer-motion";
 import { Flag, Loader2, MessageCircle, Plus, Send, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Sheet } from "@/components/ui/sheet";
+import { relativeStamp } from "@/lib/format-time";
 import { haptic } from "@/lib/haptics";
 import { findBanned } from "@/lib/moderation/banned-words";
+import { useMountedNow } from "@/lib/use-mounted-now";
 import type { FeaturedPost } from "@/lib/samachar/queries";
 import {
   REACTIONS,
@@ -32,13 +34,8 @@ const INK = "#1a1712";
 const INK_SOFT = "#5a554a";
 const SERIF = "Georgia, 'Times New Roman', serif";
 
-function timeAgo(iso: string): string {
-  const minutes = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
-  if (minutes < 1) return "now";
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours}h`;
-  return `${Math.round(hours / 24)}d`;
+function timeAgo(iso: string, nowMs: number | null): string {
+  return relativeStamp(iso, nowMs);
 }
 
 /** A geometric kabootar. No emoji, no clip-art. */
@@ -89,6 +86,7 @@ export function SamacharFeed({
   issue: number;
   today: string;
 }) {
+  const nowMs = useMountedNow();
   const [posts, setPosts] = useState(initialPosts);
   const [detailId, setDetailId] = useState<string | null>(null);
   const [composeOpen, setComposeOpen] = useState(false);
@@ -348,7 +346,7 @@ export function SamacharFeed({
                   <span className={post.viewerUpvoted ? "text-[#ff8fa3]" : ""}>
                     ▲ {post.upvotes}
                   </span>
-                  <span>{timeAgo(post.createdAt)}</span>
+                  <span>{timeAgo(post.createdAt, nowMs)}</span>
                   {post.reactionCount > 0 ? (
                     <span>{post.reactionCount} react</span>
                   ) : null}
@@ -413,7 +411,7 @@ export function SamacharFeed({
                   </span>
                 ) : null}
                 <span className="text-disabled text-[10px] font-semibold">
-                  {timeAgo(detail.createdAt)}
+                  {timeAgo(detail.createdAt, nowMs)}
                 </span>
               </div>
 
@@ -484,7 +482,7 @@ export function SamacharFeed({
                           {comment.body}
                         </p>
                         <p className="text-disabled mt-1.5 text-[9.5px] font-semibold tracking-wide uppercase">
-                          {timeAgo(comment.createdAt)} · anonymous
+                          {timeAgo(comment.createdAt, nowMs)} · anonymous
                         </p>
                       </li>
                     ))}

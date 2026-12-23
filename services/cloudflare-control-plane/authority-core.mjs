@@ -221,7 +221,56 @@ export function applyOperation(state, controllerId, op, now, policyInput = {}) {
     return ok(response);
   }
 
-  if (!isAuthority) {
+  // Signed replica catch-up: standbys accept a newer authoritative snapshot
+  // and converge without gaining any write authority. This makes recovery of
+  // a controller that was offline possible; it never grants mutation rights.
+  const isSnapshotUpdate = type === "snapshot.update";
+  let replicatedVersion = 0;
+  const PAYLOAD_KEYS = [
+    "registry",
+    "providers",
+    "quotaReservations",
+    "placements",
+    "circuitBreakers",
+    "config",
+  ];
+  if (isSnapshotUpdate) {
+    if (authorityEpoch < Number(authority.epoch)) {
+      return fail("STALE_EPOCH", 409, { authority: { ...authority } });
+    }
+    const rv = Number(payload.replicatedVersion);
+    if (!Number.isFinite(rv) || rv < 0) {
+      return fail("BAD_REPLICATED_VERSION", 400);
+    }
+    replicatedVersion = Math.trunc(rv);
+    if (authorityEpoch === Number(authority.epoch)) {
+      if (replicatedVersion < state.version) {
+        return fail("STALE_SNAPSHOT_VERSION", 409, {
+          authority: { ...authority },
+          version: state.version,
+        });
+      }
+      if (replicatedVersion === state.version) {
+        let same = true;
+        for (const key of PAYLOAD_KEYS) {
+          const incoming =
+            payload[key] && typeof payload[key] === "object" ? payload[key] : {};
+          if (
+            stableStringify(cloneState(incoming)) !==
+            stableStringify(state.payload[key] ?? {})
+          ) {
+            same = false;
+            break;
+          }
+        }
+        if (!same) {
+          return fail("SNAPSHOT_CONFLICT", 409, { authority: { ...authority } });
+        }
+      }
+    }
+  }
+
+  if (!isAuthority && !isSnapshotUpdate) {
     return fail(
       authority.controllerId !== controllerId
         ? "NOT_AUTHORITY"
@@ -235,34 +284,37 @@ export function applyOperation(state, controllerId, op, now, policyInput = {}) {
     const response = { authority: { ...state.authority }, version: state.version };
     return ok(response);
   }
-  if (authorityEpoch !== Number(authority.epoch)) {
-    return fail(
-      authorityEpoch < Number(authority.epoch) ? "STALE_EPOCH" : "EPOCH_MISMATCH",
-      409,
-      { authority: { ...authority } },
-    );
-  }
-  if (
-    typeof payload.fenceToken === "string" &&
-    payload.fenceToken !== authority.fenceToken
-  ) {
-    return fail("STALE_FENCE_TOKEN", 409, { authority: { ...authority } });
+  if (!isSnapshotUpdate) {
+    if (authorityEpoch !== Number(authority.epoch)) {
+      return fail(
+        authorityEpoch < Number(authority.epoch) ? "STALE_EPOCH" : "EPOCH_MISMATCH",
+        409,
+        { authority: { ...authority } },
+      );
+    }
+    if (
+      typeof payload.fenceToken === "string" &&
+      payload.fenceToken !== authority.fenceToken
+    ) {
+      return fail("STALE_FENCE_TOKEN", 409, { authority: { ...authority } });
+    }
   }
 
   let response;
-  let replicatedVersion = 0;
-  const PAYLOAD_KEYS = [
-    "registry",
-    "providers",
-    "quotaReservations",
-    "placements",
-    "circuitBreakers",
-    "config",
-  ];
 
   if (type === "snapshot.update") {
-    // Replicated authoritative snapshot replaces maps exactly; never changes
-    // authority. Standbys cannot accept snapshot.update because not authority.
+    // Replicated authoritative snapshot replaces maps exactly; never grants
+    // authority. A higher signed epoch fences any stale local lease so a
+    // controller that missed a failover cannot keep mutating.
+    if (authorityEpoch > Number(authority.epoch)) {
+      state.authority = {
+        ...authority,
+        controllerId: null,
+        epoch: authorityEpoch,
+        expiresAt: 0,
+      };
+      state.lease = null;
+    }
     const replaced = {};
     for (const key of PAYLOAD_KEYS) {
       const value = payload[key];

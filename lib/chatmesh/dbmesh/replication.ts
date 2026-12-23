@@ -702,6 +702,7 @@ export type PartitionReplicationResult = {
     targetNodeId: string;
     applied: number;
     cursor: number;
+    checkpointEpoch?: number | null;
     caughtUp?: boolean;
     pending?: number;
     deferred?: boolean;
@@ -772,6 +773,7 @@ async function replicatePartitionInner(
   const targets: PartitionReplicationResult["targets"] = [];
   let allRequiredCaughtUp = true;
   let anyRequired = false;
+  let anyAttestedTarget = false;
   let maxPending = 0;
   let minAckCursor: ReplicationCursor | null = null;
   const ackByTarget = new Map<string, ReplicationCursor>();
@@ -828,8 +830,15 @@ async function replicatePartitionInner(
       if (checkpoint && checkpoint.sourceEpoch === epoch) {
         cursor = { xid: checkpoint.lastChangeXid, id: checkpoint.lastChangeId };
       }
+      const checkpointEpoch = checkpoint?.sourceEpoch ?? null;
+      const epochAttested = checkpointEpoch === epoch;
+      if (epochAttested) anyAttestedTarget = true;
       const stats = await pendingChangeStats(writer, partitionKey, epoch, cursor);
-      const targetCaughtUp = stats.totalPending === 0;
+      // A standby with no changes to apply still has no proof that its data is
+      // at the active writer epoch. Only a verified reverse baseline/checkpoint
+      // or replicated epoch changes can attest the new ownership epoch. Never
+      // advance checkpoint metadata without that proof.
+      const targetCaughtUp = stats.totalPending === 0 && epochAttested;
       maxPending = Math.max(maxPending, stats.eligiblePending);
       if (!targetCaughtUp) allRequiredCaughtUp = false;
       if (policy.required) {
@@ -866,6 +875,7 @@ async function replicatePartitionInner(
         targetNodeId,
         applied: appliedTotal,
         cursor: cursor.id,
+        checkpointEpoch,
         caughtUp: targetCaughtUp,
         pending: stats.eligiblePending,
       });
@@ -949,7 +959,8 @@ async function replicatePartitionInner(
   } else if (
     targets.some((t) => t.error) ||
     maxPending > 0 ||
-    writerStats.totalPending > 0
+    writerStats.totalPending > 0 ||
+    (anyRequired && !anyAttestedTarget && targets.length > 0)
   ) {
     await control
       .update(databasePlacements)
@@ -1316,6 +1327,9 @@ export async function failoverUnavailablePartition(input: {
   rpoBoundMs: number;
   sourceFenced: boolean;
   baselineVerified: boolean;
+  reverseBaseline:
+    | { ok: true; status: "established"; rows: number; checksums: number }
+    | { ok: false; status: "source_unreachable" | "failed"; error?: string };
   readiness: Record<string, unknown>;
 }> {
   const ctx = await getAppMeshContext();
@@ -1698,6 +1712,42 @@ export async function failoverUnavailablePartition(input: {
       .returning({ id: databasePlacements.id });
     if (updated.length === 0) throw new Error("failover_placement_cas_failed");
 
+    // 6. Ownership-transfer lifecycle: the old writer is now a standby, but its
+    //    data and checkpoint still belong to the old epoch (and its fence was
+    //    raised above the new epoch for cutover safety). A fresh verified
+    //    reverse baseline from the new writer proves data + checkpoint at the
+    //    active epoch, resets the standby fence for replication apply, and
+    //    establishes incremental catch-up. If the old writer is unreachable,
+    //    it stays unattested until an operator re-establishes the baseline; we
+    //    never advance checkpoint metadata without this proof.
+    let reverseBaseline:
+      | { ok: true; status: "established"; rows: number; checksums: number }
+      | { ok: false; status: "source_unreachable" | "failed"; error?: string };
+    const oldSourceReachable = source ? await source.ping().catch(() => false) : false;
+    if (!source || !oldSourceReachable) {
+      reverseBaseline = { ok: false, status: "source_unreachable" };
+    } else {
+      try {
+        const rebuilt = await establishReplicationBaseline({
+          partitionKey: input.partitionKey,
+          targetNodeId: sourceId,
+          sourceEpoch: newEpoch,
+        });
+        reverseBaseline = {
+          ok: true,
+          status: "established",
+          rows: rebuilt.rows,
+          checksums: rebuilt.checksums,
+        };
+      } catch (error) {
+        reverseBaseline = {
+          ok: false,
+          status: "failed",
+          error: error instanceof Error ? error.message.slice(0, 200) : "unknown",
+        };
+      }
+    }
+
     await control
       .update(partitionTransfers)
       .set({
@@ -1712,6 +1762,7 @@ export async function failoverUnavailablePartition(input: {
           rpoBoundMs,
           newEpoch,
           baselineVerified: true,
+          reverseBaseline,
         },
       })
       .where(eq(partitionTransfers.id, transferId));
@@ -1723,6 +1774,7 @@ export async function failoverUnavailablePartition(input: {
       rpoBoundMs,
       sourceFenced,
       baselineVerified: true,
+      reverseBaseline,
       readiness: {
         pingOk,
         schema: "compatible",

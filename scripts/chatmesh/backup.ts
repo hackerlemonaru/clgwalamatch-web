@@ -25,6 +25,11 @@ import {
 loadChatmeshEnv();
 
 import { backupEncryptionKey, encryptBackup } from "@/lib/chatmesh/backup/crypto";
+import { computeMeshClientFromEnv } from "@/lib/chatmesh/computemesh/client";
+import {
+  offloadBackupChecksum,
+  offloadRecoveryArtifact,
+} from "@/lib/chatmesh/computemesh/offload";
 import { writeFileSync } from "node:fs";
 import { recordDbQuery, snapshotDbMetrics, withDbFeature } from "@/lib/db/metrics";
 import {
@@ -206,12 +211,44 @@ async function main() {
       manifest = await buildCheckpointManifest(sql, startedAt);
       const payload = Buffer.from(JSON.stringify(manifest), "utf8");
       const encrypted = encryptBackup(payload, key);
+      // B100 optional ComputeMesh offload for checkpoint artifacts: checksum
+      // verification and encrypted recovery-cache storage. Disabled by
+      // default; failure falls back to local-only backup with no dependency.
+      let computemesh: Record<string, unknown> | null = null;
+      const offloadClient = computeMeshClientFromEnv();
+      if (offloadClient) {
+        const encryptedBytes = Buffer.from(encrypted);
+        const checksum = await offloadBackupChecksum(encryptedBytes, {
+          client: offloadClient,
+        });
+        const stored = await offloadRecoveryArtifact(encryptedBytes, {
+          client: offloadClient,
+        });
+        computemesh = {
+          checksum: checksum.used
+            ? { used: true, taskId: checksum.taskId, totalMs: checksum.totalMs }
+            : { used: false, reason: checksum.reason },
+          recoveryStorage: stored.used
+            ? {
+                used: true,
+                taskId: stored.taskId,
+                totalMs: stored.totalMs,
+                artifactId: stored.value.artifactId.slice(0, 16),
+                reused: stored.value.reused,
+                integrityVerified: stored.value.integrityVerified,
+              }
+            : { used: false, reason: stored.reason },
+        };
+        if (computemesh.checksum && (computemesh.checksum as { used?: boolean }).used) {
+          console.log("checkpoint checksum verified via ComputeMesh");
+        }
+      }
       await target.put(objectKey, encrypted, "application/octet-stream");
       await sql`
         update backup_runs
         set status = 'ok', finished_at = now(), size_bytes = ${encrypted.byteLength},
             manifest = ${sql.json(manifest as unknown as postgres.JSONValue)},
-            verification = ${sql.json({ checkpointManifest: true, schemaVersion: manifest.schemaVersion ?? null } as unknown as postgres.JSONValue)},
+            verification = ${sql.json({ checkpointManifest: true, schemaVersion: manifest.schemaVersion ?? null, ...(computemesh ? { computemesh } : {}) } as unknown as postgres.JSONValue)},
             recoverable = false
         where id = ${run!.id}
       `;

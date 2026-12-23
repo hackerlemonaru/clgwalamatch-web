@@ -9,7 +9,13 @@
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomBytes,
+  randomUUID,
+} from "node:crypto";
 import {
   PROTOCOL_VERSION,
   ReplayWindow,
@@ -18,9 +24,50 @@ import {
   validateTaskOffer,
   validateWorkloadPayload,
   verifyEnvelope,
-} from "../../lib/chatmesh/computemesh/protocol.mjs";
+} from "./protocol.mjs";
+import { evaluateComputeAdmission, ADMISSION_WORKLOADS } from "./admission.mjs";
 
-export const DAEMON_VERSION = "1.0.0";
+export const DAEMON_VERSION = "1.1.0";
+
+/** Workloads whose payload/result can contain private media or backup data. */
+export const SENSITIVE_WORKLOADS = new Set([
+  "backup-checksum",
+  "backup-compress",
+  "backup-encrypt",
+  "backup-store",
+  "image-process",
+]);
+const SENSITIVE_FIELDS = new Set([
+  "dataBase64",
+  "keyBase64",
+  "ivBase64",
+  "key",
+  "secret",
+  "token",
+  "password",
+]);
+
+function redactSensitive(value, depth = 0) {
+  if (depth > 8) return "[redacted]";
+  if (Array.isArray(value)) return value.map((item) => redactSensitive(item, depth + 1));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [key, child] of Object.entries(value)) {
+      out[key] = SENSITIVE_FIELDS.has(key) ? "[redacted]" : redactSensitive(child, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function isSensitiveWorkload(workload) {
+  return SENSITIVE_WORKLOADS.has(workload);
+}
+
+/** Pure admission snapshot used by daemon status and registry admission. */
+export function buildAdmissionSnapshot(input, options = {}) {
+  return evaluateComputeAdmission(input, options);
+}
 
 export const DEFAULT_LIMITS = {
   maxWorkers: 2,
@@ -110,8 +157,9 @@ function sanitizeTelemetry(input) {
 }
 
 export class TaskStore {
-  constructor(filePath) {
+  constructor(filePath, secret = "") {
     this.filePath = filePath;
+    this.secret = typeof secret === "string" && secret.length >= 16 ? secret : "";
     if (filePath !== ":memory:") mkdirSync(path.dirname(filePath), { recursive: true });
     this.db = new DatabaseSync(filePath);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000;");
@@ -142,6 +190,107 @@ export class TaskStore {
     this.db.close();
   }
 
+  sensitiveKey() {
+    if (!this.secret) return null;
+    return createHash("sha256")
+      .update(`chatmesh-computemesh-taskstore-v1:${this.secret}`)
+      .digest();
+  }
+
+  encryptEnvelope(plaintext) {
+    const key = this.sensitiveKey();
+    if (!key) return null;
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    const data = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return JSON.stringify({
+      __cwmEnc: "v1",
+      iv: iv.toString("base64"),
+      tag: tag.toString("base64"),
+      data: data.toString("base64"),
+    });
+  }
+
+  decryptEnvelope(encoded) {
+    let parsed;
+    try {
+      parsed = JSON.parse(encoded);
+    } catch {
+      return null;
+    }
+    if (!parsed || parsed.__cwmEnc !== "v1") return null;
+    const key = this.sensitiveKey();
+    if (!key) throw new Error("task_payload_key_unavailable");
+    const iv = Buffer.from(String(parsed.iv ?? ""), "base64");
+    const tag = Buffer.from(String(parsed.tag ?? ""), "base64");
+    const data = Buffer.from(String(parsed.data ?? ""), "base64");
+    if (iv.length !== 12 || tag.length !== 16) throw new Error("task_payload_corrupt");
+    const decipher = createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+  }
+
+  encodeStoredPayload(workload, payload) {
+    const json = JSON.stringify(payload ?? {});
+    if (!isSensitiveWorkload(workload)) return json;
+    if (this.secret) return this.encryptEnvelope(json);
+    return JSON.stringify({
+      redacted: true,
+      ephemeralInput: true,
+      originalBytes: Buffer.byteLength(json, "utf8"),
+      payload: redactSensitive(payload ?? {}),
+    });
+  }
+
+  encodeStoredResult(workload, result) {
+    const json = JSON.stringify(result ?? {});
+    if (!isSensitiveWorkload(workload)) return json;
+    if (this.secret) return this.encryptEnvelope(json);
+    return JSON.stringify({
+      resultRedacted: true,
+      ephemeralResult: true,
+      originalBytes: Buffer.byteLength(json, "utf8"),
+      result: redactSensitive(result ?? {}),
+    });
+  }
+
+  readPayload(task) {
+    if (!task) return {};
+    const encoded = task.payload_json;
+    let parsed;
+    try {
+      parsed = JSON.parse(encoded);
+    } catch {
+      throw new Error("task_payload_corrupt");
+    }
+    if (parsed && parsed.__cwmEnc === "v1") {
+      const plain = this.decryptEnvelope(encoded);
+      return JSON.parse(plain);
+    }
+    if (parsed && parsed.redacted === true) {
+      throw new Error("task_payload_redacted");
+    }
+    return parsed;
+  }
+
+  readResult(task) {
+    if (!task?.result_json) return null;
+    try {
+      const parsed = JSON.parse(task.result_json);
+      if (parsed && parsed.__cwmEnc === "v1") {
+        const plain = this.decryptEnvelope(task.result_json);
+        return JSON.parse(plain);
+      }
+      if (parsed && parsed.resultRedacted === true) {
+        return { ...parsed.result, resultRedacted: true };
+      }
+      return parsed;
+    } catch {
+      return { resultUnavailable: true };
+    }
+  }
+
   enqueue(input) {
     const now = input.now ?? Date.now();
     const existing = input.idempotencyKey
@@ -165,7 +314,7 @@ export class TaskStore {
         id,
         input.idempotencyKey ?? null,
         input.workload,
-        JSON.stringify(input.payload ?? {}),
+        this.encodeStoredPayload(input.workload, input.payload ?? {}),
         clamp(input.maxAttempts, 1, 10, 3),
         deadlineAt,
         now,
@@ -212,7 +361,16 @@ export class TaskStore {
     return out;
   }
 
-  pruneCompleted(olderThanMs, now, keepMax = 500) {
+  storageBytes() {
+    const row = this.db
+      .prepare(
+        `SELECT coalesce(sum(length(payload_json) + coalesce(length(result_json), 0) + coalesce(length(error), 0)), 0) AS bytes FROM tasks`,
+      )
+      .get();
+    return Number(row?.bytes ?? 0);
+  }
+
+  pruneCompleted(olderThanMs, now, keepMax = 500, maxStorageBytes = 8 * 1024 * 1024) {
     this.db
       .prepare(
         `DELETE FROM tasks WHERE status IN ('completed','failed','cancelled') AND updated_at < ?`,
@@ -227,6 +385,24 @@ export class TaskStore {
     for (const row of terminal) {
       this.db.prepare("DELETE FROM tasks WHERE id = ?").run(row.id);
     }
+    // Byte-based bound: remove oldest terminal rows until under the limit.
+    let bytes = this.storageBytes();
+    if (bytes <= maxStorageBytes) return { bytes, deleted: 0 };
+    const oldest = this.db
+      .prepare(
+        `SELECT id, length(payload_json) + coalesce(length(result_json), 0) + coalesce(length(error), 0) AS size
+           FROM tasks WHERE status IN ('completed','failed','cancelled')
+          ORDER BY updated_at ASC`,
+      )
+      .all();
+    let deleted = 0;
+    for (const row of oldest) {
+      if (bytes <= maxStorageBytes) break;
+      this.db.prepare("DELETE FROM tasks WHERE id = ?").run(row.id);
+      bytes -= Number(row.size ?? 0);
+      deleted += 1;
+    }
+    return { bytes: Math.max(0, bytes), deleted };
   }
 
   getMeta(key) {
@@ -259,6 +435,8 @@ export class ComputeMeshScheduler {
     this.lastHelloAt = null;
     this.phone = sanitizeTelemetry({});
     this.phoneAppState = "active";
+    this.phoneDevice = { model: null, device: null, androidSdk: null, phoneNodeId: null };
+    this.lastVerifiedWorkload = null;
     this.outstanding = new Map();
     this.fencingSeq = 0;
     this.paused = options.paused ?? false;
@@ -335,6 +513,7 @@ export class ComputeMeshScheduler {
   async onConnected() {
     this.connected = false;
     this.lastHeartbeatAt = null;
+    this.phoneDevice = { model: null, device: null, androidSdk: null, phoneNodeId: null };
     await this.send("hello", {
       protocolVersion: PROTOCOL_VERSION,
       daemonVersion: DAEMON_VERSION,
@@ -407,7 +586,7 @@ export class ComputeMeshScheduler {
       leaseUntil: task.lease_until,
       fencingToken: task.fencing_token,
       error: task.error,
-      result: task.result_json ? JSON.parse(task.result_json) : null,
+      result: this.store.readResult(task),
       createdAt: task.created_at,
       updatedAt: task.updated_at,
     };
@@ -512,10 +691,22 @@ export class ComputeMeshScheduler {
       const attempt = task.attempts + 1;
       const fencingToken = `${this.nodeId}:${++this.fencingSeq}:${attempt}`;
       const leaseUntil = now + this.limits.leaseMs;
+      let offerPayload;
+      try {
+        offerPayload = this.store.readPayload(task);
+      } catch (error) {
+        this.store.update(task.id, {
+          status: "failed",
+          error: error instanceof Error ? error.message.slice(0, 120) : "payload_unavailable",
+          updated_at: now,
+        });
+        this.stats.failed += 1;
+        continue;
+      }
       const offer = {
         taskId: task.id,
         workload: task.workload,
-        payload: JSON.parse(task.payload_json),
+        payload: offerPayload,
         deadlineAt: task.deadline_at,
         leaseUntil,
         attempt,
@@ -644,9 +835,29 @@ export class ComputeMeshScheduler {
     const payload = verified.payload ?? {};
     switch (envelope.type) {
       case "hello_ack": {
+        if (payload.phoneNodeId && payload.phoneNodeId !== this.phoneNodeId) {
+          this.stats.authFailures += 1;
+          return { ok: false, reason: "wrong_phone_identity", closeTransport: true };
+        }
         this.connected = true;
         this.lastHelloAt = now;
         this.lastHeartbeatAt = now;
+        this.phoneDevice = {
+          model:
+            typeof payload.model === "string" && payload.model.trim()
+              ? payload.model.trim().slice(0, 64)
+              : null,
+          device:
+            typeof payload.device === "string" && payload.device.trim()
+              ? payload.device.trim().slice(0, 64)
+              : null,
+          androidSdk:
+            typeof payload.androidSdk === "number" && Number.isFinite(payload.androidSdk)
+              ? payload.androidSdk
+              : null,
+          phoneNodeId:
+            typeof payload.phoneNodeId === "string" ? payload.phoneNodeId.slice(0, 64) : null,
+        };
         this.phone = sanitizeTelemetry(payload.telemetry);
         this.phoneAppState = this.phone.appState;
         break;
@@ -700,14 +911,27 @@ export class ComputeMeshScheduler {
           this.stats.staleResultsIgnored += 1;
           break;
         }
-        const resultJson = JSON.stringify(payload.result ?? {});
+        const resultObj = payload.result ?? {};
+        const resultJson = JSON.stringify(resultObj);
         if (Buffer.byteLength(resultJson, "utf8") > this.limits.maxResultBytes) {
           await this.failTask(task, "result_too_large", now);
           break;
         }
+        if (
+          resultObj &&
+          typeof resultObj === "object" &&
+          resultObj.ok === true &&
+          ADMISSION_WORKLOADS.includes(task.workload)
+        ) {
+          this.lastVerifiedWorkload = {
+            taskId: task.id,
+            workload: task.workload,
+            completedAt: now,
+          };
+        }
         this.store.update(task.id, {
           status: "completed",
-          result_json: resultJson,
+          result_json: this.store.encodeStoredResult(task.workload, resultObj),
           error: null,
           lease_until: null,
           updated_at: now,
@@ -757,6 +981,17 @@ export class ComputeMeshScheduler {
     return { ok: true, type: envelope.type, closeTransport: false };
   }
 
+  admission(now = this.now()) {
+    return evaluateComputeAdmission({
+      connected: this.connected,
+      lastHeartbeatAt: this.lastHeartbeatAt,
+      now,
+      device: this.phoneDevice,
+      telemetry: this.phone,
+      lastVerifiedWorkload: this.lastVerifiedWorkload,
+    });
+  }
+
   status(now = this.now()) {
     const throttle = this.computeThrottle(now);
     return {
@@ -769,6 +1004,9 @@ export class ComputeMeshScheduler {
       lastHeartbeatAt: this.lastHeartbeatAt ? new Date(this.lastHeartbeatAt).toISOString() : null,
       lastHeartbeatAgoMs: this.lastHeartbeatAt === null ? null : Math.max(0, now - this.lastHeartbeatAt),
       phoneTelemetry: this.phone,
+      phoneDevice: this.phoneDevice,
+      lastVerifiedWorkload: this.lastVerifiedWorkload,
+      admission: this.admission(now),
       phoneAppState: this.phoneAppState,
       queue: this.store.counts(),
       outstanding: this.outstanding.size,

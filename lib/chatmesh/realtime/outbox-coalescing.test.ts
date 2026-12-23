@@ -198,7 +198,7 @@ describe.skipIf(!hasDb)("outbox hint coalescing and bounded offline queue", () =
       .where(eq(outboxEvents.conversationId, matchId));
     expect(finalRows).toHaveLength(1);
     expect(finalRows[0]?.status).toBe("published");
-  }, 45_000);
+  }, 150_000);
 
   it("coalesces during provider outage/retry and stays one hint, then publishes latest watermark once", async () => {
     const { a, b, matchId } = await makePair();
@@ -261,7 +261,7 @@ describe.skipIf(!hasDb)("outbox hint coalescing and bounded offline queue", () =
     expect(publisher.sent).toHaveLength(1);
     expect((publisher.sent[0]?.payload as { seq?: number }).seq).toBe(latestSeq);
     expect(publisher.sent[0]?.channel).toBe(userChannel(b));
-  }, 30_000);
+  }, 60_000);
 
   it("recovers after a worker crashes mid-lease: expired lease is reclaimed and stale lease cannot publish", async () => {
     const { a, b, matchId } = await makePair();

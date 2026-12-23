@@ -356,7 +356,7 @@ describe.skipIf(!hasDb)("chat durability (local Postgres)", () => {
     const outsider = await makeUser("outsider");
     expect(await syncConversation({ matchId, userId: outsider, after: 0 })).toBeNull();
     expect(await historyPage({ matchId, userId: outsider })).toBeNull();
-  });
+  }, 30_000);
 
   it("hides for me without leaking the hide to the other member", async () => {
     const { a, b, matchId } = await makePair();

@@ -17,7 +17,7 @@ import {
   ReplayWindow,
   WORKLOADS,
   verifyEnvelope,
-} from "../../lib/chatmesh/computemesh/protocol.mjs";
+} from "./protocol.mjs";
 import {
   ComputeMeshScheduler,
   DAEMON_VERSION,
@@ -41,6 +41,7 @@ const config = {
   tickMs: Number(env.COMPUTEMESH_TICK_MS ?? 500),
   pingMs: Number(env.COMPUTEMESH_PING_MS ?? 5_000),
   statusMs: Number(env.COMPUTEMESH_STATUS_MS ?? 2_000),
+  storageMaxBytes: Number(env.COMPUTEMESH_STORAGE_MAX_BYTES ?? 8 * 1024 * 1024),
   tokenFile: env.COMPUTEMESH_TOKEN_FILE ?? "",
   token: env.COMPUTEMESH_TOKEN ?? "",
 };
@@ -58,7 +59,7 @@ if (!Number.isInteger(config.phonePort) || config.phonePort < 1 || config.phoneP
 }
 
 const secret = config.token;
-const store = new TaskStore(config.statePath);
+const store = new TaskStore(config.statePath, secret);
 const scheduler = new ComputeMeshScheduler({
   store,
   secret,
@@ -424,8 +425,17 @@ async function main() {
     void shutdown("control_listen_error");
   });
   connectTransport();
+  let lastPruneAt = 0;
   const tickTimer = setInterval(() => {
     if (shuttingDown) return;
+    if (Date.now() - lastPruneAt > 60_000) {
+      lastPruneAt = Date.now();
+      try {
+        store.pruneCompleted(24 * 60 * 60 * 1000, Date.now(), 500, config.storageMaxBytes);
+      } catch (error) {
+        log(`prune failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     void scheduler.tick().then(() => {
       if (scheduler.draining && scheduler.outstanding.size === 0 && scheduler.store.counts().queued === 0) {
         writeStatusFile();

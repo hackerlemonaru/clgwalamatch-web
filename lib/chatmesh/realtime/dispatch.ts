@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { withDbFeature } from "@/lib/db/metrics";
 import { withPerf, recordPerf } from "@/lib/chatmesh/observability/perf";
+import {
+  currentRequestTrace,
+  recordBackgroundDispatch,
+  recordDispatchContention,
+} from "@/lib/chatmesh/observability/request-trace";
 import { and, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { getDb } from "@/lib/db";
 import {
@@ -901,6 +906,7 @@ export async function dispatchOutbox(
   }
   if (globalForDispatch.__cwmDispatchInFlight) {
     recordPerf("dispatch_coalesced_inprocess", { ms: 0, ok: true });
+    recordDispatchContention(currentRequestTrace());
     return emptyDispatchResult(true);
   }
   const run = (async (): Promise<DispatchResult> => {
@@ -922,10 +928,19 @@ export async function dispatchOutbox(
     }
     if (!acquired) {
       recordPerf("dispatch_coalesced_distributed", { ms: 0, ok: true });
+      recordDispatchContention(currentRequestTrace());
       return emptyDispatchResult(true);
     }
     try {
-      return await withPerf("background_dispatch", () => dispatchOutboxCore(options));
+      const dispatchStarted = performance.now();
+      try {
+        return await withPerf("background_dispatch", () => dispatchOutboxCore(options));
+      } finally {
+        recordBackgroundDispatch(
+          currentRequestTrace(),
+          performance.now() - dispatchStarted,
+        );
+      }
     } finally {
       if (acquired) {
         await withPerf("outbox_coordination_release", async () => {

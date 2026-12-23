@@ -778,53 +778,61 @@ describe.skipIf(!hasDb)(
       await replicatePartition(p.partitionKey, { force: true });
 
       // Make target B unreachable (invalid port) and refresh the registry context.
-      process.env.CHATMESH_DB_NODE_2_URL =
-        "postgres://cwm@127.0.0.1:1/cwm_rep_unreachable";
-      await resetAppMeshForTests();
-      await useContext();
-      await adapterA.sql.begin(async (tx) => {
-        await tx`select set_config('chatmesh.partition_key', ${p.partitionKey}, true),
-                      set_config('chatmesh.writer_epoch', '1', true)`;
-        await tx`insert into mutes (match_id, user_id) values (${p.matchId}::uuid, ${p.userA})`;
-      });
-      const failed = await replicatePartition(p.partitionKey, { force: true });
-      expect(failed.caughtUp).toBe(false);
-      expect(failed.targets[0]!.error).toBeDefined();
-      expect(failed.targets[0]!.backoff?.state).toBe("backoff");
-      expect(failed.targets[0]!.backoff?.attempts).toBe(1);
+      // Always restore the environment and mesh context, even on assertion
+      // failure, so later tests cannot inherit a broken target (B106).
+      try {
+        process.env.CHATMESH_DB_NODE_2_URL =
+          "postgres://cwm@127.0.0.1:1/cwm_rep_unreachable";
+        await resetAppMeshForTests();
+        await useContext();
+        await adapterA.sql.begin(async (tx) => {
+          await tx`select set_config('chatmesh.partition_key', ${p.partitionKey}, true),
+                        set_config('chatmesh.writer_epoch', '1', true)`;
+          await tx`insert into mutes (match_id, user_id) values (${p.matchId}::uuid, ${p.userA})`;
+        });
+        const failed = await replicatePartition(p.partitionKey, { force: true });
+        expect(failed.caughtUp).toBe(false);
+        expect(failed.targets[0]!.error).toBeDefined();
+        expect(failed.targets[0]!.backoff?.state).toBe("backoff");
+        expect(failed.targets[0]!.backoff?.attempts).toBe(1);
 
-      const control = getDb();
-      const scheduleAfterFailure = await control
-        .select()
-        .from(replicationSchedule)
-        .where(inArray(replicationSchedule.partitionKey, [p.partitionKey]));
-      expect(scheduleAfterFailure[0]?.attempts).toBe(1);
+        const control = getDb();
+        const scheduleAfterFailure = await control
+          .select()
+          .from(replicationSchedule)
+          .where(inArray(replicationSchedule.partitionKey, [p.partitionKey]));
+        expect(scheduleAfterFailure[0]?.attempts).toBe(1);
 
-      // Immediate second pass sees the durable backoff and makes no new attempt.
-      const deferred = await replicatePartition(p.partitionKey);
-      expect(deferred.targets[0]!.deferred).toBe(true);
-      expect(deferred.targets[0]!.error).toBe("backoff_active");
-      expect(deferred.caughtUp).toBe(false);
-      const scheduleAfterDeferred = await control
-        .select()
-        .from(replicationSchedule)
-        .where(inArray(replicationSchedule.partitionKey, [p.partitionKey]));
-      expect(scheduleAfterDeferred[0]?.attempts).toBe(1);
+        // Immediate second pass sees the durable backoff and makes no new attempt.
+        const deferred = await replicatePartition(p.partitionKey);
+        expect(deferred.targets[0]!.deferred).toBe(true);
+        expect(deferred.targets[0]!.error).toBe("backoff_active");
+        expect(deferred.caughtUp).toBe(false);
+        const scheduleAfterDeferred = await control
+          .select()
+          .from(replicationSchedule)
+          .where(inArray(replicationSchedule.partitionKey, [p.partitionKey]));
+        expect(scheduleAfterDeferred[0]?.attempts).toBe(1);
 
-      // Target returns: forced recovery catches up and resets the schedule.
-      process.env.CHATMESH_DB_NODE_2_URL = bUrl;
-      await resetAppMeshForTests();
-      await useContext();
-      const recovered = await replicatePartition(p.partitionKey, { force: true });
-      expect(recovered.caughtUp).toBe(true);
-      expect(recovered.targets[0]!.error).toBeUndefined();
-      expect(await countOn(adapterB, "mutes", p.matchId)).toBe(1);
-      const scheduleAfterRecovery = await control
-        .select()
-        .from(replicationSchedule)
-        .where(inArray(replicationSchedule.partitionKey, [p.partitionKey]));
-      expect(scheduleAfterRecovery[0]?.attempts).toBe(0);
-      expect(scheduleAfterRecovery[0]?.state).toBe("idle");
+        // Target returns: forced recovery catches up and resets the schedule.
+        process.env.CHATMESH_DB_NODE_2_URL = bUrl;
+        await resetAppMeshForTests();
+        await useContext();
+        const recovered = await replicatePartition(p.partitionKey, { force: true });
+        expect(recovered.caughtUp).toBe(true);
+        expect(recovered.targets[0]!.error).toBeUndefined();
+        expect(await countOn(adapterB, "mutes", p.matchId)).toBe(1);
+        const scheduleAfterRecovery = await control
+          .select()
+          .from(replicationSchedule)
+          .where(inArray(replicationSchedule.partitionKey, [p.partitionKey]));
+        expect(scheduleAfterRecovery[0]?.attempts).toBe(0);
+        expect(scheduleAfterRecovery[0]?.state).toBe("idle");
+      } finally {
+        process.env.CHATMESH_DB_NODE_2_URL = bUrl;
+        await resetAppMeshForTests();
+        await useContext();
+      }
     }, 60_000);
   },
 );

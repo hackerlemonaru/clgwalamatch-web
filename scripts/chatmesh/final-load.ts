@@ -30,11 +30,14 @@ const LEVELS = arg("levels", "50,100,200,500")
   .split(",")
   .map((v) => Number(v.trim()))
   .filter((v) => Number.isInteger(v) && v > 0);
-const MAX_USERS = Math.max(
+const requestedUsers = Math.max(
   Number(arg("users", "0")) || 0,
   ...LEVELS,
   Number(arg("soak-users", "50")) || 0,
 );
+// Fixtures are created as matched pairs; round odd concurrency levels up to an
+// even fixture count instead of indexing past the user array (B106).
+const MAX_USERS = Math.ceil(requestedUsers / 2) * 2;
 const STAGE_SECONDS = Number(arg("stage-seconds", "10"));
 const SOAK_SECONDS = Number(arg("soak-seconds", "0"));
 const SOAK_USERS = Number(arg("soak-users", "50"));
@@ -64,6 +67,13 @@ type Op = {
   ok: boolean;
   rateLimited: boolean;
   serverError: boolean;
+  // Content-free failure sample for tracing cloud 5xx (request id only).
+  diagnostic?: {
+    requestId: string | null;
+    vercelId: string | null;
+    code: string | null;
+    at: string;
+  };
 };
 type Fixture = {
   userId: string;
@@ -99,6 +109,14 @@ function summarize(ops: Op[]) {
       p99Ms: percentile(fl, 99),
     };
   }
+  const failureSamples = ops
+    .filter((o) => !o.ok && o.diagnostic)
+    .slice(0, 12)
+    .map((o) => ({
+      feature: o.feature,
+      status: o.status,
+      ...o.diagnostic,
+    }));
   return {
     attempted: ops.length,
     successful: okOps.length,
@@ -110,6 +128,7 @@ function summarize(ops: Op[]) {
     p99Ms: percentile(lat, 99),
     maxMs: percentile(lat, 100),
     byFeature,
+    failureSamples,
   };
 }
 
@@ -232,14 +251,23 @@ async function timed(
     const bodyObj =
       body && typeof body === "object" ? (body as Record<string, unknown>) : null;
     const ok = r.status >= 200 && r.status < 300 && bodyObj?.ok !== false;
-    ops.push({
+    const op: Op = {
       feature,
       ms: performance.now() - t0,
       status: r.status,
       ok,
       rateLimited: r.status === 429,
       serverError: r.status >= 500,
-    });
+    };
+    if (!ok && r.status !== 429) {
+      op.diagnostic = {
+        requestId: r.headers.get("x-request-id"),
+        vercelId: r.headers.get("x-vercel-id"),
+        code: bodyObj && typeof bodyObj.code === "string" ? bodyObj.code : null,
+        at: new Date().toISOString(),
+      };
+    }
+    ops.push(op);
     return { status: r.status, body };
   } catch {
     ops.push({

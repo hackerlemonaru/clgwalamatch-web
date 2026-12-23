@@ -5,6 +5,10 @@ import postgres from "postgres";
 import { drizzle } from "drizzle-orm/postgres-js";
 import type { Database } from "@/lib/db";
 import * as schema from "@/lib/db/schema";
+import {
+  instrumentPostgresClient,
+  traceQueryDispatched,
+} from "@/lib/chatmesh/observability/request-trace";
 
 export type DatabaseNodeConfig = {
   id: string;
@@ -28,19 +32,24 @@ export class DatabaseNodeAdapter {
     this.id = config.id;
     this.name = config.name ?? config.id;
     this.url = config.url;
-    this.sql = postgres(config.url, {
-      max: config.maxPool ?? 5,
-      // Neon direct endpoints from India occasionally take >10s to connect;
-      // keep pooled sockets warm long enough to span transfer phases.
-      connect_timeout: 30,
-      idle_timeout: 60,
-      prepare: false,
-      onnotice: () => undefined,
-      connection: {
-        statement_timeout: 30_000,
-        idle_in_transaction_session_timeout: 60_000,
-      },
-    });
+    this.sql = instrumentPostgresClient(
+      postgres(config.url, {
+        max: config.maxPool ?? 5,
+        // Neon direct endpoints from India occasionally take >10s to connect;
+        // keep pooled sockets warm long enough to span transfer phases.
+        connect_timeout: 30,
+        idle_timeout: 60,
+        prepare: false,
+        onnotice: () => undefined,
+        connection: {
+          statement_timeout: 30_000,
+          idle_in_transaction_session_timeout: 60_000,
+        },
+        debug: (_connectionId, queryText) => {
+          if (typeof queryText === "string") traceQueryDispatched(queryText);
+        },
+      }),
+    );
     this.db = drizzle(this.sql, { schema, casing: "snake_case" }) as unknown as Database;
   }
 

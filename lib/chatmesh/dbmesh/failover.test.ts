@@ -34,6 +34,7 @@ import {
   applyReplicationChanges,
   establishReplicationBaseline,
   failoverUnavailablePartition,
+  pruneReplicationLog,
   replicatePartition,
   type ReplicationChange,
 } from "@/lib/chatmesh/dbmesh/replication";
@@ -308,6 +309,22 @@ describe.skipIf(!hasDb)(
         .set({ authorityValidUntil: new Date(Date.now() + 5_000) })
         .where(eq(databasePlacements.partitionKey, p.partitionKey));
       const oldPlacement = (await mesh.getPlacement(p.partitionKey))!;
+      // Capture an old-epoch change batch before the ownership transfer and
+      // reverse baseline prune the old writer's change log.
+      const oldChanges = await adapterA.sql<
+        {
+          id: string;
+          table_name: string;
+          op: string;
+          row_data: Record<string, unknown> | null;
+          old_data: Record<string, unknown> | null;
+        }[]
+      >`
+      select id::text as id, table_name, op, row_data, old_data
+        from replication_changes
+       where partition_key = ${p.partitionKey}
+       order by id limit 1
+    `;
       const result = await failoverUnavailablePartition({
         partitionKey: p.partitionKey,
         toNodeId: nodeBId,
@@ -319,9 +336,14 @@ describe.skipIf(!hasDb)(
       expect(result.sourceFenced).toBe(true);
       expect(result.baselineVerified).toBe(true);
       expect(result.rpoBoundMs).toBeGreaterThanOrEqual(0);
+      expect(result.reverseBaseline.ok).toBe(true);
+      if (result.reverseBaseline.ok) {
+        expect(result.reverseBaseline.status).toBe("established");
+      }
 
-      // Old writer was post-fenced above the new epoch: old and promoted epochs
-      // are both rejected on A, including a writer holding the promoted token.
+      // After the transfer lifecycle the old writer is re-baselined as a
+      // standby at the active epoch. Old epoch and stale tokens are rejected
+      // on A, including a writer holding the promoted epoch.
       await expect(appendDirect(adapterA, p, 1, `fo-old-${suffix}`)).rejects.toThrow(
         /epoch|authority/i,
       );
@@ -338,8 +360,22 @@ describe.skipIf(!hasDb)(
         ),
       ).rejects.toThrow(/epoch|token|authority/i);
       expect(await adapterA.readFenceEpoch(p.partitionKey)).toBe(
-        result.placement.ownershipEpoch + 1,
+        result.placement.ownershipEpoch,
       );
+      const reverseCheckpoint = await adapterA.sql<
+        { source_epoch: string; verified: boolean }[]
+      >`
+        select c.source_epoch::text as source_epoch, b.verified
+          from replication_target_checkpoints c
+          join replication_baselines b
+            on b.partition_key = c.partition_key and b.source_node_id = c.source_node_id
+         where c.partition_key = ${p.partitionKey}
+           and c.source_node_id = ${nodeBId}::uuid
+      `;
+      expect(reverseCheckpoint[0]).toMatchObject({
+        source_epoch: String(result.placement.ownershipEpoch),
+        verified: true,
+      });
 
       // Target accepts new writes under the new epoch and responses are durable.
       const accepted = await appendDirect(
@@ -356,20 +392,6 @@ describe.skipIf(!hasDb)(
 
       // Delayed replication batch from the old source arriving after promotion
       // is rejected by the target's higher writer fence epoch.
-      const oldChanges = await adapterA.sql<
-        {
-          id: string;
-          table_name: string;
-          op: string;
-          row_data: Record<string, unknown> | null;
-          old_data: Record<string, unknown> | null;
-        }[]
-      >`
-      select id::text as id, table_name, op, row_data, old_data
-        from replication_changes
-       where partition_key = ${p.partitionKey}
-       order by id limit 1
-    `;
       const delayed: ReplicationChange[] = oldChanges.map((row) => ({
         id: Number(row.id),
         tableName: row.table_name,
@@ -389,6 +411,104 @@ describe.skipIf(!hasDb)(
       // silently: the reported loss window is measurable from the checkpoint.
       expect(await messageIds(adapterA, p.matchId)).not.toContain(`fo-new-${suffix}`);
     }, 60_000);
+
+    it("re-establishes a verified reverse baseline after failover, supports repeated failover/failback, incremental catch-up, old-epoch rejection and safe pruning", async () => {
+      const p = await seed("reverse", 2);
+      expect((await replicatePartition(p.partitionKey, { force: true })).caughtUp).toBe(
+        true,
+      );
+      await establishReplicationBaseline({
+        partitionKey: p.partitionKey,
+        targetNodeId: nodeBId,
+      });
+
+      // Failover A -> B at epoch 2. The lifecycle must establish a verified
+      // baseline on A from B at epoch 2, not leave A's old checkpoint behind.
+      const fo1 = await failoverUnavailablePartition({
+        partitionKey: p.partitionKey,
+        toNodeId: nodeBId,
+        actor: "operator",
+        reason: "reverse baseline test",
+      });
+      expect(fo1.placement).toEqual({ writerNodeId: nodeBId, ownershipEpoch: 2 });
+      expect(fo1.reverseBaseline).toMatchObject({ ok: true, status: "established" });
+      const checkpointA = await adapterA.sql<
+        { source_epoch: string; last_change_id: string }[]
+      >`
+        select source_epoch::text as source_epoch, last_change_id::text as last_change_id
+          from replication_target_checkpoints
+         where partition_key = ${p.partitionKey} and source_node_id = ${nodeBId}::uuid
+      `;
+      expect(checkpointA[0]?.source_epoch).toBe("2");
+      const baselineA = await adapterA.sql<
+        { verified: boolean; baseline_epoch: string }[]
+      >`
+        select verified, baseline_epoch::text as baseline_epoch
+          from replication_baselines
+         where partition_key = ${p.partitionKey} and source_node_id = ${nodeBId}::uuid
+      `;
+      expect(baselineA[0]).toMatchObject({ verified: true, baseline_epoch: "2" });
+      expect((await replicatePartition(p.partitionKey, { force: true })).caughtUp).toBe(
+        true,
+      );
+
+      // Incremental catch-up at epoch 2 after the reverse baseline.
+      const revWrite = `fo-rev-new-${suffix}`;
+      expect((await appendDirect(adapterB, p, 2, revWrite)).status).toBe("created");
+      const caught = await replicatePartition(p.partitionKey, { force: true });
+      expect(caught.caughtUp).toBe(true);
+      expect(await messageIds(adapterA, p.matchId)).toContain(revWrite);
+
+      // Pruning is safe only after the required target acknowledges the epoch.
+      const pruned = await pruneReplicationLog({ partitionKey: p.partitionKey });
+      expect(
+        pruned.pruned.find((row) => row.partitionKey === p.partitionKey)?.deleted ?? 0,
+      ).toBeGreaterThan(0);
+
+      // Signed failback B -> A at epoch 3; B must get a fresh verified
+      // baseline/checkpoint from A for epoch 3.
+      const fo2 = await failoverUnavailablePartition({
+        partitionKey: p.partitionKey,
+        toNodeId: nodeAId,
+        actor: "operator",
+        reason: "signed failback",
+      });
+      expect(fo2.placement).toEqual({ writerNodeId: nodeAId, ownershipEpoch: 3 });
+      expect(fo2.reverseBaseline).toMatchObject({ ok: true, status: "established" });
+      const checkpointB = await adapterB.sql<{ source_epoch: string }[]>`
+        select source_epoch::text as source_epoch
+          from replication_target_checkpoints
+         where partition_key = ${p.partitionKey} and source_node_id = ${nodeAId}::uuid
+      `;
+      expect(checkpointB[0]?.source_epoch).toBe("3");
+
+      // Old epoch batch to B is rejected after failback.
+      const staleBatch: ReplicationChange[] = [
+        {
+          id: 999_999_999,
+          xid: 999_999_999,
+          tableName: "mutes",
+          op: "D",
+          rowData: null,
+          oldData: { match_id: p.matchId, user_id: p.userA },
+        },
+      ];
+      await expect(
+        applyReplicationChanges(adapterB, staleBatch, {
+          partitionKey: p.partitionKey,
+          sourceNodeId: nodeAId,
+          sourceEpoch: 2,
+        }),
+      ).rejects.toThrow(/replication_stale_epoch/);
+
+      // Repeated failback writer accepts new writes and replicates to B at epoch 3.
+      const failbackWrite = `fo-failback-new-${suffix}`;
+      expect((await appendDirect(adapterA, p, 3, failbackWrite)).status).toBe("created");
+      expect((await replicatePartition(p.partitionKey, { force: true })).caughtUp).toBe(
+        true,
+      );
+      expect(await messageIds(adapterB, p.matchId)).toContain(failbackWrite);
+    }, 120_000);
 
     it("rejects stale recovery points unless data loss is explicitly accepted", async () => {
       const p = await seed("rpo", 1);
@@ -515,7 +635,7 @@ describe.skipIf(!hasDb)(
       const placement = await mesh.getPlacement(p.partitionKey);
       expect(placement?.writerNodeId).toBe(nodeBId);
       expect(placement?.ownershipEpoch).toBe(2);
-      expect(await adapterA.readFenceEpoch(p.partitionKey)).toBe(3);
+      expect(await adapterA.readFenceEpoch(p.partitionKey)).toBe(2);
       expect(await adapterB.readFenceEpoch(p.partitionKey)).toBe(2);
       const placed = fulfilled[0] as PromiseFulfilledResult<
         Awaited<ReturnType<typeof failoverUnavailablePartition>>
@@ -533,15 +653,7 @@ describe.skipIf(!hasDb)(
         targetNodeId: nodeBId,
       });
       const control = getDb();
-      const originalLeaseExpiry = Date.now() + 800;
       const oldToken = `fo-token-partition-${suffix}`;
-      await control
-        .update(databasePlacements)
-        .set({
-          authorityValidUntil: new Date(originalLeaseExpiry),
-          fencingToken: oldToken,
-        })
-        .where(eq(databasePlacements.partitionKey, p.partitionKey));
 
       // Second partition for the no-lease fail-closed check must be seeded while
       // the source node URL is still valid.
@@ -558,6 +670,17 @@ describe.skipIf(!hasDb)(
         .set({ authorityValidUntil: null })
         .where(eq(databasePlacements.partitionKey, p2.partitionKey));
 
+      // Set the bounded lease only after slow fixture setup so the "during
+      // lease" write is deterministic and never races setup duration.
+      const originalLeaseExpiry = Date.now() + 800;
+      await control
+        .update(databasePlacements)
+        .set({
+          authorityValidUntil: new Date(originalLeaseExpiry),
+          fencingToken: oldToken,
+        })
+        .where(eq(databasePlacements.partitionKey, p.partitionKey));
+
       // The promoting controller cannot reach the source database; a separate
       // old application instance still can (via its own direct adapter).
       process.env.CHATMESH_DB_NODE_1_URL =
@@ -571,81 +694,101 @@ describe.skipIf(!hasDb)(
         maxPool: 2,
       });
       try {
-        const started = Date.now();
-        const failoverPromise = failoverUnavailablePartition({
-          partitionKey: p.partitionKey,
-          toNodeId: nodeBId,
-          actor: "promoter",
-          reason: "network partition",
-        });
-        let settledEarly = false;
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        const pending = await Promise.race([
-          failoverPromise.then(() => "settled"),
-          new Promise((resolve) => setTimeout(() => resolve("pending"), 10)),
-        ]);
-        settledEarly = pending === "settled";
-        expect(settledEarly).toBe(false);
+        try {
+          const started = Date.now();
+          const failoverPromise = failoverUnavailablePartition({
+            partitionKey: p.partitionKey,
+            toNodeId: nodeBId,
+            actor: "promoter",
+            reason: "network partition",
+          });
+          let settledEarly = false;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          const pending = await Promise.race([
+            failoverPromise.then(() => "settled"),
+            new Promise((resolve) => setTimeout(() => resolve("pending"), 10)),
+          ]);
+          settledEarly = pending === "settled";
+          expect(settledEarly).toBe(false);
 
-        // While the old lease is still valid the old instance's write can commit
-        // on the partitioned source; the failover must not promote before expiry.
-        const duringLease = await appendDirect(oldInstance, p, 1, `fo-during-${suffix}`, {
-          fencingToken: oldToken,
-          authorityValidUntil: originalLeaseExpiry,
-        });
-        expect(duringLease.status).toBe("created");
+          // While the old lease is still valid the old instance's write can commit
+          // on the partitioned source; the failover must not promote before expiry.
+          const duringLease = await appendDirect(
+            oldInstance,
+            p,
+            1,
+            `fo-during-${suffix}`,
+            {
+              fencingToken: oldToken,
+              authorityValidUntil: originalLeaseExpiry,
+            },
+          );
+          expect(duringLease.status).toBe("created");
 
-        const result = await failoverPromise;
-        const elapsed = Date.now() - started;
-        expect(result.placement.writerNodeId).toBe(nodeBId);
-        expect(result.sourceFenced).toBe(false);
-        expect(result.drained).toBe(false);
-        expect(elapsed).toBeGreaterThanOrEqual(500);
-        // After the bounded lease + skew + grace, the old instance is rejected
-        // by the database authority check even though it still reaches old A.
-        await expect(
-          appendDirect(oldInstance, p, 1, `fo-after-${suffix}`, {
-            fencingToken: oldToken,
-            authorityValidUntil: originalLeaseExpiry,
-          }),
-        ).rejects.toThrow(/authority_expired|epoch|token/i);
-        expect(await messageIds(oldInstance, p.matchId)).toContain(`fo-during-${suffix}`);
-        expect(await messageIds(oldInstance, p.matchId)).not.toContain(
-          `fo-after-${suffix}`,
-        );
-        // A stale old application instance that still reaches the returning old
-        // source presents its old (expired) bounded lease and is rejected. The
-        // placement now names B, so normal app routing cannot write to old A.
-        await expect(
-          appendDirect(oldInstance, p, 1, `fo-return-${suffix}`, {
-            fencingToken: oldToken,
-            authorityValidUntil: originalLeaseExpiry,
-          }),
-        ).rejects.toThrow(/authority_expired|epoch|token/i);
-        expect((await mesh.getPlacement(p.partitionKey))?.writerNodeId).toBe(nodeBId);
-        // Acknowledged write made during the partition is measured as the
-        // potential loss window (old source not drained), never claimed as zero.
-        expect(result.rpoBoundMs).toBeGreaterThanOrEqual(0);
+          const result = await failoverPromise;
+          const elapsed = Date.now() - started;
+          expect(result.placement.writerNodeId).toBe(nodeBId);
+          expect(result.sourceFenced).toBe(false);
+          expect(result.drained).toBe(false);
+          expect(elapsed).toBeGreaterThanOrEqual(500);
+          // After the bounded lease + skew + grace, the old instance is rejected
+          // by the database authority check even though it still reaches old A.
+          await expect(
+            appendDirect(oldInstance, p, 1, `fo-after-${suffix}`, {
+              fencingToken: oldToken,
+              authorityValidUntil: originalLeaseExpiry,
+            }),
+          ).rejects.toThrow(/authority_expired|epoch|token/i);
+          expect(await messageIds(oldInstance, p.matchId)).toContain(
+            `fo-during-${suffix}`,
+          );
+          expect(await messageIds(oldInstance, p.matchId)).not.toContain(
+            `fo-after-${suffix}`,
+          );
+          // A stale old application instance that still reaches the returning old
+          // source presents its old (expired) bounded lease and is rejected. The
+          // placement now names B, so normal app routing cannot write to old A.
+          await expect(
+            appendDirect(oldInstance, p, 1, `fo-return-${suffix}`, {
+              fencingToken: oldToken,
+              authorityValidUntil: originalLeaseExpiry,
+            }),
+          ).rejects.toThrow(/authority_expired|epoch|token/i);
+          expect((await mesh.getPlacement(p.partitionKey))?.writerNodeId).toBe(nodeBId);
+          // Acknowledged write made during the partition is measured as the
+          // potential loss window (old source not drained), never claimed as zero.
+          expect(result.rpoBoundMs).toBeGreaterThanOrEqual(0);
+
+          // Unreachable source without any bounded authority lease: fail closed.
+          await expect(
+            failoverUnavailablePartition({
+              partitionKey: p2.partitionKey,
+              toNodeId: nodeBId,
+              actor: "promoter",
+              reason: "network partition without lease",
+            }),
+          ).rejects.toThrow(/source_authority_unbounded/);
+          const paused = await mesh.getPlacement(p2.partitionKey);
+          expect(paused?.writerNodeId).toBe(nodeAId);
+          expect(paused?.migrationState).toBe("rollback");
+        } finally {
+          // Always restore the node URL so later tests never inherit a broken
+          // environment even when an assertion above fails (B106).
+          process.env.CHATMESH_DB_NODE_1_URL = aUrl;
+          await resetAppMeshForTests();
+          await useContext();
+        }
       } finally {
         await oldInstance.close();
       }
 
-      // Unreachable source without any bounded authority lease: fail closed.
-      await expect(
-        failoverUnavailablePartition({
+      // Clean up the failed failover claim so p2 does not stay paused.
+      await mesh
+        .rollbackTransfer({
           partitionKey: p2.partitionKey,
-          toNodeId: nodeBId,
-          actor: "promoter",
-          reason: "network partition without lease",
-        }),
-      ).rejects.toThrow(/source_authority_unbounded/);
-      const paused = await mesh.getPlacement(p2.partitionKey);
-      expect(paused?.writerNodeId).toBe(nodeAId);
-      expect(paused?.migrationState).toBe("rollback");
-      // Restore env so afterAll cleanup context is normal.
-      process.env.CHATMESH_DB_NODE_1_URL = aUrl;
-      await resetAppMeshForTests();
-      await useContext();
+          actor: "operator",
+        })
+        .catch(() => undefined);
     }, 60_000);
 
     it("B90: expired transaction cannot commit after lease expiry and failover uses the latest renewed expiry", async () => {

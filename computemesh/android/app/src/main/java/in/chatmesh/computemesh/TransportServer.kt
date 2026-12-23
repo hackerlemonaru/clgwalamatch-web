@@ -452,16 +452,23 @@ class TransportServer(
         val existing = store.getTask(taskId)
         if (existing != null && existing.fencingToken == fencingToken) {
             if (existing.status == "completed" && existing.result != null) {
-                try {
-                    send(
-                        "task_result",
-                        JSONObject().put("taskId", taskId).put("fencingToken", fencingToken)
-                            .put("result", JSONObject(existing.result))
-                    )
-                } catch (_: Exception) {
-                    // result remains durable for the next retry/duplicate offer
+                val stored = try { JSONObject(existing.result) } catch (_: Exception) { null }
+                // B102: private/backup results are redacted at rest, so they
+                // cannot be replayed safely. Fall through and re-execute with
+                // the fresh authenticated offer payload instead of sending a
+                // partial/redacted result as if it were complete.
+                if (stored != null && !stored.optBoolean("resultRedacted", false)) {
+                    try {
+                        send(
+                            "task_result",
+                            JSONObject().put("taskId", taskId).put("fencingToken", fencingToken)
+                                .put("result", stored)
+                        )
+                    } catch (_: Exception) {
+                        // result remains durable for the next retry/duplicate offer
+                    }
+                    return
                 }
-                return
             }
             if (existing.status == "offered" || existing.status == "executing") return
         }

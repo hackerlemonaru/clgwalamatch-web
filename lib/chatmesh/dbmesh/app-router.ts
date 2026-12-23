@@ -23,6 +23,12 @@ import { DatabaseMesh, type Placement } from "./mesh";
 import { DatabaseNodeAdapter } from "./adapters";
 import { withWriterContext } from "./context";
 import { withPerf } from "@/lib/chatmesh/observability/perf";
+import {
+  classifySqlError,
+  currentRequestTrace,
+  recordDbNode,
+  recordPlacement,
+} from "@/lib/chatmesh/observability/request-trace";
 
 export type MeshRouteErrorCode =
   "UNAVAILABLE" | "PAUSED" | "NOT_FOUND" | "CONFIG" | "AUTH_REVOKED" | "SAFETY_BLOCKED";
@@ -1050,18 +1056,38 @@ export async function withConversationRead<T>(
       allowBlocked: options.allowBlocked,
     });
   }
-  const placement = await withPerf("placement_lookup", () =>
-    ensureConversationProvisioned(matchId),
-  );
+  const trace = currentRequestTrace();
+  const placementStarted = performance.now();
+  let placement: Placement;
+  try {
+    placement = await withPerf("placement_lookup", () =>
+      ensureConversationProvisioned(matchId),
+    );
+    recordPlacement(trace, performance.now() - placementStarted, placement.writerNodeId);
+  } catch (error) {
+    recordPlacement(trace, performance.now() - placementStarted, null);
+    if (trace && !trace.sqlErrorClass) {
+      trace.sqlErrorClass = classifySqlError(error).className;
+    }
+    throw error;
+  }
   assertSteady(placement);
   const ctx = await withPerf("placement_context", () => getAppMeshContext());
   const adapter = ctx.adapters.get(placement.writerNodeId);
   if (!adapter) throw new MeshRouteError("UNAVAILABLE", "Writer node is not configured");
+  recordDbNode(trace, placement.writerNodeId);
   try {
     return await withPerf("sql_read", () =>
       withWriterContext(writerContextFor(placement), () => fn(adapter.db, placement)),
     );
   } catch (error) {
+    if (trace && !trace.sqlErrorClass) {
+      const classified = classifySqlError(error);
+      trace.sqlErrorClass = classified.className;
+      if (classified.lockWaitMs !== null) {
+        trace.lockWaitMs = (trace.lockWaitMs ?? 0) + classified.lockWaitMs;
+      }
+    }
     if (error instanceof MeshRouteError) throw error;
     throw new MeshRouteError(
       "UNAVAILABLE",

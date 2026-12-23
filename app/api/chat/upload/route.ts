@@ -16,6 +16,7 @@ import {
   storageConfigured,
 } from "@/lib/storage/r2";
 import { AUDIO_MIME, IMAGE_MIME, sniffAudio, sniffImage } from "@/lib/storage/sniff";
+import { offloadImageResize } from "@/lib/chatmesh/computemesh/offload";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -329,9 +330,34 @@ export async function POST(request: Request) {
     );
   }
 
-  const key = `chat/${userId}/${crypto.randomUUID()}.${image}`;
+  // B100: optional ComputeMesh image resize. Disabled by default; only used
+  // when the local daemon is explicitly enabled and the phone is admitted.
+  // Any failure falls back to the original bytes (cloud-only path).
+  let payloadBytes: Uint8Array = bytes;
+  let payloadMime: string = IMAGE_MIME[image];
+  let extension = image;
+  if (image === "jpg") {
+    const offloaded = await offloadImageResize(Buffer.from(bytes), {
+      maxDimension: 1280,
+      quality: 82,
+    });
+    if (offloaded.used) {
+      payloadBytes = new Uint8Array(offloaded.value.bytes);
+      payloadMime = "image/jpeg";
+      extension = "jpg";
+      logger.info("chat_image_offloaded", {
+        requestId,
+        inputBytes: bytes.length,
+        outputBytes: payloadBytes.length,
+        taskId: offloaded.taskId,
+        waitMs: offloaded.totalMs,
+      });
+    }
+  }
+
+  const key = `chat/${userId}/${crypto.randomUUID()}.${extension}`;
   try {
-    await putObject({ key, body: bytes, contentType: IMAGE_MIME[image] });
+    await putObject({ key, body: payloadBytes, contentType: payloadMime });
   } catch (uploadError) {
     logger.error("chat_image_upload_failed", {
       requestId,
@@ -345,8 +371,8 @@ export async function POST(request: Request) {
     userId,
     objectKey: key,
     kind: "image",
-    expectedMime: IMAGE_MIME[image],
-    expectedSize: file.size,
+    expectedMime: payloadMime,
+    expectedSize: payloadBytes.length,
     status: "complete",
     expiresAt: new Date(Date.now() + INTENT_TTL_MS),
     completedAt: new Date(),
@@ -354,6 +380,6 @@ export async function POST(request: Request) {
 
   return NextResponse.json({
     ok: true,
-    data: { key, url: mediaUrl(key), mime: IMAGE_MIME[image] },
+    data: { key, url: mediaUrl(key), mime: payloadMime },
   });
 }

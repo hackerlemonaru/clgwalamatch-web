@@ -3,6 +3,10 @@ import postgres from "postgres";
 import { markDbAttempt } from "./health";
 import { recordDbQuery } from "./metrics";
 import { poolSettings } from "./pool-config";
+import {
+  instrumentPostgresClient,
+  traceQueryDispatched,
+} from "@/lib/chatmesh/observability/request-trace";
 import * as schema from "./schema";
 
 /**
@@ -26,43 +30,46 @@ function createDb() {
   }
 
   const pool = poolSettings();
-  const sql = postgres(url, {
-    // Small pool (default 5, env-tunable): serverless fan-out multiplies
-    // connections, and a ₹0 managed plan does not want ten sockets per
-    // instance. Statement and idle-in-transaction timeouts bound stuck work.
-    max: pool.max,
-    /**
-     * Keep sockets warm. A Neon pooler handshake from India to ap-southeast-1
-     * measured 1.5s here, versus 150ms for a warm query — so an idle socket is
-     * far cheaper than a fresh one. 4 minutes sits just under Neon's own idle
-     * cutoff, so we never hand back a connection the pooler already dropped.
-     */
-    idle_timeout: pool.idleTimeoutSeconds,
-    connect_timeout: pool.connectTimeoutSeconds,
-    max_lifetime: pool.maxLifetimeSeconds,
-    connection: {
-      statement_timeout: pool.statementTimeoutMs,
-      idle_in_transaction_session_timeout: pool.idleInTransactionTimeoutMs,
-    },
-    /**
-     * Skip the type-introspection round trip postgres.js fires on every new
-     * connection (110ms each from here). Safe because no query returns a bare
-     * `text[]` — every list column is jsonb and every aggregate is `json_agg`,
-     * which is parsed regardless of this flag.
-     */
-    fetch_types: false,
-    // Neon/Supabase/pg all work over this single client.
-    prepare: false,
-    /**
-     * Record real query attempts for readiness checks. Readiness reads this
-     * marker instead of issuing its own `SELECT 1`, so a health checker never
-     * wakes a scale-to-zero database by itself.
-     */
-    debug: () => {
-      markDbAttempt();
-      recordDbQuery();
-    },
-  });
+  const sql = instrumentPostgresClient(
+    postgres(url, {
+      // Small pool (default 5, env-tunable): serverless fan-out multiplies
+      // connections, and a ₹0 managed plan does not want ten sockets per
+      // instance. Statement and idle-in-transaction timeouts bound stuck work.
+      max: pool.max,
+      /**
+       * Keep sockets warm. A Neon pooler handshake from India to ap-southeast-1
+       * measured 1.5s here, versus 150ms for a warm query — so an idle socket is
+       * far cheaper than a fresh one. 4 minutes sits just under Neon's own idle
+       * cutoff, so we never hand back a connection the pooler already dropped.
+       */
+      idle_timeout: pool.idleTimeoutSeconds,
+      connect_timeout: pool.connectTimeoutSeconds,
+      max_lifetime: pool.maxLifetimeSeconds,
+      connection: {
+        statement_timeout: pool.statementTimeoutMs,
+        idle_in_transaction_session_timeout: pool.idleInTransactionTimeoutMs,
+      },
+      /**
+       * Skip the type-introspection round trip postgres.js fires on every new
+       * connection (110ms each from here). Safe because no query returns a bare
+       * `text[]` — every list column is jsonb and every aggregate is `json_agg`,
+       * which is parsed regardless of this flag.
+       */
+      fetch_types: false,
+      // Neon/Supabase/pg all work over this single client.
+      prepare: false,
+      /**
+       * Record real query attempts for readiness checks. Readiness reads this
+       * marker instead of issuing its own `SELECT 1`, so a health checker never
+       * wakes a scale-to-zero database by itself.
+       */
+      debug: (_connectionId, queryText) => {
+        markDbAttempt();
+        recordDbQuery();
+        if (typeof queryText === "string") traceQueryDispatched(queryText);
+      },
+    }),
+  );
 
   globalForDb.__cwmSql = sql;
   return drizzle(sql, { schema, casing: "snake_case" });

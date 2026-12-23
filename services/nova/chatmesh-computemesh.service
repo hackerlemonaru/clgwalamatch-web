@@ -1,6 +1,5 @@
 [Unit]
 Description=ChatMesh ComputeMesh NOVA companion daemon
-Documentation=file:///opt/chatmesh/computemesh/README.md
 After=network-online.target
 Wants=network-online.target
 
@@ -8,8 +7,9 @@ Wants=network-online.target
 Type=simple
 User=chatmesh
 Group=chatmesh
-WorkingDirectory=/opt/chatmesh
+WorkingDirectory=/opt/chatmesh/computemesh
 EnvironmentFile=/etc/chatmesh/computemesh.env
+# Node.js must support node:sqlite (DatabaseSync); installer verifies this first.
 ExecStart=/usr/bin/node /opt/chatmesh/computemesh/chatmesh-computemesh.mjs
 Restart=on-failure
 RestartSec=3
@@ -30,7 +30,9 @@ RestrictSUIDSGID=true
 LockPersonality=true
 CapabilityBoundingSet=
 StateDirectory=chatmesh/computemesh
+StateDirectoryMode=0750
 RuntimeDirectory=chatmesh
+RuntimeDirectoryMode=0750
 
 [Install]
 WantedBy=multi-user.target

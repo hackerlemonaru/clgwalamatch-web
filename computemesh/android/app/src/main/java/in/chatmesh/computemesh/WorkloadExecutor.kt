@@ -23,6 +23,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.time.Instant
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.GZIPInputStream
@@ -320,8 +321,27 @@ class WorkloadExecutor(
         val digest = sha256Hex(bytes)
         val target = File(recoveryDir, "$digest.cwm.enc")
         if (target.exists() && target.length() == bytes.size.toLong()) {
-            return JSONObject().put("ok", true).put("artifactId", digest).put("sha256", digest)
-                .put("bytes", bytes.size).put("storageBytes", recoveryBytes()).put("reused", true)
+            // B102: verify the existing recovery artifact before reuse.
+            val existingDigest = try {
+                val md = MessageDigest.getInstance("SHA-256")
+                target.inputStream().use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        md.update(buffer, 0, read)
+                    }
+                }
+                md.digest().joinToString("") { "%02x".format(it) }
+            } catch (_: Exception) {
+                null
+            }
+            if (existingDigest == digest) {
+                return JSONObject().put("ok", true).put("artifactId", digest).put("sha256", digest)
+                    .put("bytes", bytes.size).put("storageBytes", recoveryBytes()).put("reused", true)
+                    .put("integrityVerified", true)
+            }
+            target.delete()
         }
         if (bytes.size > recoveryQuotaBytes) throw WorkloadFailure("storage_quota_exceeded")
         synchronized(this) {
@@ -354,35 +374,87 @@ class WorkloadExecutor(
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw WorkloadFailure("invalid_image")
-        val maxDim = payload.optInt("maxDimension", 512).coerceIn(64, 1024)
-        var sample = 1
-        while (bounds.outWidth / (sample * 2) >= maxDim && bounds.outHeight / (sample * 2) >= maxDim) sample *= 2
-        checkLive(taskId, token, deadlineAt)
-        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
-            ?: throw WorkloadFailure("invalid_image")
-        val scale = min(1.0, maxDim.toDouble() / max(decoded.width, decoded.height))
-        val width = max(1, (decoded.width * scale).roundToInt())
-        val height = max(1, (decoded.height * scale).roundToInt())
-        val scaled = if (width == decoded.width && height == decoded.height) decoded else Bitmap.createScaledBitmap(decoded, width, height, true)
-        checkLive(taskId, token, deadlineAt)
-        val out = ByteArrayOutputStream()
-        val quality = payload.optInt("quality", 80).coerceIn(40, 95)
-        if (!scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
-            if (scaled !== decoded) scaled.recycle()
-            decoded.recycle()
-            throw WorkloadFailure("image_encode_failed")
+
+        // B104: reject decompression bombs and oversized dimensions BEFORE
+        // allocating any decoded bitmap.
+        val maxInputDimension = 12_000
+        val maxInputPixels = payload.optLong("maxInputPixels", 12_000_000L).coerceIn(100_000L, 24_000_000L)
+        val inputPixels = bounds.outWidth.toLong() * bounds.outHeight.toLong()
+        if (bounds.outWidth > maxInputDimension || bounds.outHeight > maxInputDimension || inputPixels > maxInputPixels) {
+            throw WorkloadFailure("image_decompression_bomb")
         }
-        if (scaled !== decoded) scaled.recycle()
-        decoded.recycle()
-        val processed = out.toByteArray()
-        if (processed.size > 1024 * 1024) throw WorkloadFailure("processed_image_too_large")
-        return JSONObject()
-            .put("ok", true)
-            .put("dataBase64", Base64.getEncoder().encodeToString(processed))
-            .put("sha256", sha256Hex(processed))
-            .put("width", width)
-            .put("height", height)
-            .put("bytes", processed.size)
+        val maxDim = payload.optInt("maxDimension", 512).coerceIn(64, 1024)
+        val maxDecodedPixels = payload.optLong("maxDecodedPixels", 6_000_000L).coerceIn(100_000L, 12_000_000L)
+        val runtimeCap = (Runtime.getRuntime().maxMemory() / 4).coerceAtLeast(4L * 1024L * 1024L)
+        val defaultDecodedBytes = runtimeCap.coerceIn(4L * 1024L * 1024L, 64L * 1024L * 1024L)
+        val maxDecodedBytes = payload.optLong("maxDecodedBytes", defaultDecodedBytes).coerceIn(1L * 1024L * 1024L, 96L * 1024L * 1024L)
+
+        var sample = 1
+        fun projectedPixels(s: Int): Long =
+            (bounds.outWidth.toLong() / s.coerceAtLeast(1)) * (bounds.outHeight.toLong() / s.coerceAtLeast(1))
+        while (sample < 64 &&
+            (projectedPixels(sample * 2) > maxDecodedPixels || projectedPixels(sample * 2) * 4L > maxDecodedBytes)
+        ) {
+            sample *= 2
+        }
+        checkLive(taskId, token, deadlineAt)
+        var decoded: Bitmap? = null
+        var scaled: Bitmap? = null
+        try {
+            decoded = try {
+                BitmapFactory.decodeByteArray(
+                    bytes,
+                    0,
+                    bytes.size,
+                    BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                        inMutable = false
+                    }
+                )
+            } catch (_: OutOfMemoryError) {
+                throw WorkloadFailure("image_memory_limit")
+            } ?: throw WorkloadFailure("invalid_image")
+            if (decoded.width <= 0 || decoded.height <= 0) throw WorkloadFailure("invalid_image")
+            val decodedPixels = decoded.width.toLong() * decoded.height.toLong()
+            if (decodedPixels > maxDecodedPixels || decodedPixels * 4L > maxDecodedBytes) {
+                throw WorkloadFailure("image_decoded_limit_exceeded")
+            }
+            val scale = min(1.0, maxDim.toDouble() / max(decoded.width, decoded.height))
+            val width = max(1, (decoded.width * scale).roundToInt())
+            val height = max(1, (decoded.height * scale).roundToInt())
+            checkLive(taskId, token, deadlineAt)
+            scaled = if (width == decoded.width && height == decoded.height) decoded
+                else Bitmap.createScaledBitmap(decoded, width, height, true)
+            checkLive(taskId, token, deadlineAt)
+            val quality = payload.optInt("quality", 80).coerceIn(40, 95)
+            val processed = ByteArrayOutputStream().use { out ->
+                if (!scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
+                    throw WorkloadFailure("image_encode_failed")
+                }
+                out.toByteArray()
+            }
+            if (processed.size > 1024 * 1024) throw WorkloadFailure("processed_image_too_large")
+            return JSONObject()
+                .put("ok", true)
+                .put("dataBase64", Base64.getEncoder().encodeToString(processed))
+                .put("sha256", sha256Hex(processed))
+                .put("width", width)
+                .put("height", height)
+                .put("bytes", processed.size)
+                .put("inputPixels", inputPixels)
+                .put("sampleSize", sample)
+        } catch (_: OutOfMemoryError) {
+            throw WorkloadFailure("image_memory_limit")
+        } finally {
+            // Guaranteed cleanup after success, error or cancellation.
+            if (scaled != null && scaled !== decoded) {
+                try { scaled.recycle() } catch (_: Exception) { /* already recycled */ }
+            }
+            if (decoded != null) {
+                try { decoded.recycle() } catch (_: Exception) { /* already recycled */ }
+            }
+        }
     }
 
     private fun providerHealth(payload: JSONObject): JSONObject {
@@ -421,42 +493,122 @@ class WorkloadExecutor(
     private fun quotaMath(payload: JSONObject): JSONObject {
         val rows = payload.optJSONArray("rows") ?: JSONArray()
         if (rows.length() > 100) throw WorkloadFailure("too_many_rows")
+        val now = payload.optLong("now", System.currentTimeMillis())
+        val staleAfterMs = payload.optLong("staleAfterMs", 30L * 60L * 1000L)
+            .coerceIn(1_000L, 86_400_000L)
+        // Matches lib/chatmesh/quota/engine.ts authoritative admission thresholds.
+        val declineRatio = 0.75
+        val drainRatio = 0.80
+        val stopRatio = 0.90
+        val warnRatio = 0.60
         val out = JSONArray()
+
+        fun strictNumber(row: JSONObject, key: String): Double? {
+            if (!row.has(key) || row.isNull(key)) return null
+            val value = (row.opt(key) as? Number)?.toDouble() ?: return null
+            return if (value.isFinite()) value else null
+        }
+
+        fun measuredAtMs(row: JSONObject): Long? {
+            if (!row.has("measuredAt") || row.isNull("measuredAt")) return null
+            val raw = row.opt("measuredAt")
+            return when (raw) {
+                is Number -> if (raw.toDouble().isFinite()) raw.toLong() else null
+                is String -> {
+                    raw.toLongOrNull() ?: try {
+                        Instant.parse(raw).toEpochMilli()
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                else -> null
+            }
+        }
+
+        fun unknownRow(dimension: String, reason: String, limit: Double? = null): JSONObject {
+            val obj = JSONObject()
+                .put("dimension", dimension)
+                .put("used", JSONObject.NULL)
+                .put("reserved", JSONObject.NULL)
+                .put("usableRemaining", JSONObject.NULL)
+                .put("usageRatio", JSONObject.NULL)
+                .put("unknown", true)
+                .put("level", "unknown")
+                .put("reason", reason)
+            if (limit != null) obj.put("limit", limit)
+            return obj
+        }
+
         for (i in 0 until rows.length()) {
             val row = rows.optJSONObject(i) ?: continue
             val dimension = row.optString("dimension", "unknown").take(64)
-            val limit = row.optDouble("limit", Double.NaN)
-            if (!limit.isFinite() || limit <= 0) {
-                out.put(JSONObject().put("dimension", dimension).put("unknown", true).put("level", "unknown"))
+            val limit = strictNumber(row, "limit")
+            if (limit == null || limit <= 0.0) {
+                out.put(unknownRow(dimension, "invalid_limit"))
                 continue
             }
-            val reserved = row.optDouble("reserved", 0.0).let { if (it.isFinite() && it >= 0) it else 0.0 }
-            if (!row.has("used") || row.isNull("used")) {
-                out.put(
-                    JSONObject().put("dimension", dimension).put("limit", limit).put("used", JSONObject.NULL)
-                        .put("reserved", reserved).put("usableRemaining", JSONObject.NULL)
-                        .put("usageRatio", JSONObject.NULL).put("unknown", true).put("level", "unknown")
-                )
+            if (row.optBoolean("unknown", false) || row.optString("source", "") == "unknown") {
+                out.put(unknownRow(dimension, "source_unknown", limit))
                 continue
             }
-            val used = row.optDouble("used", Double.NaN).let { if (it.isFinite() && it >= 0) it else 0.0 }
+            val measured = measuredAtMs(row)
+            if (measured == null) {
+                out.put(unknownRow(dimension, "measured_at_missing", limit))
+                continue
+            }
+            if (measured > now + 300_000L) {
+                out.put(unknownRow(dimension, "measured_at_in_future", limit))
+                continue
+            }
+            if (now - measured > staleAfterMs) {
+                out.put(unknownRow(dimension, "usage_stale", limit))
+                continue
+            }
+            // Missing, non-numeric, non-finite or negative usage stays unknown;
+            // it is never normalized to zero.
+            val used = strictNumber(row, "used")
+            if (used == null || used < 0.0) {
+                out.put(unknownRow(dimension, "invalid_usage", limit))
+                continue
+            }
+            val reserved = if (!row.has("reserved") || row.isNull("reserved")) 0.0
+                else strictNumber(row, "reserved")
+            if (reserved == null || reserved < 0.0) {
+                out.put(unknownRow(dimension, "invalid_reserved", limit))
+                continue
+            }
             val committed = used + reserved
             val ratio = committed / limit
+            if (!ratio.isFinite()) {
+                out.put(unknownRow(dimension, "non_finite_ratio", limit))
+                continue
+            }
             val remaining = max(0.0, limit - committed)
             val level = when {
-                ratio >= 1.0 -> "stop"
-                ratio >= 0.95 -> "drain"
-                ratio >= 0.80 -> "decline"
-                ratio >= 0.60 -> "warn"
+                ratio >= stopRatio -> "stop"
+                ratio >= drainRatio -> "drain"
+                ratio >= declineRatio -> "decline"
+                ratio >= warnRatio -> "warn"
                 else -> "allow"
             }
             out.put(
                 JSONObject().put("dimension", dimension).put("limit", limit).put("used", used)
                     .put("reserved", reserved).put("usableRemaining", Math.round(remaining * 100.0) / 100.0)
-                    .put("usageRatio", Math.round(ratio * 10000.0) / 10000.0).put("unknown", false).put("level", level)
+                    .put("usageRatio", Math.round(ratio * 10000.0) / 10000.0)
+                    .put("unknown", false).put("level", level).put("measuredAt", measured)
             )
         }
-        return JSONObject().put("ok", true).put("rows", out).put("count", out.length())
+        return JSONObject()
+            .put("ok", true)
+            .put("rows", out)
+            .put("count", out.length())
+            .put("policy", JSONObject()
+                .put("warn", warnRatio)
+                .put("preferOther", 0.70)
+                .put("decline", declineRatio)
+                .put("drain", drainRatio)
+                .put("stop", stopRatio)
+                .put("staleAfterMs", staleAfterMs))
     }
 
     private class WorkloadFailure(message: String) : RuntimeException(message)

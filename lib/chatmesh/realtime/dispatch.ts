@@ -507,6 +507,7 @@ async function dispatchOutboxInternal(
           !row.conversationId ||
           ownedPartitions.has(DatabaseMesh.partitionForConversation(row.conversationId))
       : undefined,
+    ownedPartitions ? [...ownedPartitions] : undefined,
   );
   if (rows.length === 0) {
     return {

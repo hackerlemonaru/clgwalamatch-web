@@ -1256,9 +1256,12 @@ export async function claimOutboxBatch(
   limit = 50,
   dbOverride?: Database,
   filter?: (row: typeof outboxEvents.$inferSelect) => boolean,
+  /** Mesh mode: only rows whose conversation partition is owned by this node. */
+  partitionKeys?: string[],
 ): Promise<(typeof outboxEvents.$inferSelect)[]> {
   const db = dbOverride ?? getDb();
   const now = new Date();
+  if (filter && partitionKeys && partitionKeys.length === 0) return [];
   return db.transaction(async (tx) => {
     if (!filter) {
       // Set-based claim: one statement selects with SKIP LOCKED and leases the
@@ -1311,6 +1314,15 @@ export async function claimOutboxBatch(
       }));
     }
 
+    // Partition ownership must be filtered before LIMIT. Otherwise rows for
+    // other partitions (or orphaned old rows that this node does not own) fill
+    // the batch and the JS filter drops them, starving every owned conversation.
+    const partitionCondition = partitionKeys
+      ? sql`(${outboxEvents.conversationId} is null or ('conv-' || left(encode(sha256(convert_to(${outboxEvents.conversationId}::text, 'UTF8')), 'hex'), 2)) in (${sql.join(
+          partitionKeys.map((key) => sql`${key}`),
+          sql`, `,
+        )}))`
+      : undefined;
     const rows = await tx
       .select()
       .from(outboxEvents)
@@ -1320,6 +1332,7 @@ export async function claimOutboxBatch(
           lte(outboxEvents.availableAt, now),
           // Reclaim rows whose worker died or stalled past the 60s lease.
           or(eq(outboxEvents.status, "pending"), lte(outboxEvents.leaseUntil, now)),
+          partitionCondition,
         ),
       )
       .orderBy(asc(outboxEvents.createdAt))

@@ -125,7 +125,7 @@ async function main() {
       .find((item) => item.startsWith("--status-file="))
       ?.slice("--status-file=".length) ??
     process.env.COMPUTEMESH_STATUS_FILE ??
-    "/run/chatmesh/computemesh.json";
+    "/run/chatmesh-computemesh/computemesh.json";
   const admission = admissionFromStatusFile(statusPath);
   const db = getDb();
   let [current] = await db

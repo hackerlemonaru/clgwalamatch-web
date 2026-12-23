@@ -8,9 +8,10 @@ Type=simple
 User=chatmesh
 Group=chatmesh
 WorkingDirectory=/opt/chatmesh/computemesh
-EnvironmentFile=/etc/chatmesh/computemesh.env
-# Node.js must support node:sqlite (DatabaseSync); installer verifies this first.
-ExecStart=/usr/bin/node /opt/chatmesh/computemesh/chatmesh-computemesh.mjs
+EnvironmentFile=/etc/chatmesh-computemesh/computemesh.env
+# Private Node.js runtime (supports node:sqlite) installed for this service only;
+# existing NOVA Node 20 services are not modified.
+ExecStart=/opt/chatmesh/computemesh/runtime/bin/node /opt/chatmesh/computemesh/chatmesh-computemesh.mjs
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15
@@ -25,13 +26,13 @@ ProtectSystem=strict
 ProtectHome=true
 ProtectKernelTunables=true
 ProtectControlGroups=true
-ReadWritePaths=/var/lib/chatmesh/computemesh /run/chatmesh
+ReadWritePaths=/var/lib/chatmesh/computemesh /run/chatmesh-computemesh
 RestrictSUIDSGID=true
 LockPersonality=true
 CapabilityBoundingSet=
 StateDirectory=chatmesh/computemesh
 StateDirectoryMode=0750
-RuntimeDirectory=chatmesh
+RuntimeDirectory=chatmesh-computemesh
 RuntimeDirectoryMode=0750
 
 [Install]

@@ -16,20 +16,48 @@ if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
 fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-NODE_BIN="${NODE_BIN:-/usr/bin/node}"
-if [[ ! -x "$NODE_BIN" ]]; then
-  echo "computemesh install: Node.js runtime not found at $NODE_BIN" >&2
-  exit 1
+NODE_VERSION_REQUIRED="${COMPUTEMESH_NODE_VERSION:-24.19.0}"
+RUNTIME_DIR=/opt/chatmesh/computemesh/runtime
+RUNTIME_NODE="$RUNTIME_DIR/bin/node"
+NODE_BIN="${NODE_BIN:-$RUNTIME_NODE}"
+
+sqlite_supported() {
+  local candidate="$1"
+  [[ -x "$candidate" ]] || return 1
+  "$candidate" -e 'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(":memory:"); db.exec("create table t(x)"); db.prepare("insert into t values (?)").run(1); db.close();' >/dev/null 2>&1
+}
+
+if [[ "$NODE_BIN" == "$RUNTIME_NODE" ]] && ! sqlite_supported "$NODE_BIN"; then
+  # NOVA's system Node may be older than node:sqlite. Provision a private
+  # runtime only for this companion service; do not modify system Node or
+  # existing ChatMesh services.
+  ARCH="$(uname -m)"
+  case "$ARCH" in
+    x86_64|amd64) NODE_ARCH=x64 ;;
+    aarch64|arm64) NODE_ARCH=arm64 ;;
+    *) echo "computemesh install: unsupported architecture $ARCH" >&2; exit 1 ;;
+  esac
+  TARBALL="node-v${NODE_VERSION_REQUIRED}-linux-${NODE_ARCH}.tar.gz"
+  TMP_DIR="$(mktemp -d /var/tmp/cwm-node.XXXXXX)"
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  echo "computemesh install: provisioning private Node.js $NODE_VERSION_REQUIRED runtime in $RUNTIME_DIR"
+  curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION_REQUIRED}/SHASUMS256.txt" -o "$TMP_DIR/SHASUMS256.txt"
+  curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION_REQUIRED}/${TARBALL}" -o "$TMP_DIR/${TARBALL}"
+  (cd "$TMP_DIR" && grep " ${TARBALL}$" SHASUMS256.txt | sha256sum -c -)
+  tar -xzf "$TMP_DIR/${TARBALL}" -C "$TMP_DIR"
+  install -d -o root -g chatmesh -m 0750 "$RUNTIME_DIR/bin"
+  install -o root -g chatmesh -m 0755 "$TMP_DIR/node-v${NODE_VERSION_REQUIRED}-linux-${NODE_ARCH}/bin/node" "$RUNTIME_NODE"
+  install -o root -g chatmesh -m 0640 "$TMP_DIR/node-v${NODE_VERSION_REQUIRED}-linux-${NODE_ARCH}/LICENSE" "$RUNTIME_DIR/LICENSE" 2>/dev/null || true
+  rm -rf "$TMP_DIR"
+  trap - EXIT
 fi
 
-# Node.js compatibility: daemon requires node:sqlite (DatabaseSync), available
-# in Node.js >= 22.5 (or 22.5+/23+). Fail early instead of crash-looping.
-if ! "$NODE_BIN" -e 'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(":memory:"); db.exec("create table t(x)"); db.prepare("insert into t values (?)").run(1); db.close();' >/dev/null 2>&1; then
-  echo "computemesh install: $NODE_BIN lacks node:sqlite DatabaseSync support; install Node.js >= 22.5 (recommended 24 LTS) and re-run" >&2
+if ! sqlite_supported "$NODE_BIN"; then
+  echo "computemesh install: $NODE_BIN lacks node:sqlite DatabaseSync support; set COMPUTEMESH_NODE_VERSION or NODE_BIN to Node.js >= 22.5 (recommended 24 LTS) and re-run" >&2
   exit 1
 fi
 NODE_VERSION="$("$NODE_BIN" -p 'process.versions.node')"
-echo "computemesh install: Node.js $NODE_VERSION supports node:sqlite"
+echo "computemesh install: Node.js $NODE_VERSION at $NODE_BIN supports node:sqlite"
 
 if ! getent group chatmesh >/dev/null; then
   echo "computemesh install: group chatmesh missing (expected existing ChatMesh install)" >&2
@@ -54,26 +82,27 @@ install -o root -g chatmesh -m 0640 \
   /opt/chatmesh/computemesh/
 
 install -d -o chatmesh -g chatmesh -m 0750 /var/lib/chatmesh/computemesh
-install -d -o chatmesh -g chatmesh -m 0750 /run/chatmesh
-
-install -d -o root -g chatmesh -m 0750 /etc/chatmesh
-if [[ ! -f /etc/chatmesh/computemesh.env ]]; then
-  install -o root -g chatmesh -m 0640 "$REPO_ROOT/services/nova/computemesh.env.example" /etc/chatmesh/computemesh.env
-  echo "computemesh install: created /etc/chatmesh/computemesh.env (review phone host and limits)"
+# Dedicated runtime and config directories: never alter existing
+# /etc/chatmesh (0700 root), /run/chatmesh or their services.
+install -d -o chatmesh -g chatmesh -m 0750 /run/chatmesh-computemesh
+install -d -o root -g chatmesh -m 0750 /etc/chatmesh-computemesh
+if [[ ! -f /etc/chatmesh-computemesh/computemesh.env ]]; then
+  install -o root -g chatmesh -m 0640 "$REPO_ROOT/services/nova/computemesh.env.example" /etc/chatmesh-computemesh/computemesh.env
+  echo "computemesh install: created /etc/chatmesh-computemesh/computemesh.env (review phone host and limits)"
 else
-  chown root:chatmesh /etc/chatmesh/computemesh.env
-  chmod 0640 /etc/chatmesh/computemesh.env
+  chown root:chatmesh /etc/chatmesh-computemesh/computemesh.env
+  chmod 0640 /etc/chatmesh-computemesh/computemesh.env
 fi
 
-if [[ -f /etc/chatmesh/computemesh.token ]]; then
-  chown chatmesh:chatmesh /etc/chatmesh/computemesh.token
-  chmod 0600 /etc/chatmesh/computemesh.token
+if [[ -f /etc/chatmesh-computemesh/computemesh.token ]]; then
+  chown chatmesh:chatmesh /etc/chatmesh-computemesh/computemesh.token
+  chmod 0600 /etc/chatmesh-computemesh/computemesh.token
   TOKEN_READY=1
 else
   TOKEN_READY=0
-  echo "computemesh install: /etc/chatmesh/computemesh.token is missing" >&2
+  echo "computemesh install: /etc/chatmesh-computemesh/computemesh.token is missing" >&2
   echo "computemesh install: open the app, copy Show pairing token, then:" >&2
-  echo "  install -o chatmesh -g chatmesh -m 0600 /dev/stdin /etc/chatmesh/computemesh.token" >&2
+  echo "  install -o chatmesh -g chatmesh -m 0600 /dev/stdin /etc/chatmesh-computemesh/computemesh.token" >&2
 fi
 
 # Ensure existing pool/systemd state is not stranded; touch only this service.

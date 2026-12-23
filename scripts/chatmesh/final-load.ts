@@ -71,6 +71,10 @@ type Op = {
   diagnostic?: {
     requestId: string | null;
     vercelId: string | null;
+    vercelError: string | null;
+    contentType: string | null;
+    bodyBytes: number;
+    bodySnippet: string | null;
     code: string | null;
     at: string;
   };
@@ -263,6 +267,10 @@ async function timed(
       op.diagnostic = {
         requestId: r.headers.get("x-request-id"),
         vercelId: r.headers.get("x-vercel-id"),
+        vercelError: r.headers.get("x-vercel-error"),
+        contentType: r.headers.get("content-type"),
+        bodyBytes: text.length,
+        bodySnippet: r.status >= 500 ? text.replace(/\s+/g, " ").slice(0, 240) : null,
         code: bodyObj && typeof bodyObj.code === "string" ? bodyObj.code : null,
         at: new Date().toISOString(),
       };

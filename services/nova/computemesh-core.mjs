@@ -572,12 +572,19 @@ export class ComputeMeshScheduler {
   }
 
   timingSummary() {
-    const collect = (field, status) => {
+    // Computed strictly from the bounded in-memory timing map. Never query
+    // the task store here: this runs on every status write/health request and
+    // synchronous per-task SQLite reads would stall the event loop.
+    const completed = [];
+    for (const entry of this.timings.values()) {
+      if (entry.resultAt !== null && entry.resultAt !== undefined && entry.createdAt !== null) {
+        completed.push(entry);
+      }
+    }
+    const collect = (derive) => {
       const values = [];
-      for (const [taskId] of this.timings) {
-        const task = this.store.get(taskId);
-        if (!task || task.status !== status) continue;
-        const value = this.timingFor(task)[field];
+      for (const entry of completed) {
+        const value = derive(entry);
         if (typeof value === "number" && Number.isFinite(value)) values.push(value);
       }
       if (values.length === 0) return null;
@@ -593,11 +600,21 @@ export class ComputeMeshScheduler {
     };
     return {
       tracked: this.timings.size,
-      queueDelayMs: collect("queueDelayMs", "completed"),
-      offerToAcceptMs: collect("offerToAcceptMs", "completed"),
-      acceptToResultMs: collect("acceptToResultMs", "completed"),
-      offerToResultMs: collect("offerToResultMs", "completed"),
-      totalMs: collect("totalMs", "completed"),
+      queueDelayMs: collect((e) =>
+        e.offeredAt !== null && e.offeredAt !== undefined ? e.offeredAt - e.createdAt : null,
+      ),
+      offerToAcceptMs: collect((e) =>
+        e.acceptedAt !== null && e.acceptedAt !== undefined && e.offeredAt !== null && e.offeredAt !== undefined
+          ? e.acceptedAt - e.offeredAt
+          : null,
+      ),
+      acceptToResultMs: collect((e) =>
+        e.acceptedAt !== null && e.acceptedAt !== undefined ? e.resultAt - e.acceptedAt : null,
+      ),
+      offerToResultMs: collect((e) =>
+        e.offeredAt !== null && e.offeredAt !== undefined ? e.resultAt - e.offeredAt : null,
+      ),
+      totalMs: collect((e) => e.resultAt - e.createdAt),
     };
   }
 

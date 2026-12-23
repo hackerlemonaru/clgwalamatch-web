@@ -3,7 +3,8 @@
  *
  * Replaces the NOVA/laptop systemd timers for the cloud staging environment:
  * - every 15 minutes: outbox retry sweep + authoritative backup freshness check
- * - hourly at minute 5: provider quota collection
+ *   + provider quota collection (samples go stale after 30 minutes, so an
+ *   hourly cadence left realtime providers ineligible for part of every hour)
  * - daily 03:30 UTC: encrypted authoritative daily backup to R2 main prefix
  * - daily 03:15 UTC: existing /api/cron/maintenance (plus Vercel daily cron)
  *
@@ -59,10 +60,11 @@ export async function runSchedule(env, at = new Date()) {
     ...(await postTask(env, "freshness", "cf-cron-15m")),
   });
 
-  // Hourly: quota collection (keeps provider samples fresh without tight DB polling).
-  if (minute < 15) {
-    results.push({ job: "quota", ...(await postTask(env, "quota", "cf-cron-hourly")) });
-  }
+  // Every 15 minutes: quota collection. Provider samples are marked stale
+  // after 30 minutes and stale samples make providers ineligible (admission
+  // "stop"); hourly collection left realtime unavailable for ~30 minutes of
+  // every hour. 15-minute cadence keeps samples fresh with 2x headroom.
+  results.push({ job: "quota", ...(await postTask(env, "quota", "cf-cron-15m")) });
 
   // Daily 03:15 UTC: maintenance cleanup.
   if (hour === 3 && minute === 15) {

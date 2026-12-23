@@ -96,6 +96,8 @@ const daemonStats = {
   authFailures: 0,
   messagesIn: 0,
   messagesOut: 0,
+  bytesIn: 0,
+  bytesOut: 0,
   lastRttMs: null,
 };
 
@@ -166,11 +168,13 @@ function frame(envelope) {
 
 async function sendEnvelope(envelope) {
   if (!socket || socket.destroyed || !socket.writable) throw new Error("transport_not_connected");
+  const encoded = frame(envelope);
   await new Promise((resolve, reject) => {
-    socket.write(frame(envelope), (error) => {
+    socket.write(encoded, (error) => {
       if (error) reject(error);
       else {
         daemonStats.messagesOut += 1;
+        daemonStats.bytesOut += Buffer.byteLength(encoded, "utf8");
         resolve();
       }
     });
@@ -227,6 +231,7 @@ function connectTransport() {
     await scheduler.onConnected();
   });
   client.on("data", async (chunk) => {
+    daemonStats.bytesIn += chunk.length;
     buffer += chunk.toString("utf8");
     if (Buffer.byteLength(buffer, "utf8") > 8 * 1024 * 1024) {
       log("framing overflow; closing connection");
@@ -320,6 +325,8 @@ function writeStatusFile() {
           authFailures: daemonStats.authFailures,
           messagesIn: daemonStats.messagesIn,
           messagesOut: daemonStats.messagesOut,
+          bytesIn: daemonStats.bytesIn,
+          bytesOut: daemonStats.bytesOut,
         },
         workloadsSupported: WORKLOADS,
         hostMetrics,

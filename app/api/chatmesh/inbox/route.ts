@@ -49,11 +49,26 @@ export async function GET(request: Request) {
             endpoint: trace.endpoint,
             sqlErrorClass: trace.sqlErrorClass,
           });
+          const debug =
+            process.env.CHATMESH_ENVIRONMENT === "staging"
+              ? {
+                  name: error instanceof Error ? error.name : typeof error,
+                  message: String(error instanceof Error ? error.message : error).slice(
+                    0,
+                    320,
+                  ),
+                  code:
+                    (error as { code?: unknown } | null)?.code !== undefined
+                      ? String((error as { code?: unknown }).code)
+                      : null,
+                }
+              : undefined;
           response = NextResponse.json(
             {
               ok: false,
               code: "UNAVAILABLE",
               requestId: trace.requestId,
+              ...(debug ? { debug } : {}),
             },
             {
               status: 500,

@@ -26,7 +26,14 @@ import {
  */
 
 export type NodeRole =
-  "core" | "chat-store" | "realtime" | "gateway" | "controller" | "backup" | "media";
+  | "core"
+  | "chat-store"
+  | "realtime"
+  | "gateway"
+  | "controller"
+  | "backup"
+  | "media"
+  | "compute";
 
 export type RegisterNodeInput = {
   kind: string;

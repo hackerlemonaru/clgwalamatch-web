@@ -33,3 +33,9 @@ screenshots/
 /android/local.properties
 *.jks
 *.keystore
+
+# ComputeMesh Android build
+computemesh/android/local.properties
+computemesh/android/**/build/
+computemesh/android/.gradle/
+computemesh/android/app/build/

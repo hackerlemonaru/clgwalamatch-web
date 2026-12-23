@@ -66,6 +66,11 @@ type NodeAnalysis = {
   error?: string;
   conversations: Map<string, ConversationCheckInput & { partitionKey: string }>;
   changeHeads: Map<string, number>;
+  fences: Map<string, number>;
+  checkpoints: Map<
+    string,
+    { sourceEpoch: number; lastChangeId: number; updatedAt: Date | string | null }
+  >;
   tablesPresent: boolean;
 };
 
@@ -87,6 +92,8 @@ async function analyzeNode(input: {
     reachable: false,
     conversations: new Map(),
     changeHeads: new Map(),
+    fences: new Map(),
+    checkpoints: new Map(),
     tablesPresent: false,
   };
   const guard = await assertDatabaseTarget({
@@ -130,7 +137,10 @@ async function analyzeNode(input: {
       union
       select match_id::text as id from conversation_inbox
     `;
-    const conversationIds = [...new Set(ids.map((row) => row.id))];
+    const conversationIds = [...new Set(ids.map((row) => row.id))].filter((id) =>
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id),
+    );
+    const conversationIdArray = `{${conversationIds.join(",")}}`;
     const streams = await sql<
       {
         conversation_id: string;
@@ -166,7 +176,7 @@ async function analyzeNode(input: {
                     group by client_id having count(*) > 1
                   ) d) as duplicate_client_ids
           from messages m
-          where m.match_id = any(${conversationIds}::uuid[])
+          where m.match_id = any(${conversationIdArray}::uuid[])
           group by m.match_id
         `
       : [];
@@ -193,7 +203,7 @@ async function analyzeNode(input: {
                  count(*) filter (where type like 'receipt.%')::int as receipt_events,
                  max(case when type like 'receipt.%' then sequence end)::int as max_receipt_seq
           from message_events
-          where conversation_id = any(${conversationIds}::uuid[])
+          where conversation_id = any(${conversationIdArray}::uuid[])
           group by conversation_id
         `
       : [];
@@ -205,7 +215,7 @@ async function analyzeNode(input: {
             select conversation_id, sequence,
                    lag(sequence) over (partition by conversation_id order by sequence) as prev
             from message_events
-            where conversation_id = any(${conversationIds}::uuid[])
+            where conversation_id = any(${conversationIdArray}::uuid[])
           ) x
           where prev is not null and sequence <> prev + 1
           group by conversation_id
@@ -226,7 +236,7 @@ async function analyzeNode(input: {
                  max(last_read_sequence)::int as max_read,
                  max(last_delivered_sequence)::int as max_delivered
           from conversation_inbox
-          where match_id = any(${conversationIds}::uuid[])
+          where match_id = any(${conversationIdArray}::uuid[])
           group by match_id
         `
       : [];
@@ -235,7 +245,7 @@ async function analyzeNode(input: {
       ? await sql<{ conversation_id: string; orphans: number }[]>`
           select e.conversation_id::text as conversation_id, count(*)::int as orphans
           from message_events e
-          where e.conversation_id = any(${conversationIds}::uuid[])
+          where e.conversation_id = any(${conversationIdArray}::uuid[])
             and e.type = 'message.created'
             and e.entity_id is not null
             and not exists (select 1 from messages m where m.id = e.entity_id)
@@ -287,6 +297,34 @@ async function analyzeNode(input: {
     `;
     for (const row of headRows)
       analysis.changeHeads.set(row.partition_key, Number(row.max_id));
+    const fenceRows = await sql<
+      { partition_key: string; active_epoch: string | number }[]
+    >`
+      select partition_key, active_epoch from writer_fences
+    `;
+    for (const row of fenceRows) {
+      analysis.fences.set(row.partition_key, Number(row.active_epoch));
+    }
+    const checkpointRows = await sql<
+      {
+        partition_key: string;
+        source_node_id: string;
+        source_epoch: string | number;
+        last_change_id: string | number;
+        updated_at: Date | string | null;
+      }[]
+    >`
+      select partition_key, source_node_id::text as source_node_id,
+             source_epoch, last_change_id, updated_at
+        from replication_target_checkpoints
+    `;
+    for (const row of checkpointRows) {
+      analysis.checkpoints.set(`${row.partition_key}:${row.source_node_id}`, {
+        sourceEpoch: Number(row.source_epoch),
+        lastChangeId: Number(row.last_change_id),
+        updatedAt: row.updated_at,
+      });
+    }
     analysis.reachable = true;
     return analysis;
   } catch (error) {
@@ -324,9 +362,6 @@ async function main() {
       select id, name, config, secret_ref, endpoint, state, owner_approved
       from provider_nodes where roles @> '["chat-store"]'::jsonb order by name
     `;
-    const fences = await control<
-      { partition_key: string; active_epoch: string | number }[]
-    >`select partition_key, active_epoch from writer_fences order by partition_key`;
     const replication = await control<ReplicationRow[]>`
       select partition_key, target_node_id, writer_node_id, writer_epoch,
              last_change_id, updated_at
@@ -359,9 +394,6 @@ async function main() {
       if (!analysis.tablesPresent) failures.push(`node_tables_missing:${row.name}`);
     }
 
-    const fenceMap = new Map(
-      fences.map((f) => [f.partition_key, Number(f.active_epoch)]),
-    );
     const placementResults: Array<Record<string, unknown>> = [];
     let conversationChecks = 0;
     let replicaChecks = 0;
@@ -373,9 +405,10 @@ async function main() {
       if (!writer || !writer.reachable) {
         placementFailures.push("writer_unreachable");
       }
-      const fenceEpoch = fenceMap.get(placement.partition_key) ?? null;
-      if (fenceEpoch === null) placementFailures.push("writer_fence_missing");
-      else if (fenceEpoch < Number(placement.ownership_epoch)) {
+      const fenceEpoch = writer?.fences.get(placement.partition_key) ?? null;
+      if (writer?.reachable && fenceEpoch === null) {
+        placementFailures.push("writer_fence_missing");
+      } else if (fenceEpoch !== null && fenceEpoch < Number(placement.ownership_epoch)) {
         placementFailures.push(
           `writer_fence_behind_placement:${fenceEpoch}<${Number(placement.ownership_epoch)}`,
         );
@@ -400,8 +433,11 @@ async function main() {
           );
         }
         const replicas: Array<Record<string, unknown>> = [];
+        const placementEpoch = Number(placement.ownership_epoch);
         const replicaStates = replication.filter(
-          (r) => r.partition_key === placement.partition_key,
+          (r) =>
+            r.partition_key === placement.partition_key &&
+            r.target_node_id !== placement.writer_node_id,
         );
         for (const state of replicaStates) {
           const target = nodes.get(state.target_node_id);
@@ -415,9 +451,26 @@ async function main() {
           const targetConversation = target.conversations.get(
             conversation.conversationId,
           );
-          const checkpoint = Number(state.last_change_id);
           const writerHead = writer?.changeHeads.get(placement.partition_key) ?? 0;
-          if (checkpoint > writerHead) {
+          const actual = placement.writer_node_id
+            ? target.checkpoints.get(
+                `${placement.partition_key}:${placement.writer_node_id}`,
+              )
+            : undefined;
+          const checkpoint = actual?.lastChangeId ?? 0;
+          if (!actual) {
+            placementFailures.push(
+              `replication_checkpoint_missing:${placement.partition_key}:${target.name}`,
+            );
+          } else if (actual.sourceEpoch < placementEpoch) {
+            placementFailures.push(
+              `replication_checkpoint_stale_epoch:${placement.partition_key}:${target.name}:${actual.sourceEpoch}<${placementEpoch}`,
+            );
+          } else if (actual.sourceEpoch > placementEpoch) {
+            placementFailures.push(
+              `replication_checkpoint_ahead_of_writer_epoch:${placement.partition_key}:${target.name}:${actual.sourceEpoch}>${placementEpoch}`,
+            );
+          } else if (checkpoint > writerHead) {
             placementFailures.push(
               `replication_checkpoint_ahead_of_writer_changes:${placement.partition_key}:${checkpoint}>${writerHead}`,
             );
@@ -433,17 +486,21 @@ async function main() {
           replicas.push({
             targetNodeId: state.target_node_id,
             targetNodeName: target.name,
-            writerEpoch: Number(state.writer_epoch),
+            checkpointSourceEpoch: actual?.sourceEpoch ?? null,
+            writerEpoch: placementEpoch,
+            controlMirrorWriterEpoch: Number(state.writer_epoch),
+            controlMirrorLastChangeId: Number(state.last_change_id),
             lastChangeId: checkpoint,
             writerChangeHead: writerHead,
-            checkpointWithinWriterLog: checkpoint <= writerHead,
+            checkpointWithinWriterLog:
+              actual?.sourceEpoch === placementEpoch && checkpoint <= writerHead,
             replicaHasConversation: Boolean(targetConversation),
             replicaMessages: targetConversation?.messagesCount ?? 0,
             replicaEvents: targetConversation?.eventsCount ?? 0,
             replicaLastSequence: targetConversation?.streamLastSequence ?? null,
             writerMessages: conversation.messagesCount,
             writerLastSequence: conversation.streamLastSequence,
-            checkpointUpdatedAt: state.updated_at,
+            checkpointUpdatedAt: actual?.updatedAt ?? state.updated_at,
           });
         }
         // Replica nodes may also hold data for this partition without a

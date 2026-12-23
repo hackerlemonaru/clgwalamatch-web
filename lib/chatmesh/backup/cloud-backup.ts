@@ -499,6 +499,7 @@ export async function runCloudBackup(
         lastChangeXid: row.last_change_xid === null ? null : Number(row.last_change_xid),
         updatedAt: row.updated_at,
       })),
+      nodeCount: nodeArtifacts.length,
       nodes: nodeArtifacts,
       complete: true,
     };

@@ -125,11 +125,19 @@ export async function runDbProbe(): Promise<DbProbeResult> {
       error instanceof Error ? error.message.slice(0, 180) : "warm probe failed";
   }
 
-  // 3. Lock wait probe: hold a transaction advisory lock on one session and
-  // let a second session wait with a bounded lock_timeout. No rows are touched.
+  // 3. Lock wait probe: hold a transaction advisory lock on one pool session
+  // and let a separate short-lived session wait with a bounded lock_timeout.
+  // The second session is independent because the application pool may have
+  // max=1 on serverless; reserving twice from it would wait forever.
   try {
     const a = await sql.reserve();
-    const b = await sql.reserve();
+    const b = postgres(url, {
+      max: 1,
+      connect_timeout: 8,
+      idle_timeout: 5,
+      prepare: false,
+      fetch_types: false,
+    });
     let held = false;
     try {
       await a.unsafe("begin");
@@ -153,7 +161,7 @@ export async function runDbProbe(): Promise<DbProbeResult> {
     } finally {
       if (held) await a.unsafe("rollback").catch(() => undefined);
       a.release();
-      b.release();
+      await b.end({ timeout: 2 }).catch(() => undefined);
     }
     recordPerf("db_lock_wait_probe", {
       ms: result.lockWait.probeHeldMs ?? 0,

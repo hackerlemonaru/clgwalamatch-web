@@ -5,9 +5,11 @@ import {
   signControlOperation,
   signPayload,
   stableStringify,
+  verifyRoutingManifest,
   verifySnapshotSignature,
   type ControlSnapshot,
   type ControllerEndpoint,
+  type RoutingManifest,
 } from "./aux-controller";
 
 const SECRET = "unit-control-secret";
@@ -455,6 +457,209 @@ describe("control-plane consistency protocol", () => {
       url: "https://c-a.invalid/v1/op",
       type: "placement.assign",
     });
+  });
+
+  it("verifies signed routing manifests, rejects stale versions and discovers a secondary when the primary is unreachable", async () => {
+    const controllers: ControllerEndpoint[] = [
+      { label: "A", url: "https://r-a.invalid" },
+      { label: "B", url: "https://r-b.invalid" },
+      { label: "C", url: "https://r-c.invalid" },
+    ];
+    const buildManifest = (version: number, issuedOffsetMs = 0): RoutingManifest => {
+      const issued = new Date(Date.now() + issuedOffsetMs).toISOString();
+      const unsigned = {
+        schemaVersion: 1,
+        manifestVersion: version,
+        issuer: "test",
+        issuedAt: issued,
+        controllers,
+        policy: {
+          maxAttemptsPerEndpoint: 1,
+          maxTotalAttempts: 4,
+          requestTimeoutMs: 4000,
+          failureThreshold: 3,
+          cooldownMs: 15000,
+          staleRejectMs: 30000,
+        },
+      };
+      return { ...unsigned, signature: signPayload(SECRET, stableStringify(unsigned)) };
+    };
+    const fresh = buildManifest(3);
+    expect(verifyRoutingManifest(SECRET, fresh)).toBe(true);
+    expect(verifyRoutingManifest("wrong-secret", fresh)).toBe(false);
+    expect(verifyRoutingManifest(SECRET, { ...fresh, manifestVersion: 99 })).toBe(false);
+
+    // Primary (A) is completely unreachable; B serves the manifest.
+    let manifestFromB: RoutingManifest = fresh;
+    const calls: string[] = [];
+    const failingPrimary = (async (url: string | URL | Request) => {
+      const target = String(url);
+      calls.push(target);
+      if (target.startsWith("https://r-a.invalid"))
+        throw new Error("primary_unreachable");
+      if (target.startsWith("https://r-b.invalid/v1/routing")) {
+        return new Response(JSON.stringify(manifestFromB), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error("endpoint_unreachable");
+    }) as typeof fetch;
+    const aux = new AuxiliaryController({
+      endpoints: controllers,
+      signingKey: SECRET,
+      fetchImpl: failingPrimary,
+      now: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    const discovered = await aux.refreshEndpoints("A");
+    expect(discovered.ok).toBe(true);
+    expect(discovered.source).toBe("B");
+    expect(discovered.manifestVersion).toBe(3);
+    expect(discovered.unavailable).toEqual(["A"]);
+    expect(discovered.controllers.map((item) => item.label)).toEqual(["A", "B", "C"]);
+
+    // Older manifest versions and stale issuedAt are rejected.
+    manifestFromB = buildManifest(2);
+    const staleVersion = await aux.refreshEndpoints("B");
+    expect(staleVersion.ok).toBe(false);
+    expect(staleVersion.reason).toBe("routing_manifest_unavailable");
+    manifestFromB = buildManifest(4, -120_000);
+    const staleIssue = await aux.refreshEndpoints("B");
+    expect(staleIssue.ok).toBe(false);
+    expect(calls.some((item) => item.includes("r-a.invalid"))).toBe(true);
+  });
+
+  it("fails a signed operation over to the secondary without changing opId and without retrying 409 rejections", async () => {
+    const endpoints: ControllerEndpoint[] = [
+      { label: "A", url: "https://op-a.invalid" },
+      { label: "B", url: "https://op-b.invalid" },
+      { label: "C", url: "https://op-c.invalid" },
+    ];
+    const op = signControlOperation(SECRET, {
+      type: "placement.assign",
+      authorityEpoch: 3,
+      opId: "op_failover_12345678",
+      payload: { partitionKey: "p", writerNodeId: "node-a", ownershipEpoch: 3 },
+    });
+    const received: { url: string; opId: string }[] = [];
+    let mode: "network" | "503" | "409" = "network";
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      const body = JSON.parse(String(init?.body ?? "{}")) as { opId: string };
+      received.push({ url: target, opId: body.opId });
+      if (target.startsWith("https://op-a.invalid")) {
+        if (mode === "network") throw new Error("primary_down");
+        if (mode === "503") {
+          return new Response(JSON.stringify({ ok: false, code: "DO_UNAVAILABLE" }), {
+            status: 503,
+          });
+        }
+        return new Response(JSON.stringify({ ok: false, code: "STALE_EPOCH" }), {
+          status: 409,
+        });
+      }
+      if (target.startsWith("https://op-b.invalid")) {
+        return new Response(
+          JSON.stringify({ ok: true, duplicate: false, result: { ok: true } }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      }
+      throw new Error("should_not_reach_c");
+    }) as typeof fetch;
+    const aux = new AuxiliaryController({
+      endpoints,
+      signingKey: SECRET,
+      fetchImpl,
+      sleep: async () => undefined,
+      random: () => 0.5,
+    });
+    const viaNetwork = await aux.signedOperationResilient(op, "A");
+    expect(viaNetwork.ok).toBe(true);
+    expect(viaNetwork.endpointLabel).toBe("B");
+    expect(viaNetwork.failoverAttempts).toBe(2);
+    expect(received.every((item) => item.opId === op.opId)).toBe(true);
+    expect(received.some((item) => item.url.includes("op-c.invalid"))).toBe(false);
+
+    received.length = 0;
+    mode = "503";
+    const via503 = await aux.signedOperationResilient(op, "A");
+    expect(via503.ok).toBe(true);
+    expect(via503.endpointLabel).toBe("B");
+    expect(received.map((item) => item.url)).toEqual([
+      "https://op-a.invalid/v1/op",
+      "https://op-b.invalid/v1/op",
+    ]);
+
+    // A protocol-level 409 is returned directly: no failover loop.
+    received.length = 0;
+    mode = "409";
+    const rejected = await aux.signedOperationResilient(op, "A");
+    expect(rejected.ok).toBe(false);
+    expect(rejected.code).toBe("STALE_EPOCH");
+    expect(rejected.failoverAttempts).toBe(1);
+    expect(received).toHaveLength(1);
+  });
+
+  it("opens an endpoint circuit after the failure threshold, skips it during cooldown and probes after cooldown", async () => {
+    let now = 1_700_000_000_000;
+    const endpoints: ControllerEndpoint[] = [
+      { label: "A", url: "https://cb-a.invalid" },
+      { label: "B", url: "https://cb-b.invalid" },
+    ];
+    let aCalls = 0;
+    const fetchImpl = (async (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.startsWith("https://cb-a.invalid")) {
+        aCalls += 1;
+        throw new Error("a_down");
+      }
+      return new Response(JSON.stringify({ ok: true, endpoint: "B" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    const aux = new AuxiliaryController({
+      endpoints,
+      signingKey: SECRET,
+      fetchImpl,
+      now: () => now,
+      failureThreshold: 2,
+      cooldownMs: 1_000,
+      maxAttemptsPerEndpoint: 1,
+      maxTotalAttempts: 4,
+    });
+    const op = signControlOperation(SECRET, {
+      type: "placement.assign",
+      authorityEpoch: 3,
+      payload: { partitionKey: "p", writerNodeId: "n", ownershipEpoch: 3 },
+    });
+    const first = await aux.signedOperationResilient(op, "A");
+    expect(first.ok).toBe(true);
+    expect(first.endpointLabel).toBe("B");
+    expect(aCalls).toBe(1);
+    const second = await aux.signedOperationResilient(op, "A");
+    expect(second.ok).toBe(true);
+    expect(aCalls).toBe(2);
+    expect(aux.circuitSnapshot().A?.open).toBe(true);
+
+    // During cooldown A is skipped entirely (bounded health-check traffic).
+    const during = await aux.signedOperationResilient(op, "A");
+    expect(during.ok).toBe(true);
+    expect(during.endpointLabel).toBe("B");
+    expect(aCalls).toBe(2);
+    expect(during.attemptLog).toContainEqual({ label: "A", code: "CIRCUIT_OPEN" });
+
+    // After cooldown, one half-open probe is allowed; failure reopens it.
+    now += 1_001;
+    const probe = await aux.signedOperationResilient(op, "A");
+    expect(probe.ok).toBe(true);
+    expect(probe.endpointLabel).toBe("B");
+    expect(aCalls).toBe(3);
+    expect(aux.circuitSnapshot().A?.open).toBe(true);
   });
 
   it("signs operations deterministically for verification and rejects tampering", () => {

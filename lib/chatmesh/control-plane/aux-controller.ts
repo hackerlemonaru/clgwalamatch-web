@@ -20,7 +20,7 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
  *   made from an expired/stale snapshot. Currently valid assignments stay.
  */
 
-export type ControllerEndpoint = { label: string; url: string };
+export type ControllerEndpoint = { label: string; url: string; provider?: string };
 
 export type ControlSnapshot = {
   account: string;
@@ -65,6 +65,32 @@ export type OperationResult = {
   snapshot?: ControlSnapshot;
   [key: string]: unknown;
 };
+
+export type RoutingManifest = {
+  schemaVersion: number;
+  manifestVersion: number;
+  issuer: string;
+  issuedAt: string;
+  controllers: ControllerEndpoint[];
+  policy: {
+    maxAttemptsPerEndpoint: number;
+    maxTotalAttempts: number;
+    requestTimeoutMs: number;
+    failureThreshold: number;
+    cooldownMs: number;
+    staleRejectMs: number;
+  };
+  signature: string;
+};
+
+export function verifyRoutingManifest(
+  secret: string,
+  manifest: RoutingManifest,
+): boolean {
+  if (!manifest || typeof manifest.signature !== "string") return false;
+  const { signature, ...unsigned } = manifest;
+  return safeEqualHex(signature, signPayload(secret, stableStringify(unsigned)));
+}
 
 export function stableStringify(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -200,12 +226,23 @@ type CacheEntry = {
   conflict: boolean;
 };
 
+type CircuitState = { failures: number; openUntil: number; openedAt: number | null };
+
 export class AuxiliaryController {
-  private readonly endpoints: ControllerEndpoint[];
+  private endpoints: ControllerEndpoint[];
   private readonly secret: string;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
   private readonly holderId: string;
+  private readonly failureThreshold: number;
+  private readonly cooldownMs: number;
+  private readonly maxAttemptsPerEndpoint: number;
+  private readonly maxTotalAttempts: number;
+  private readonly retryBaseMs: number;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly random: () => number;
+  private readonly circuits = new Map<string, CircuitState>();
+  private manifestVersion = 0;
   private cache: CacheEntry | null = null;
 
   constructor(options: {
@@ -214,12 +251,88 @@ export class AuxiliaryController {
     holderId?: string;
     fetchImpl?: typeof fetch;
     now?: () => number;
+    failureThreshold?: number;
+    cooldownMs?: number;
+    maxAttemptsPerEndpoint?: number;
+    maxTotalAttempts?: number;
+    retryBaseMs?: number;
+    sleep?: (ms: number) => Promise<void>;
+    random?: () => number;
   }) {
-    this.endpoints = options.endpoints;
+    this.endpoints = [...options.endpoints];
     this.secret = options.signingKey;
     this.holderId = options.holderId ?? `laptop-aux-${randomUUID()}`;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.now = options.now ?? (() => Date.now());
+    this.failureThreshold = Math.min(10, Math.max(1, options.failureThreshold ?? 3));
+    this.cooldownMs = Math.min(120_000, Math.max(100, options.cooldownMs ?? 15_000));
+    this.maxAttemptsPerEndpoint = Math.min(
+      3,
+      Math.max(1, options.maxAttemptsPerEndpoint ?? 1),
+    );
+    this.maxTotalAttempts = Math.min(8, Math.max(1, options.maxTotalAttempts ?? 4));
+    this.retryBaseMs = Math.min(5_000, Math.max(1, options.retryBaseMs ?? 200));
+    this.sleep =
+      options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.random = options.random ?? Math.random;
+  }
+
+  endpointsSnapshot(): ControllerEndpoint[] {
+    return this.endpoints.map((item) => ({ ...item }));
+  }
+
+  circuitSnapshot(): Record<
+    string,
+    { failures: number; open: boolean; openUntil: number }
+  > {
+    const out: Record<string, { failures: number; open: boolean; openUntil: number }> =
+      {};
+    const now = this.now();
+    for (const endpoint of this.endpoints) {
+      const circuit = this.circuits.get(endpoint.label);
+      out[endpoint.label] = {
+        failures: circuit?.failures ?? 0,
+        open: Boolean(circuit && circuit.openUntil > now),
+        openUntil: circuit && circuit.openUntil > now ? circuit.openUntil : 0,
+      };
+    }
+    return out;
+  }
+
+  private circuitAvailable(label: string, now = this.now()): boolean {
+    const circuit = this.circuits.get(label);
+    if (!circuit) return true;
+    if (circuit.openUntil > now) return false;
+    // Cooldown elapsed: allow one bounded probe (half-open).
+    return true;
+  }
+
+  private recordSuccess(label: string): void {
+    this.circuits.set(label, { failures: 0, openUntil: 0, openedAt: null });
+  }
+
+  private recordFailure(label: string, now = this.now()): void {
+    const current = this.circuits.get(label) ?? {
+      failures: 0,
+      openUntil: 0,
+      openedAt: null,
+    };
+    const failures = current.failures + 1;
+    if (failures >= this.failureThreshold) {
+      this.circuits.set(label, {
+        failures,
+        openUntil: now + this.cooldownMs,
+        openedAt: current.openedAt ?? now,
+      });
+    } else {
+      this.circuits.set(label, { failures, openUntil: 0, openedAt: current.openedAt });
+    }
+  }
+
+  private backoffMs(attempt: number): number {
+    const base = Math.min(2_000, this.retryBaseMs * 2 ** Math.max(0, attempt - 1));
+    // Jitter in [0.5, 1.0] keeps retries bounded and avoids synchronized storms.
+    return Math.max(1, Math.round(base * (0.5 + this.random() * 0.5)));
   }
 
   async fetchSnapshot(endpoint: ControllerEndpoint): Promise<ControlSnapshot> {
@@ -239,11 +352,21 @@ export class AuxiliaryController {
     snapshots: ControlSnapshot[];
     unavailable: string[];
   }> {
+    const now = this.now();
     const results = await Promise.allSettled(
-      this.endpoints.map(async (endpoint) => ({
-        label: endpoint.label,
-        snapshot: await this.fetchSnapshot(endpoint),
-      })),
+      this.endpoints.map(async (endpoint) => {
+        if (!this.circuitAvailable(endpoint.label, now)) {
+          throw new Error("circuit_open");
+        }
+        try {
+          const snapshot = await this.fetchSnapshot(endpoint);
+          this.recordSuccess(endpoint.label);
+          return { label: endpoint.label, snapshot };
+        } catch (error) {
+          this.recordFailure(endpoint.label, now);
+          throw error;
+        }
+      }),
     );
     const snapshots: ControlSnapshot[] = [];
     const unavailable: string[] = [];
@@ -252,6 +375,117 @@ export class AuxiliaryController {
       else unavailable.push(this.endpoints[index]!.label);
     });
     return { snapshots, unavailable };
+  }
+
+  /**
+   * Fetches and verifies the signed cloud routing manifest from any reachable
+   * controller. When the primary is completely unreachable, a secondary
+   * endpoint in the configured list serves the manifest and refreshes the
+   * ordered controller list. Older manifest versions are rejected as stale.
+   */
+  async refreshEndpoints(preferredLabel?: string): Promise<{
+    ok: boolean;
+    manifestVersion: number | null;
+    source: string | null;
+    controllers: ControllerEndpoint[];
+    unavailable: string[];
+    reason?: string;
+  }> {
+    const now = this.now();
+    const preferred = preferredLabel
+      ? this.endpoints.filter((item) => item.label === preferredLabel)
+      : [];
+    const ordered = [
+      ...preferred,
+      ...this.endpoints.filter((item) => item.label !== preferredLabel),
+    ];
+    const unavailable: string[] = [];
+    for (const endpoint of ordered) {
+      if (!this.circuitAvailable(endpoint.label, now)) {
+        unavailable.push(endpoint.label);
+        continue;
+      }
+      try {
+        const res = await this.fetchImpl(`${endpoint.url}/v1/routing`, {
+          headers: { accept: "application/json" },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) {
+          unavailable.push(endpoint.label);
+          continue;
+        }
+        const manifest = (await res.json()) as RoutingManifest;
+        if (!verifyRoutingManifest(this.secret, manifest)) {
+          unavailable.push(endpoint.label);
+          continue;
+        }
+        if (manifest.schemaVersion !== 1 || !Array.isArray(manifest.controllers)) {
+          unavailable.push(endpoint.label);
+          continue;
+        }
+        const issuedAt = Date.parse(manifest.issuedAt);
+        const staleMs = Math.max(5_000, Number(manifest.policy?.staleRejectMs ?? 30_000));
+        if (!Number.isFinite(manifest.manifestVersion) || !Number.isFinite(issuedAt)) {
+          unavailable.push(endpoint.label);
+          continue;
+        }
+        if (now - issuedAt > staleMs || issuedAt - now > 5_000) {
+          unavailable.push(endpoint.label);
+          continue;
+        }
+        if (manifest.manifestVersion < this.manifestVersion) {
+          unavailable.push(endpoint.label);
+          continue;
+        }
+        const controllers = manifest.controllers
+          .filter(
+            (item) =>
+              item &&
+              typeof item.label === "string" &&
+              item.label.length <= 16 &&
+              typeof item.url === "string" &&
+              /^https:\/\/[^\s]+$/.test(item.url),
+          )
+          .slice(0, 5)
+          .map((item) => ({
+            label: item.label,
+            url: item.url.replace(/\/$/, ""),
+            provider: item.provider ?? "cloudflare",
+          }));
+        if (controllers.length === 0) {
+          unavailable.push(endpoint.label);
+          continue;
+        }
+        const changed =
+          controllers.length !== this.endpoints.length ||
+          controllers.some(
+            (item, index) =>
+              item.label !== this.endpoints[index]?.label ||
+              item.url !== this.endpoints[index]?.url,
+          );
+        if (changed) this.endpoints = controllers;
+        this.manifestVersion = manifest.manifestVersion;
+        this.recordSuccess(endpoint.label);
+        return {
+          ok: true,
+          manifestVersion: manifest.manifestVersion,
+          source: endpoint.label,
+          controllers: this.endpointsSnapshot(),
+          unavailable,
+        };
+      } catch {
+        this.recordFailure(endpoint.label, now);
+        unavailable.push(endpoint.label);
+      }
+    }
+    return {
+      ok: false,
+      manifestVersion: null,
+      source: null,
+      controllers: this.endpointsSnapshot(),
+      unavailable,
+      reason: "routing_manifest_unavailable",
+    };
   }
 
   /**
@@ -314,6 +548,86 @@ export class AuxiliaryController {
     return { ...body, httpStatus: res.status };
   }
 
+  /**
+   * Executes one signed, idempotent operation with bounded retries and
+   * endpoint failover. Retries reuse the same opId so a duplicate delivery is
+   * deduplicated by controllers. Transport failures and 408/429/5xx are
+   * retryable; application-level rejections (409 stale epoch/ownership, 401
+   * bad signature) are returned immediately to prevent failover loops.
+   */
+  async signedOperationResilient(
+    op: SignedOperation,
+    preferredLabel?: string,
+  ): Promise<OperationResult> {
+    const preferred = preferredLabel
+      ? this.endpoints.filter((item) => item.label === preferredLabel)
+      : [];
+    const ordered = [
+      ...preferred,
+      ...this.endpoints.filter((item) => item.label !== preferredLabel),
+    ];
+    const attempts: { label: string; code: string; status?: number }[] = [];
+    let totalAttempts = 0;
+    for (const endpoint of ordered) {
+      if (totalAttempts >= this.maxTotalAttempts) break;
+      if (!this.circuitAvailable(endpoint.label, this.now())) {
+        attempts.push({ label: endpoint.label, code: "CIRCUIT_OPEN" });
+        continue;
+      }
+      for (let attempt = 1; attempt <= this.maxAttemptsPerEndpoint; attempt += 1) {
+        if (totalAttempts >= this.maxTotalAttempts) break;
+        totalAttempts += 1;
+        try {
+          const res = await this.fetchImpl(`${endpoint.url}/v1/op`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(op),
+            signal: AbortSignal.timeout(8000),
+          });
+          const body = (await res
+            .json()
+            .catch(() => ({ ok: false, code: "BAD_RESPONSE" }))) as OperationResult;
+          const transient = res.status >= 500 || res.status === 408 || res.status === 429;
+          if (transient) {
+            this.recordFailure(endpoint.label);
+            attempts.push({
+              label: endpoint.label,
+              code: String(body.code ?? `HTTP_${res.status}`),
+              status: res.status,
+            });
+            if (attempt < this.maxAttemptsPerEndpoint)
+              await this.sleep(this.backoffMs(attempt));
+            continue;
+          }
+          // Reached the controller and received a protocol-level decision.
+          this.recordSuccess(endpoint.label);
+          return {
+            ...body,
+            httpStatus: res.status,
+            endpointLabel: endpoint.label,
+            failoverAttempts: totalAttempts,
+            attemptLog: attempts,
+          };
+        } catch (error) {
+          this.recordFailure(endpoint.label);
+          attempts.push({
+            label: endpoint.label,
+            code: error instanceof Error ? error.message.slice(0, 60) : "fetch_failed",
+          });
+          if (attempt < this.maxAttemptsPerEndpoint)
+            await this.sleep(this.backoffMs(attempt));
+        }
+      }
+    }
+    return {
+      ok: false,
+      code: "CONTROL_PLANE_UNAVAILABLE",
+      endpointLabel: null,
+      failoverAttempts: totalAttempts,
+      attemptLog: attempts,
+    };
+  }
+
   async operate(
     endpointLabel: string,
     input: {
@@ -332,7 +646,7 @@ export class AuxiliaryController {
       authorityEpoch: input.authorityEpoch ?? authority.snapshot.authorityEpoch,
       payload: input.payload,
     });
-    return this.signedOperation(endpoint, op);
+    return this.signedOperationResilient(op, endpoint.label);
   }
 
   async acquireLease(endpointLabel: string, ttlSeconds = 60): Promise<OperationResult> {
@@ -402,16 +716,20 @@ export class AuxiliaryController {
     if (existing && ownershipEpoch <= Number(existing.ownershipEpoch ?? 0)) {
       return { ok: false, code: "STALE_OWNERSHIP" };
     }
-    const endpoint =
-      this.endpoints.find((item) => item.label === authority.snapshot.account) ??
-      this.endpoints[0]!;
-    return this.signedOperation(
-      endpoint,
+    const preferred =
+      authority.snapshot.account ??
+      authority.snapshot.authority?.controllerId ??
+      this.endpoints[0]!.label;
+    const preferredLabel = this.endpoints.some((item) => item.label === preferred)
+      ? preferred
+      : this.endpoints[0]!.label;
+    return this.signedOperationResilient(
       signControlOperation(this.secret, {
         type: "placement.assign",
         authorityEpoch: authority.snapshot.authorityEpoch,
         payload: { partitionKey, writerNodeId, ownershipEpoch },
       }),
+      preferredLabel,
     );
   }
 

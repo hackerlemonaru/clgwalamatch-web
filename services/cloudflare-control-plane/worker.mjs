@@ -214,9 +214,62 @@ export class ControlPlane extends DurableObject {
   }
 }
 
+async function signedRoutingManifest(env, now) {
+  const raw = env.ROUTING_MANIFEST_JSON;
+  if (!raw || typeof raw !== "string") return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || !Array.isArray(parsed.controllers) || parsed.controllers.length === 0) return null;
+  const controllers = parsed.controllers
+    .filter(
+      (item) =>
+        item &&
+        typeof item.label === "string" &&
+        item.label.length <= 16 &&
+        typeof item.url === "string" &&
+        /^https:\/\/[^\s]+$/.test(item.url),
+    )
+    .slice(0, 5)
+    .map((item) => ({
+      label: item.label,
+      url: item.url.replace(/\/$/, ""),
+      provider: typeof item.provider === "string" ? item.provider.slice(0, 32) : "cloudflare",
+    }));
+  if (controllers.length === 0) return null;
+  const manifestVersion = Number(parsed.manifestVersion);
+  const unsigned = {
+    schemaVersion: 1,
+    manifestVersion: Number.isFinite(manifestVersion) ? Math.trunc(manifestVersion) : 1,
+    issuer: env.WORKER_NAME ?? "chatmesh-control",
+    issuedAt: new Date(now).toISOString(),
+    controllers,
+    policy: {
+      maxAttemptsPerEndpoint: Math.min(3, Math.max(1, Number(parsed?.policy?.maxAttemptsPerEndpoint ?? 1))),
+      maxTotalAttempts: Math.min(8, Math.max(1, Number(parsed?.policy?.maxTotalAttempts ?? 4))),
+      requestTimeoutMs: Math.min(8000, Math.max(500, Number(parsed?.policy?.requestTimeoutMs ?? 4000))),
+      failureThreshold: Math.min(10, Math.max(1, Number(parsed?.policy?.failureThreshold ?? 3))),
+      cooldownMs: Math.min(120000, Math.max(1000, Number(parsed?.policy?.cooldownMs ?? 15000))),
+      staleRejectMs: Math.min(60000, Math.max(1000, Number(parsed?.policy?.staleRejectMs ?? 30000))),
+    },
+  };
+  const signature = await hmacHex(env.CONTROL_SIGNING_KEY ?? "", stableStringify(unsigned));
+  return { ...unsigned, signature };
+}
+
 const worker = {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname === "/v1/routing") {
+      const manifest = await signedRoutingManifest(env, Date.now());
+      if (!manifest || !env.CONTROL_SIGNING_KEY) {
+        return json({ ok: false, code: "ROUTING_MANIFEST_UNAVAILABLE" }, 404);
+      }
+      return json(manifest, 200, { "cache-control": "no-store" });
+    }
     if (request.method === "GET" && url.pathname === "/jwks.json") {
       if (!env.JWKS_JSON) return json({ keys: [] }, 404);
       try {

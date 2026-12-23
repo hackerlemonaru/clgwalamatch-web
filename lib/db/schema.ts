@@ -448,6 +448,14 @@ export const outboxEvents = pgTable(
   ],
 );
 
+/** B93 short-lived distributed coordinator lease for outbox dispatch. */
+export const outboxDispatchLeases = pgTable("outbox_dispatch_leases", {
+  leaseName: text("lease_name").primaryKey(),
+  holder: text("holder").notNull(),
+  acquiredAt: timestamp("acquired_at", { withTimezone: true }).notNull().defaultNow(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+});
+
 /** Per-destination delivery tracking for partial-success and idempotent retry. */
 export const outboxDeliveries = pgTable(
   "outbox_deliveries",

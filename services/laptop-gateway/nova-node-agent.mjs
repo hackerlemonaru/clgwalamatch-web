@@ -11,6 +11,7 @@
  *   CHATMESH_LAPTOP_NODE_SECRET required (same as app server)
  *   NOVA_STATUS_PATH            default /run/nova-memory/status.json
  *   NOVA_HARDWARE_PATH          default /run/chatmesh/hardware.json
+ *   NOVA_COMPUTEMESH_STATUS_PATH default /run/chatmesh/computemesh.json
  *   GATEWAY_HEALTH_URL          default http://127.0.0.1:8787/healthz
  *   LATENCY_URL                 default https://rest.ably.io/time
  *   AGENT_INTERVAL_MS           default 30000
@@ -24,6 +25,8 @@ const NODE_NAME = process.env.CHATMESH_NODE_NAME ?? "laptop-ws-gateway";
 const SECRET = process.env.CHATMESH_LAPTOP_NODE_SECRET ?? "";
 const STATUS_PATH = process.env.NOVA_STATUS_PATH ?? "/run/nova-memory/status.json";
 const HARDWARE_PATH = process.env.NOVA_HARDWARE_PATH ?? "/run/chatmesh/hardware.json";
+const COMPUTEMESH_STATUS_PATH =
+  process.env.NOVA_COMPUTEMESH_STATUS_PATH ?? "/run/chatmesh/computemesh.json";
 const GATEWAY_HEALTH_URL = process.env.GATEWAY_HEALTH_URL ?? "http://127.0.0.1:8787/healthz";
 const LATENCY_URL = process.env.LATENCY_URL ?? "https://rest.ably.io/time";
 const INTERVAL_MS = Math.max(5_000, Number(process.env.AGENT_INTERVAL_MS ?? 30_000) || 30_000);
@@ -161,6 +164,44 @@ async function measureLatency() {
   }
 }
 
+function computeMeshSummary(capturedAt) {
+  const status = readJson(COMPUTEMESH_STATUS_PATH);
+  if (!status || typeof status !== "object") return null;
+  const statusMs = Date.parse(String(status.capturedAt ?? ""));
+  const fresh = Number.isFinite(statusMs) && Math.abs(capturedAt.getTime() - statusMs) <= 15_000;
+  const phone = status.phoneTelemetry && typeof status.phoneTelemetry === "object" ? status.phoneTelemetry : {};
+  const queue = status.queue && typeof status.queue === "object" ? status.queue : {};
+  const stats = status.stats && typeof status.stats === "object" ? status.stats : {};
+  const bounded = (value, min, max, integer = false) => {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return null;
+    const clamped = Math.min(max, Math.max(min, n));
+    return integer ? Math.round(clamped) : round(clamped, 2);
+  };
+  const nullableString = (value, max) =>
+    typeof value === "string" && value.length > 0 ? value.slice(0, max) : null;
+  return {
+    connected: fresh && status.connected === true,
+    fresh,
+    paused: status.paused === true,
+    draining: status.draining === true,
+    effectiveWorkers: bounded(status.effectiveWorkers, 0, 8, true),
+    throttleReason: nullableString(status.throttleReason, 64),
+    queueQueued: bounded(queue.queued, 0, 1_000_000, true),
+    queueOutstanding: bounded(status.outstanding, 0, 1_000_000, true),
+    batteryTempC: bounded(phone.batteryTempC, -20, 100),
+    thermalStatus: bounded(phone.thermalStatus, 0, 6, true),
+    availableMemMiB: bounded(phone.availableMemMiB, 0, 1_000_000),
+    freeStorageMiB: bounded(phone.freeStorageMiB, 0, 10_000_000),
+    rttMs: bounded(phone.rttMs, 0, 60_000),
+    workedCompleted: bounded(stats.completed, 0, 2_000_000_000, true),
+    workedFailed: bounded(stats.failed, 0, 2_000_000_000, true),
+    workedRetried: bounded(stats.retried, 0, 2_000_000_000, true),
+    staleResultsIgnored: bounded(stats.staleResultsIgnored, 0, 2_000_000_000, true),
+    authFailures: bounded(status.authFailures, 0, 2_000_000_000, true),
+  };
+}
+
 async function collect() {
   const mem = memInfo();
   const status = readJson(STATUS_PATH);
@@ -206,9 +247,27 @@ async function collect() {
   const diskInfo = disk();
   const gatewayBody = gateway.body ?? {};
   const networkOnline = latency.ok;
+  const computeMesh = computeMeshSummary(capturedAt);
+  const computeMeshWorkload = computeMesh
+    ? {
+        name: "computemesh",
+        status:
+          computeMesh.fresh && computeMesh.connected && !computeMesh.paused && !computeMesh.draining &&
+          (computeMesh.effectiveWorkers ?? 0) > 0
+            ? "active"
+            : computeMesh.fresh && (computeMesh.paused || computeMesh.draining || computeMesh.throttleReason)
+              ? "deferred"
+              : "inactive",
+        detail: computeMesh.fresh
+          ? computeMesh.connected
+            ? `${computeMesh.effectiveWorkers ?? 0} workers, queue ${computeMesh.queueQueued ?? 0}${computeMesh.throttleReason ? `, ${computeMesh.throttleReason}` : ""}`.slice(0, 160)
+            : "companion not connected"
+          : "computemesh status stale or absent",
+      }
+    : { name: "computemesh", status: "inactive", detail: "companion daemon not installed/running" };
 
   telemetrySequence = Math.max(telemetrySequence + 1, Math.floor(capturedAt.getTime() / 1000));
-  return {
+  const payload = {
     capturedAt: capturedAt.toISOString(),
     sequence: telemetrySequence,
     agentVersion: AGENT_VERSION,
@@ -272,8 +331,11 @@ async function collect() {
         status: api.ok ? "active" : "inactive",
         detail: api.ok ? "healthz 200" : "not reachable",
       },
+      computeMeshWorkload,
     ],
   };
+  if (computeMesh) payload.computeMesh = computeMesh;
+  return payload;
 }
 
 async function send(payload) {

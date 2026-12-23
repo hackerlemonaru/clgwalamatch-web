@@ -3,12 +3,14 @@ import { after } from "next/server";
 import { jsonError, jsonResult, readJson, requireChatUser } from "@/lib/chatmesh/http";
 import { sendChatMessage } from "@/lib/chatmesh/core/service";
 import { dispatchOutbox } from "@/lib/chatmesh/realtime/dispatch";
+import { recordPerf } from "@/lib/chatmesh/observability/perf";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /** Durable message send. ACK only after the canonical transaction commits. */
 export async function POST(request: Request) {
+  const routeStarted = performance.now();
   return withDbFeature("message_sending", async () => {
     const auth = await requireChatUser();
     if (!auth.ok) return auth.response;
@@ -33,6 +35,9 @@ export async function POST(request: Request) {
     });
 
     const response = jsonResult(result);
+    const routeMs = Math.round((performance.now() - routeStarted) * 100) / 100;
+    recordPerf("message_route_total", { ms: routeMs, ok: result.ok });
+    response.headers.set("server-timing", `app;dur=${routeMs}`);
     if (result.ok) {
       // Fan out the realtime hint after the response is committed; the durable
       // outbox row is retried by the maintenance job if this invocation is cut.

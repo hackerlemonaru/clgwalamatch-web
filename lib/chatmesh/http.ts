@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { requireVerifiedUserDetailed } from "@/lib/auth/guard";
 import { CHAT_ERROR_STATUS, type ChatErrorCode } from "@/lib/chatmesh/contracts";
 import type { ChatResult } from "@/lib/chatmesh/core/service";
+import { withPerf } from "@/lib/chatmesh/observability/perf";
 
 /**
  * Thin HTTP façade helpers for /api/chatmesh/*. Stable codes and statuses;
@@ -33,7 +34,7 @@ export async function requireChatUser(): Promise<
   | { ok: true; userId: string; sessionId: string | null }
   | { ok: false; response: NextResponse }
 > {
-  const gate = await requireVerifiedUserDetailed();
+  const gate = await withPerf("authentication", () => requireVerifiedUserDetailed());
   if (gate.ok) return { ok: true, userId: gate.userId, sessionId: gate.sessionId };
   if (gate.code === "AUTH_UNAUTHENTICATED") {
     return { ok: false, response: jsonError("AUTH_REQUIRED") };

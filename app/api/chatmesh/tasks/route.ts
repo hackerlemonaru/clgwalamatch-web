@@ -8,12 +8,17 @@ import {
 } from "@/lib/chatmesh/backup/cloud-backup";
 import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
 import { runRealtimeSelfTest } from "@/lib/chatmesh/realtime/self-test";
+import { perfSnapshot } from "@/lib/chatmesh/observability/perf";
+import { snapshotDbMetrics } from "@/lib/db/metrics";
+import { snapshotProviderMetrics } from "@/lib/chatmesh/infra/provider-metrics";
+import { runDbProbe } from "@/lib/chatmesh/observability/db-probe";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-type TaskName = "outbox" | "quota" | "backup" | "freshness" | "realtime" | "all";
+type TaskName =
+  "outbox" | "quota" | "backup" | "freshness" | "realtime" | "diagnostics" | "all";
 
 function authorized(request: Request): boolean {
   const secret = process.env.CHATMESH_TASK_SECRET ?? process.env.CRON_SECRET;
@@ -39,6 +44,7 @@ async function validateCloudTarget(operation: string): Promise<void> {
 async function runTask(
   task: TaskName,
   body: { trigger?: string },
+  request?: Request,
 ): Promise<Record<string, unknown>> {
   if (task === "outbox") {
     await validateCloudTarget("cloud-outbox");
@@ -66,6 +72,29 @@ async function runTask(
     const results = await runRealtimeSelfTest();
     return { task, ok: results.every((result) => result.ok), results };
   }
+  if (task === "diagnostics") {
+    await validateCloudTarget("cloud-diagnostics");
+    const db = await runDbProbe();
+    const vercelId = request?.headers.get("x-vercel-id") ?? null;
+    const regionParts = vercelId ? vercelId.split("::") : [];
+    return {
+      task,
+      region: {
+        functionRegion: process.env.VERCEL_REGION ?? regionParts[1] ?? null,
+        edgeRegion: regionParts[0] ?? null,
+        vercelId,
+        vercelEnv: process.env.VERCEL_ENV ?? null,
+      },
+      runtime: {
+        node: process.version,
+        platform: process.platform,
+      },
+      db,
+      phases: perfSnapshot(true),
+      dbMetrics: snapshotDbMetrics(),
+      providers: snapshotProviderMetrics(),
+    };
+  }
   // `all` is a bounded acceptance helper: one pass of each background job.
   await validateCloudTarget("cloud-outbox");
   const dispatched = await dispatchOutbox({ limit: 50 });
@@ -90,6 +119,7 @@ export async function POST(request: Request) {
     "backup",
     "freshness",
     "realtime",
+    "diagnostics",
     "all",
   ];
   if (!allowed.includes(rawTask as TaskName)) {
@@ -98,19 +128,21 @@ export async function POST(request: Request) {
   const task = rawTask as TaskName;
   const startedAt = Date.now();
   try {
-    const result = await runTask(task, { trigger: body.trigger });
+    const result = await runTask(task, { trigger: body.trigger }, request);
     const freshness = result.freshness as
       { ok?: boolean; alert?: string | null } | undefined;
     const staleAlert = task === "freshness" && freshness && !freshness.ok;
     const selfTestFailed = result.ok === false;
+    const backupPartial = task === "backup" && result.partial === true;
+    const failed = staleAlert || selfTestFailed || backupPartial;
     return NextResponse.json(
       {
         ...result,
-        ok: !staleAlert && !selfTestFailed,
-        durationMs: Date.now() - startedAt,
+        ok: !failed,
+        durationMs: Math.round((Date.now() - startedAt) * 100) / 100,
       },
       {
-        status: staleAlert || selfTestFailed ? 503 : 200,
+        status: failed ? 503 : 200,
         headers: { "cache-control": "no-store" },
       },
     );
@@ -133,7 +165,7 @@ export async function GET() {
     {
       ok: true,
       endpoint: "chatmesh-cloud-tasks",
-      tasks: ["outbox", "quota", "backup", "freshness", "realtime", "all"],
+      tasks: ["outbox", "quota", "backup", "freshness", "realtime", "diagnostics", "all"],
       auth: "POST with Authorization: Bearer <CHATMESH_TASK_SECRET>",
     },
     { headers: { "cache-control": "no-store" } },

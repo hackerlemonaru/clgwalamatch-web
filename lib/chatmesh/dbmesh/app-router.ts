@@ -22,6 +22,7 @@ import {
 import { DatabaseMesh, type Placement } from "./mesh";
 import { DatabaseNodeAdapter } from "./adapters";
 import { withWriterContext } from "./context";
+import { withPerf } from "@/lib/chatmesh/observability/perf";
 
 export type MeshRouteErrorCode =
   "UNAVAILABLE" | "PAUSED" | "NOT_FOUND" | "CONFIG" | "AUTH_REVOKED" | "SAFETY_BLOCKED";
@@ -924,19 +925,23 @@ export async function withConversationTransaction<T>(
       allowBlocked: options.allowBlocked,
     });
   }
-  const placement = await ensureConversationProvisioned(matchId);
+  const placement = await withPerf("placement_lookup", () =>
+    ensureConversationProvisioned(matchId),
+  );
   assertSteady(placement);
-  const ctx = await getAppMeshContext();
+  const ctx = await withPerf("placement_context", () => getAppMeshContext());
   const adapter = ctx.adapters.get(placement.writerNodeId);
   if (!adapter) throw new MeshRouteError("UNAVAILABLE", "Writer node is not configured");
   try {
-    const result = await withWriterContext(writerContextFor(placement), () =>
-      adapter.db.transaction((tx) =>
-        fn(tx as unknown as Tx, {
-          db: adapter.db,
-          placement,
-          nodeId: placement.writerNodeId,
-        }),
+    const result = await withPerf("sql_transaction", () =>
+      withWriterContext(writerContextFor(placement), () =>
+        adapter.db.transaction((tx) =>
+          fn(tx as unknown as Tx, {
+            db: adapter.db,
+            placement,
+            nodeId: placement.writerNodeId,
+          }),
+        ),
       ),
     );
     schedulePartitionReplication(placement.partitionKey);
@@ -982,9 +987,11 @@ export async function withConversationAdminTransaction<T>(
       }),
     );
   }
-  const placement = await ensureConversationProvisioned(matchId);
+  const placement = await withPerf("placement_lookup", () =>
+    ensureConversationProvisioned(matchId),
+  );
   assertSteady(placement);
-  const ctx = await getAppMeshContext();
+  const ctx = await withPerf("placement_context", () => getAppMeshContext());
   const adapter = ctx.adapters.get(placement.writerNodeId);
   if (!adapter) throw new MeshRouteError("UNAVAILABLE", "Writer node is not configured");
   try {
@@ -1043,14 +1050,16 @@ export async function withConversationRead<T>(
       allowBlocked: options.allowBlocked,
     });
   }
-  const placement = await ensureConversationProvisioned(matchId);
+  const placement = await withPerf("placement_lookup", () =>
+    ensureConversationProvisioned(matchId),
+  );
   assertSteady(placement);
-  const ctx = await getAppMeshContext();
+  const ctx = await withPerf("placement_context", () => getAppMeshContext());
   const adapter = ctx.adapters.get(placement.writerNodeId);
   if (!adapter) throw new MeshRouteError("UNAVAILABLE", "Writer node is not configured");
   try {
-    return await withWriterContext(writerContextFor(placement), () =>
-      fn(adapter.db, placement),
+    return await withPerf("sql_read", () =>
+      withWriterContext(writerContextFor(placement), () => fn(adapter.db, placement)),
     );
   } catch (error) {
     if (error instanceof MeshRouteError) throw error;

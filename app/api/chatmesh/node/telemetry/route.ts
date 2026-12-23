@@ -92,6 +92,29 @@ const payloadSchema = z
       )
       .max(24)
       .optional(),
+    computeMesh: z
+      .object({
+        connected: z.boolean(),
+        fresh: z.boolean(),
+        paused: z.boolean(),
+        draining: z.boolean(),
+        effectiveWorkers: bounded(0, 8).nullable(),
+        throttleReason: z.string().trim().max(64).nullable(),
+        queueQueued: bounded(0, 1_000_000).nullable(),
+        queueOutstanding: bounded(0, 1_000_000).nullable(),
+        batteryTempC: bounded(-20, 100).nullable(),
+        thermalStatus: bounded(0, 6).nullable(),
+        availableMemMiB: bounded(0, 1_000_000).nullable(),
+        freeStorageMiB: bounded(0, 10_000_000).nullable(),
+        rttMs: bounded(0, 60_000).nullable(),
+        workedCompleted: bounded(0, 2_000_000_000).nullable(),
+        workedFailed: bounded(0, 2_000_000_000).nullable(),
+        workedRetried: bounded(0, 2_000_000_000).nullable(),
+        staleResultsIgnored: bounded(0, 2_000_000_000).nullable(),
+        authFailures: bounded(0, 2_000_000_000).nullable(),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 

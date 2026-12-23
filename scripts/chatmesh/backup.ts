@@ -16,6 +16,11 @@ import { statfs } from "node:fs/promises";
 import postgres from "postgres";
 import { loadChatmeshEnv } from "./env";
 import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
+import {
+  assertKeyWithinNamespace,
+  isKeyWithinNamespace,
+  resolveBackupNamespace,
+} from "@/lib/chatmesh/backup/namespace";
 
 loadChatmeshEnv();
 
@@ -96,10 +101,16 @@ async function main() {
   const localDir = arg("local-dir");
   const prune = arg("prune", "true") !== "false";
   const key = backupEncryptionKey();
-  const prefix = (process.env.CHAT_BACKUP_PREFIX ?? "backups/chatmesh").replace(
-    /\/$/,
-    "",
-  );
+  let prefix = (process.env.CHAT_BACKUP_PREFIX ?? "backups/chatmesh").replace(/\/$/, "");
+  if (!localDir) {
+    const namespace = resolveBackupNamespace({
+      role: guard.classification.role,
+      environment: process.env.CHATMESH_ENVIRONMENT,
+      configuredPrefix: prefix,
+      allowLegacyLaptopStaging: true,
+    });
+    prefix = namespace.prefix;
+  }
 
   let target: BackupTarget;
   if (localDir) {
@@ -215,12 +226,17 @@ async function main() {
         const objects = await target.list(`${prefix}/daily/`);
         const artifacts = objects
           .map((item) => ({ key: item.key, date: backupDateFromKey(item.key) ?? "" }))
-          .filter((item) => item.date.length === 10);
+          .filter(
+            (item) =>
+              item.date.length === 10 && isKeyWithinNamespace(item.key, prefix, "daily"),
+          );
         const deletions = selectDailyDeletions(artifacts, {
           dailyKeep: 7,
           weeklyKeep: 4,
         });
         for (const keyToDelete of deletions) {
+          if (keyToDelete === objectKey) continue;
+          assertKeyWithinNamespace(keyToDelete, prefix, "daily");
           await target.delete(keyToDelete);
         }
         console.log(

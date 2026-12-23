@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { withDbFeature } from "@/lib/db/metrics";
+import { withPerf, recordPerf } from "@/lib/chatmesh/observability/perf";
 import { and, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { getDb } from "@/lib/db";
 import {
@@ -81,6 +83,7 @@ export type DispatchResult = {
   adapters: number;
   skippedDestinations: number;
   deliveries: number;
+  coalesced?: boolean;
 };
 
 type PublisherCacheEntry = { publisher: HintPublisher; expiresAt: number };
@@ -582,12 +585,14 @@ async function dispatchOutboxInternal(
         at: new Date().toISOString(),
         idempotencyKey,
       };
-      const targets = await resolveTargets({
-        conversationId,
-        recipientId,
-        entries,
-        injected,
-      });
+      const targets = await withPerf("provider_routing", () =>
+        resolveTargets({
+          conversationId,
+          recipientId,
+          entries,
+          injected,
+        }),
+      );
       if (targets.length === 0) {
         // Offline recipient or no serving session: no external publication.
         // Keep the single coalesced pending hint for later (bounded retention)
@@ -703,6 +708,10 @@ async function dispatchOutboxInternal(
               ok: true,
               latencyMs: Date.now() - publishStartedAt,
             });
+            recordPerf("provider_publish", {
+              ms: Date.now() - publishStartedAt,
+              ok: true,
+            });
             await db
               .update(outboxDeliveries)
               .set({
@@ -740,6 +749,10 @@ async function dispatchOutboxInternal(
               ok: false,
               latencyMs: Date.now() - publishStartedAt,
               error: message,
+            });
+            recordPerf("provider_publish", {
+              ms: Date.now() - publishStartedAt,
+              ok: false,
             });
             failures.push(`${targetKey}: ${message}`);
             await db
@@ -817,7 +830,127 @@ async function dispatchOutboxInternal(
   };
 }
 
+function emptyDispatchResult(coalesced: boolean): DispatchResult {
+  return {
+    claimed: 0,
+    published: 0,
+    failed: 0,
+    adapters: 0,
+    skippedDestinations: 0,
+    deliveries: 0,
+    ...(coalesced ? { coalesced: true } : {}),
+  };
+}
+
+const DISPATCH_LEASE_NAME = "outbox_global";
+const DISPATCH_LEASE_MS = Math.max(
+  10_000,
+  Math.min(55_000, Number(process.env.OUTBOX_DISPATCH_LEASE_MS ?? 45_000) || 45_000),
+);
+const globalForDispatch = globalThis as unknown as {
+  __cwmDispatchInFlight?: Promise<DispatchResult>;
+};
+
+async function acquireOutboxDispatchLease(
+  control: ReturnType<typeof getDb>,
+  holder: string,
+): Promise<boolean> {
+  const rows = resultRows(
+    await control.execute(sql`
+      insert into outbox_dispatch_leases (lease_name, holder, acquired_at, expires_at)
+      values (${DISPATCH_LEASE_NAME}, ${holder}, now(),
+              now() + (${DISPATCH_LEASE_MS} * interval '1 millisecond'))
+      on conflict (lease_name) do update
+        set holder = excluded.holder,
+            acquired_at = now(),
+            expires_at = excluded.expires_at
+        where outbox_dispatch_leases.expires_at <= now()
+      returning holder
+    `),
+  );
+  return rows.length > 0;
+}
+
+async function releaseOutboxDispatchLease(
+  control: ReturnType<typeof getDb>,
+  holder: string,
+): Promise<void> {
+  await control.execute(sql`
+    delete from outbox_dispatch_leases
+    where lease_name = ${DISPATCH_LEASE_NAME} and holder = ${holder}
+  `);
+}
+
+/**
+ * B93 distributed coordination:
+ * - one in-process in-flight promise coalesces concurrent after() calls;
+ * - one short-lived database lease bounds concurrent sweeps across serverless
+ *   instances; expired leases recover automatically after DISPATCH_LEASE_MS;
+ * - row-level outbox leases still provide at-least-once delivery safety;
+ * - the 15-minute Cloudflare cron remains only crash recovery, never the
+ *   normal delivery path.
+ */
 export async function dispatchOutbox(
+  options: {
+    limit?: number;
+    publishers?: HintPublisher[];
+  } = {},
+): Promise<DispatchResult> {
+  if (options.publishers) {
+    return withPerf("background_dispatch", () => dispatchOutboxInternal(options));
+  }
+  if (globalForDispatch.__cwmDispatchInFlight) {
+    recordPerf("dispatch_coalesced_inprocess", { ms: 0, ok: true });
+    return emptyDispatchResult(true);
+  }
+  const run = (async (): Promise<DispatchResult> => {
+    const holder = randomUUID();
+    const control = getDb();
+    let acquired = false;
+    try {
+      acquired = await withPerf("outbox_coordination_acquire", () =>
+        acquireOutboxDispatchLease(control, holder),
+      );
+    } catch (error) {
+      // Fresh databases should have the migration, but a missing coordination
+      // table must not stop normal delivery; it only loses the amplification
+      // bound, while row leases still prevent duplicate publication.
+      logger.warn("outbox_coordination_unavailable", {
+        error: String(error).slice(0, 160),
+      });
+      acquired = true;
+    }
+    if (!acquired) {
+      recordPerf("dispatch_coalesced_distributed", { ms: 0, ok: true });
+      return emptyDispatchResult(true);
+    }
+    try {
+      return await withPerf("background_dispatch", () => dispatchOutboxCore(options));
+    } finally {
+      if (acquired) {
+        await withPerf("outbox_coordination_release", async () => {
+          try {
+            await releaseOutboxDispatchLease(control, holder);
+          } catch (error) {
+            logger.warn("outbox_coordination_release_failed", {
+              error: String(error).slice(0, 160),
+            });
+          }
+        });
+      }
+    }
+  })();
+  globalForDispatch.__cwmDispatchInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (globalForDispatch.__cwmDispatchInFlight === run) {
+      delete globalForDispatch.__cwmDispatchInFlight;
+    }
+  }
+}
+
+async function dispatchOutboxCore(
   options: {
     limit?: number;
     publishers?: HintPublisher[];
@@ -826,14 +959,7 @@ export async function dispatchOutbox(
   if (!meshAppRoutingEnabled() || options.publishers) {
     return dispatchOutboxInternal(options);
   }
-  const total: DispatchResult = {
-    claimed: 0,
-    published: 0,
-    failed: 0,
-    adapters: 0,
-    skippedDestinations: 0,
-    deliveries: 0,
-  };
+  const total: DispatchResult = emptyDispatchResult(false);
   const control = getDb();
   const placements = await control
     .select({

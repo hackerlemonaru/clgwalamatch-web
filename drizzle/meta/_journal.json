@@ -162,6 +162,13 @@
       "when": 1797950000000,
       "tag": "0022_chatmesh_quota_counters",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1798005000000,
+      "tag": "0023_chatmesh_computemesh",
+      "breakpoints": true
     }
   ]
 }

@@ -77,4 +77,11 @@ export function getDb(): Database {
   return globalForDb.__cwmDb;
 }
 
+/** Underlying postgres.js client for diagnostics probes (never log its URL). */
+export function getSqlClient(): ReturnType<typeof postgres> {
+  getDb();
+  if (!globalForDb.__cwmSql) throw new Error("database client not initialized");
+  return globalForDb.__cwmSql;
+}
+
 export { schema };

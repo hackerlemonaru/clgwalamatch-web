@@ -303,6 +303,7 @@ async function runStage(
   seconds: number,
   thinkMs: number,
   runId: string,
+  stageTag: string,
   matchIds: string[],
 ) {
   const before = await dbSnapshot(runId, matchIds);
@@ -345,7 +346,9 @@ async function runStage(
     let lastAuthCheck = 0;
     while (Date.now() < end && !safetyStop) {
       seq += 1;
-      const clientId = `load-${runId}-${i}-${seq}`;
+      // B96: client IDs are unique per (run, stage, user, sequence). Only the
+      // explicit offline-queue replay below reuses this same ID.
+      const clientId = `load-${runId}-${stageTag}-${i}-${seq}`;
       // Session validation is unnecessary every loop. Better Auth's 100/60s
       // rate limit is a rolling window: polling faster than the 60s window
       // never resets the counter. Check once at start and every 5 minutes.
@@ -517,6 +520,7 @@ async function main() {
       STAGE_SECONDS,
       THINK_MS,
       RUN_ID,
+      `stage${level}`,
       matchIds,
     );
     (output.stages as unknown[]).push(stage);
@@ -535,6 +539,7 @@ async function main() {
       SOAK_SECONDS,
       SOAK_THINK_MS,
       RUN_ID,
+      `soak${SOAK_USERS}`,
       soakIds,
     );
     output.soak = soak;

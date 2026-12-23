@@ -1,0 +1,36 @@
+[Unit]
+Description=ChatMesh ComputeMesh NOVA companion daemon
+Documentation=file:///opt/chatmesh/computemesh/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=chatmesh
+Group=chatmesh
+WorkingDirectory=/opt/chatmesh
+EnvironmentFile=/etc/chatmesh/computemesh.env
+ExecStart=/usr/bin/node /opt/chatmesh/computemesh/chatmesh-computemesh.mjs
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+# Conservative resource limits: bounded workers and no maximum CPU forcing.
+MemoryHigh=96M
+MemoryMax=160M
+CPUQuota=30%
+TasksMax=64
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/chatmesh/computemesh /run/chatmesh
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+StateDirectory=chatmesh/computemesh
+RuntimeDirectory=chatmesh
+
+[Install]
+WantedBy=multi-user.target

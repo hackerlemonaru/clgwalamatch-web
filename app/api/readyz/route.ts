@@ -4,6 +4,7 @@ import { NextResponse } from "next/server";
 import { dbActivitySnapshot, markDbProbeOk } from "@/lib/db/health";
 import { getDb } from "@/lib/db";
 import { pendingDeletionCount } from "@/lib/media/cleanup";
+import { recordPerf } from "@/lib/chatmesh/observability/perf";
 
 export const dynamic = "force-dynamic";
 
@@ -24,10 +25,17 @@ export async function GET(request: Request) {
 
     if (probe) {
       try {
+        const routeStarted = performance.now();
         const startedAt = Date.now();
+        const dbStarted = performance.now();
         await getDb().execute(sql`select 1`);
+        const dbMs = Math.round((performance.now() - dbStarted) * 100) / 100;
+        recordPerf("readyz_db_probe", { ms: dbMs, ok: true });
         markDbProbeOk();
+        const pendingStarted = performance.now();
         const pendingDeletions = await pendingDeletionCount().catch(() => null);
+        const pendingMs = Math.round((performance.now() - pendingStarted) * 100) / 100;
+        const totalMs = Math.round((performance.now() - routeStarted) * 100) / 100;
         return NextResponse.json(
           {
             ok: true,
@@ -35,10 +43,18 @@ export async function GET(request: Request) {
             mode: "probe",
             latencyMs: Date.now() - startedAt,
             pendingDeletions,
+            region: process.env.VERCEL_REGION ?? null,
+            timings: { dbMs, pendingDeletionsMs: pendingMs, totalMs },
           },
-          { headers: { "cache-control": "no-store" } },
+          {
+            headers: {
+              "cache-control": "no-store",
+              "server-timing": `db;dur=${dbMs}, pending-deletions;dur=${pendingMs}, total;dur=${totalMs}`,
+            },
+          },
         );
       } catch {
+        recordPerf("readyz_db_probe", { ms: 0, ok: false });
         return NextResponse.json(
           { ok: false, db: "down", mode: "probe" },
           { status: 503, headers: { "cache-control": "no-store" } },

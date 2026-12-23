@@ -66,6 +66,8 @@ export type DumpManifest = {
   tables: DumpTable[];
   checksums: Record<string, string>;
   watermarks?: Record<string, unknown>;
+  /** B94 cluster backup metadata (control artifact carries the cluster map). */
+  cluster?: Record<string, unknown>;
   totalRows: number;
   encryption: "AES-256-GCM";
   /** Identity of the source database recorded at backup time (no secrets). */
@@ -819,6 +821,7 @@ export async function* streamDailyDumpLines(
   sql: Sql,
   createdAt = new Date(),
   source?: DumpManifest["source"],
+  extraManifest?: Record<string, unknown>,
 ): AsyncGenerator<string, void, void> {
   const tables = await orderTablesByDependency(sql, await listTables(sql));
   const reserved = await sql.reserve();
@@ -840,9 +843,45 @@ export async function* streamDailyDumpLines(
       createdAt: createdAt.toISOString(),
     })}\n`;
 
-    const tableCounts: DumpTable[] = [];
+    // One statement checks which tables are non-empty. Most ChatMesh tables
+    // are empty in a small staging database; this removes ~60 sequential
+    // round trips from the backup critical path (B98).
+    const presenceRows = tables.length
+      ? await reserved.unsafe<{ name: string; present: boolean }[]>(
+          tables
+            .map(
+              (table) =>
+                `select ${quoteLiteral(table)}::text as name, exists(select 1 from ${quoteIdent(table)}) as present`,
+            )
+            .join(" union all "),
+        )
+      : [];
+    const present = new Map(presenceRows.map((row) => [row.name, Boolean(row.present)]));
+
+    // One repeatable-read statement computes all critical-table checksums,
+    // including empty tables, instead of one query per critical table.
+    const criticalTables = CRITICAL_TABLES.filter((table) => tables.includes(table));
+    const checksumRows = criticalTables.length
+      ? await reserved.unsafe<{ name: string; hash: string }[]>(
+          criticalTables
+            .map(
+              (table) =>
+                `select ${quoteLiteral(table)}::text as name, ` +
+                `md5(coalesce(string_agg(to_jsonb(t)::text, '|' order by to_jsonb(t)::text), '')) as hash ` +
+                `from ${quoteIdent(table)} t`,
+            )
+            .join(" union all "),
+        )
+      : [];
     const checksums: Record<string, string> = {};
+    for (const row of checksumRows) checksums[row.name] = row.hash;
+
+    const tableCounts: DumpTable[] = [];
     for (const table of tables) {
+      if (!present.get(table)) {
+        tableCounts.push({ name: table, rows: 0 });
+        continue;
+      }
       let offset = 0;
       let tableRows = 0;
       const chunk = 500;
@@ -861,31 +900,65 @@ export async function* streamDailyDumpLines(
         if (batch.length < chunk) break;
       }
       tableCounts.push({ name: table, rows: tableRows });
-      if (CRITICAL_TABLES.includes(table)) {
-        const agg = await reserved<{ hash: string }[]>`
-          select md5(coalesce(string_agg(to_jsonb(t)::text, '|' order by to_jsonb(t)::text), '')) as hash
-          from ${reserved(table)} t
-        `;
-        checksums[table] = agg[0]!.hash;
-      }
     }
+
+    // Schema version and watermarks are collected inside the same snapshot so
+    // the manifest describes the exact dumped snapshot in one round trip each.
+    let schemaVersion: number | null = null;
+    try {
+      const versionRows = await reserved<{ max_id: string | null }[]>`
+        select max(id)::text as max_id from drizzle.__drizzle_migrations
+      `;
+      const value = versionRows[0]?.max_id;
+      schemaVersion = value === null || value === undefined ? null : Number(value);
+    } catch {
+      schemaVersion = null;
+    }
+    const watermarkRows = await reserved<
+      {
+        streams: string;
+        max_sequence: string;
+        min_sequence: string;
+        total_messages: string;
+        deletion_total: string;
+        deletion_pending: string;
+      }[]
+    >`
+      select
+        (select count(*) from conversation_streams)::text as streams,
+        (select coalesce(max(last_sequence), 0) from conversation_streams)::text as max_sequence,
+        (select coalesce(min(min_replay_sequence), 0) from conversation_streams)::text as min_sequence,
+        (select count(*) from messages)::text as total_messages,
+        (select count(*) from deletion_jobs)::text as deletion_total,
+        (select count(*) filter (where status <> 'done') from deletion_jobs)::text as deletion_pending
+    `;
+    const wm = watermarkRows[0]!;
+    const watermarks = {
+      conversationStreams: Number(wm.streams),
+      maxLastSequence: Number(wm.max_sequence),
+      minReplaySequence: Number(wm.min_sequence),
+      messages: Number(wm.total_messages),
+      deletionJobs: Number(wm.deletion_total),
+      deletionJobsPending: Number(wm.deletion_pending),
+    };
+
     await reserved.unsafe("commit");
     inTransaction = false;
-    // Release the only pooled connection before manifest queries: the pool can
-    // be max=1 (backup script), so holding it would deadlock these queries.
     releaseReserved();
+
     const manifest: DumpManifest = {
       format: "chatmesh-backup",
       version: 1,
       kind: "daily",
       createdAt: createdAt.toISOString(),
-      schemaVersion: await collectSchemaVersion(sql),
+      schemaVersion,
       tables: tableCounts,
       checksums,
-      watermarks: await collectWatermarks(sql),
+      watermarks,
       totalRows: tableCounts.reduce((sum, entry) => sum + entry.rows, 0),
       encryption: "AES-256-GCM",
       ...(source ? { source } : {}),
+      ...(extraManifest ? { ...extraManifest } : {}),
     };
     yield `${JSON.stringify({ _manifest: manifest })}\n`;
   } finally {
@@ -915,11 +988,17 @@ export async function streamDailyBackup(input: {
   key: Buffer;
   createdAt?: Date;
   source?: DumpManifest["source"];
+  extraManifest?: Record<string, unknown>;
 }): Promise<StreamingBackupResult> {
   const createdAt = input.createdAt ?? new Date();
   let manifest: DumpManifest | null = null;
   async function* linesWithManifest() {
-    for await (const line of streamDailyDumpLines(input.sql, createdAt, input.source)) {
+    for await (const line of streamDailyDumpLines(
+      input.sql,
+      createdAt,
+      input.source,
+      input.extraManifest,
+    )) {
       if (line.includes('"_manifest"')) {
         try {
           manifest = (JSON.parse(line) as { _manifest: DumpManifest })._manifest;

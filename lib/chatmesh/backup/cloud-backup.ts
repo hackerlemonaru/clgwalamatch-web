@@ -725,9 +725,14 @@ export async function checkAuthoritativeBackupFreshness(
       .filter(
         (item) =>
           /^\d{4}-\d{2}-\d{2}$/.test(item.date) &&
-          isKeyWithinNamespace(item.key, expectedPrefix, "daily"),
+          isKeyWithinNamespace(item.key, expectedPrefix, "daily") &&
+          // Cluster node artifacts live under /nodes/ and have no own
+          // backup_runs row; only the control artifact is authoritative here.
+          !item.key.includes("/nodes/"),
       )
-      .sort((a, b) => (a.date < b.date ? 1 : -1));
+      .sort((a, b) =>
+        a.date < b.date ? 1 : a.date > b.date ? -1 : a.key < b.key ? 1 : -1,
+      );
     latestDailyKey = daily[0]?.key ?? null;
     latestDailyDate = daily[0]?.date ?? null;
     if (daily[0]) {

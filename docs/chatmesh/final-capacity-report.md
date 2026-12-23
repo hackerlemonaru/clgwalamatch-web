@@ -449,3 +449,10 @@ Assumptions: 100 CU-h/project/month, 1 GB/project storage, 20 GB/account shared 
 - **Quota scopes:** Neon compute/storage/transfer/branches are per project except the 20 GB account storage cap shared across projects; Supabase connections/messages are per project while egress (5 GB), storage (1 GB) and the 2-active-project cap are organization-wide; Ably limits are per app; Cloudflare Workers/DO and R2 are per account; LiveKit's 5,000 participant-minutes/month is one shared free allowance across all free projects of the user (2,500 call-minutes/month for 1:1 calls).
 
 <!-- END GENERATED CAPACITY FORECAST -->
+
+## Cloud performance recovery + ComputeMesh capacity update (2026-12-23)
+
+- Region move to `sin1` verified (function region sin1, client edge bom1). Warm `readyz` ~0.65 s (dbMs ~2 ms); diagnostics 338 ms server; warm SQL ~1.4 ms; pool wait <1 ms; cold connect ~30 ms. Backup now 1.7–2.9 s (was 39.5 s) and cluster restore passes (1 authoritative node artifact + control, 0 failures).
+- Cloud staging load stopped on safety at 5 users: 2 users 72/72 OK, 0 5xx, p95 458 ms; 5 users 179/180 OK with **1 inbox 5xx**, p95 389 ms. 10/25/50 cloud stages, 100/200/500 local synthetic stages and 1 h/6 h/24 h soaks were **not run**. Capacity forecasts for cloud-only beta remain **bounded by unverified burst stability**, not newly increased.
+- ComputeMesh POCO node is registered as auxiliary (`compute`) with limits 1–2 workers, 320 MiB steady/400 MiB initial, 250 MiB recovery cache; it adds **no canonical DB/ACK capacity** and is **not yet physically installed**, so it must not be included in usable capacity. Shared ISP with NOVA means C/D/E are not independent failure domains. Cloud-only remains the only acceptable beta baseline.
+- Existing free-tier risk bands (100/250/500 DAU heavy) are unchanged; B97 stale replication checkpoint on conv-1f and cloud 5xx remain open. See `cloud-performance-recovery.md`, `nova-computemesh-benchmark.md`.

@@ -23,7 +23,6 @@ import {
   ComputeMeshScheduler,
   DAEMON_VERSION,
   TaskStore,
-  evaluateHostGuard,
 } from "./computemesh-core.mjs";
 
 const env = process.env;

@@ -44,6 +44,7 @@ import {
   emitFailoverAlert,
   failoverSigningKey,
   partitionMaxLagMs,
+  rollbackEligibility,
   signFailoverPayload,
   signFailoverPlan,
   summarizeFailureDetection,
@@ -285,6 +286,63 @@ async function main() {
       observedLagMs: result.summary.observedLagMs,
       maxLagMs: plan.maxLagMs,
     });
+    // Preflight the target baseline + checkpoint BEFORE the fenced failover
+    // primitive claims the placement. A missing baseline would otherwise fence
+    // the healthy source and leave the partition in rollback state.
+    try {
+      if (result.placement.migrationState !== "steady") {
+        throw new Error(`partition_not_steady:${result.placement.migrationState}`);
+      }
+      const ctx = await getAppMeshContext();
+      const targetAdapter = ctx.adapters.get(plan.toNodeId);
+      if (!targetAdapter) throw new Error("target_adapter_missing");
+      const baselineRows = await targetAdapter.sql<{ verified: boolean }[]>`
+        select verified from replication_baselines
+         where partition_key = ${plan.partitionKey}
+           and source_node_id = ${plan.fromNodeId}::uuid
+      `;
+      if (!baselineRows[0]?.verified) {
+        throw new Error("baseline_snapshot_missing_or_unverified");
+      }
+      const checkpointRows = await targetAdapter.sql<
+        { source_epoch: string; last_change_id: string; updated_at: Date }[]
+      >`
+        select source_epoch, last_change_id, updated_at
+          from replication_target_checkpoints
+         where partition_key = ${plan.partitionKey}
+           and source_node_id = ${plan.fromNodeId}::uuid
+      `;
+      const checkpoint = checkpointRows[0];
+      if (!checkpoint) throw new Error("replication_checkpoint_missing");
+      if (Number(checkpoint.source_epoch) < plan.ownershipEpoch) {
+        throw new Error(
+          `replication_checkpoint_stale_epoch:${checkpoint.source_epoch}<${plan.ownershipEpoch}`,
+        );
+      }
+      const rpoBoundMs = Math.max(
+        0,
+        Date.now() - new Date(checkpoint.updated_at).getTime(),
+      );
+      if (rpoBoundMs > plan.maxLagMs) {
+        throw new Error(`recovery_point_unsuitable:rpoBoundMs=${rpoBoundMs}`);
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message.slice(0, 200) : "unknown";
+      emitFailoverAlert({
+        at: new Date().toISOString(),
+        severity: "warning",
+        stage: "preflight_failed",
+        operationId: plan.operationId,
+        operation: "failover",
+        partitionKey: plan.partitionKey,
+        actor: plan.actor,
+        message: `failover preflight refused: ${reason}`,
+        fromNodeId: plan.fromNodeId,
+        toNodeId: plan.toNodeId,
+        ownershipEpoch: plan.ownershipEpoch,
+      });
+      throw new Error(`failover_preflight_failed:${reason}`);
+    }
     emitFailoverAlert({
       at: new Date().toISOString(),
       severity: "critical",
@@ -385,8 +443,14 @@ async function main() {
   const plan = signed.payload;
   await guardTargetsAllowUnreachable("failover-operator");
   const result = await detect(plan.partitionKey);
-  if (result.placement.writerNodeId !== plan.toNodeId) {
-    throw new Error("failover_rollback_stale:target_is_not_current_writer");
+  const eligibility = rollbackEligibility({
+    writerNodeId: result.placement.writerNodeId,
+    fromNodeId: plan.fromNodeId,
+    toNodeId: plan.toNodeId,
+    migrationState: result.placement.migrationState,
+  });
+  if (!eligibility.allowed) {
+    throw new Error(`failover_rollback_stale:${eligibility.reason}`);
   }
   const source = result.summary.nodes.find((n) => n.id === plan.fromNodeId);
   if (!source?.reachable) throw new Error("failover_rollback_source_unreachable");

@@ -4,6 +4,7 @@ import {
   buildFailoverPlan,
   canonicalJson,
   partitionMaxLagMs,
+  rollbackEligibility,
   signFailoverPlan,
   summarizeFailureDetection,
   verifyFailoverPlan,
@@ -131,6 +132,41 @@ describe("manual fenced failover operator", () => {
     });
     expect(noStandby.reason).toBe("no_reachable_standby");
     expect(noStandby.recommendedAction).toBe("none");
+  });
+
+  it("allows signed rollback only for a failed pre-cutover claim and requires a reverse plan after completion", () => {
+    expect(
+      rollbackEligibility({
+        writerNodeId: "a",
+        fromNodeId: "a",
+        toNodeId: "b",
+        migrationState: "rollback",
+      }),
+    ).toEqual({ allowed: true, reason: "failed_before_cutover" });
+    expect(
+      rollbackEligibility({
+        writerNodeId: "b",
+        fromNodeId: "a",
+        toNodeId: "b",
+        migrationState: "steady",
+      }),
+    ).toEqual({ allowed: false, reason: "completed_failover_requires_reverse_plan" });
+    expect(
+      rollbackEligibility({
+        writerNodeId: "a",
+        fromNodeId: "a",
+        toNodeId: "b",
+        migrationState: "steady",
+      }).allowed,
+    ).toBe(false);
+    expect(
+      rollbackEligibility({
+        writerNodeId: "c",
+        fromNodeId: "a",
+        toNodeId: "b",
+        migrationState: "steady",
+      }).allowed,
+    ).toBe(false);
   });
 
   it("produces deterministic canonical JSON independent of key order", () => {

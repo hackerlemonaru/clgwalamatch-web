@@ -31,16 +31,6 @@ const PASSWORD = "E2ePass123!";
 if (!BASE) throw new Error("--base is required");
 if (!DATABASE_URL) throw new Error("DATABASE_URL is required");
 
-const target = await assertDatabaseTarget({
-  url: DATABASE_URL,
-  operation: "cloud-acceptance",
-});
-if (target.classification.role !== "staging") {
-  throw new Error(
-    `cloud-acceptance requires staging (got ${target.classification.role})`,
-  );
-}
-
 type Check = { name: string; ok: boolean; status?: number; detail?: string };
 const checks: Check[] = [];
 const record = (name: string, ok: boolean, status?: number, detail?: string) => {
@@ -85,6 +75,15 @@ function headers(cookie: string, ip: string, extra: Record<string, string> = {})
 }
 
 async function main() {
+  const target = await assertDatabaseTarget({
+    url: DATABASE_URL,
+    operation: "cloud-acceptance",
+  });
+  if (target.classification.role !== "staging") {
+    throw new Error(
+      `cloud-acceptance requires staging (got ${target.classification.role})`,
+    );
+  }
   const pw = await hashPassword(PASSWORD);
   await sql.begin(async (tx) => {
     for (const [id, email, gender] of [

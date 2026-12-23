@@ -271,6 +271,27 @@ export function summarizeFailureDetection(input: {
   };
 }
 
+export function rollbackEligibility(input: {
+  writerNodeId: string;
+  fromNodeId: string;
+  toNodeId: string;
+  migrationState: string;
+}): { allowed: boolean; reason: string } {
+  // rollbackTransfer resumes the original source only while it is still the
+  // recorded writer after a failed/paused claim. A completed failover moves
+  // the writer to toNodeId and needs a fresh signed failback plan instead.
+  if (input.writerNodeId === input.fromNodeId) {
+    if (["rollback", "failed", "fencing"].includes(input.migrationState)) {
+      return { allowed: true, reason: "failed_before_cutover" };
+    }
+    return { allowed: false, reason: "no_failed_transfer_to_rollback" };
+  }
+  if (input.writerNodeId === input.toNodeId) {
+    return { allowed: false, reason: "completed_failover_requires_reverse_plan" };
+  }
+  return { allowed: false, reason: "writer_is_not_part_of_plan" };
+}
+
 export function emitFailoverAlert(
   alert: FailoverAlert,
   options: {

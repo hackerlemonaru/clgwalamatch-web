@@ -522,7 +522,7 @@ export async function prepareWriterAuthority(
       `Partition ${placement.partitionKey} is paused (${placement.migrationState})`,
     );
   }
-  const token = placement.fencingToken ?? randomUUID();
+  let token = placement.fencingToken ?? randomUUID();
   const validUntil =
     (placement.authorityValidUntil?.getTime() ?? 0) - AUTHORITY_CLOCK_SKEW_MS;
   if (placement.fencingToken === token && validUntil > Date.now() + 1000) {
@@ -577,13 +577,14 @@ export async function prepareWriterAuthority(
       );
     }
     if (
-      fresh.fencingToken === token &&
+      fresh.fencingToken &&
       (fresh.authorityValidUntil?.getTime() ?? 0) - AUTHORITY_CLOCK_SKEW_MS >
         Date.now() + 1000
     ) {
       return fresh;
     }
     placement = fresh;
+    token = fresh.fencingToken ?? randomUUID();
   }
   throw new MeshRouteError(
     "PAUSED",
@@ -605,27 +606,39 @@ async function ensureFence(
   }
   const token = placement.fencingToken ?? null;
   try {
-    const row = await adapter.readFenceRow(partitionKey);
+    let row = await adapter.readFenceRow(partitionKey);
     if (!row) {
-      await adapter.setFenceEpoch(
-        partitionKey,
-        placement.ownershipEpoch,
-        "app-router:init",
-        { fencingToken: token },
-      );
-    } else if (row.activeEpoch < placement.ownershipEpoch) {
+      try {
+        await adapter.setFenceEpoch(
+          partitionKey,
+          placement.ownershipEpoch,
+          "app-router:init",
+          { fencingToken: token },
+        );
+      } catch (error) {
+        // Concurrent first-use provisioning may initialize the same epoch.
+        // It is only safe to continue when the winning row has that epoch.
+        const fresh = await adapter.readFenceRow(partitionKey);
+        if (!fresh) throw error;
+        row = fresh;
+      }
+    }
+    if (row.activeEpoch < placement.ownershipEpoch) {
       await adapter.setFenceEpoch(
         partitionKey,
         placement.ownershipEpoch,
         "app-router:sync_fence",
         { fencingToken: token },
       );
-    } else if (row.activeEpoch > placement.ownershipEpoch) {
+      row = await adapter.readFenceRow(partitionKey);
+    }
+    if (row.activeEpoch > placement.ownershipEpoch) {
       throw new MeshRouteError(
         "PAUSED",
         `Fence epoch ${row.activeEpoch} is ahead of placement ${placement.ownershipEpoch}`,
       );
-    } else if (token) {
+    }
+    if (row.activeEpoch === placement.ownershipEpoch && token) {
       await adapter.ensureFenceToken(partitionKey, placement.ownershipEpoch, token);
     }
   } catch (error) {

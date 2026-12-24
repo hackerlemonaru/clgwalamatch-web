@@ -7,6 +7,7 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    globalSetup: ["./vitest.global-setup.ts"],
     // Integration suites share one local Postgres database (outbox, registry,
     // telemetry tables), so run files serially instead of racing each other.
     fileParallelism: false,

@@ -18,8 +18,8 @@ describe("database pool settings", () => {
   it("uses conservative defaults", () => {
     const settings = poolSettings({});
     expect(settings).toMatchObject({
-      max: 5,
-      idleTimeoutSeconds: 240,
+      max: 2,
+      idleTimeoutSeconds: 60,
       maxLifetimeSeconds: 1800,
       connectTimeoutSeconds: 15,
       statementTimeoutMs: 15000,
@@ -35,13 +35,13 @@ describe("database pool settings", () => {
     });
     expect(custom.max).toBe(8);
     expect(custom.statementTimeoutMs).toBe(5000);
-    expect(custom.idleTimeoutSeconds).toBe(240);
+    expect(custom.idleTimeoutSeconds).toBe(60);
 
     const clamped = poolSettings({
       DATABASE_POOL_MAX: "9999",
       DATABASE_STATEMENT_TIMEOUT_MS: "1",
     });
-    expect(clamped.max).toBe(50);
+    expect(clamped.max).toBe(10);
     expect(clamped.statementTimeoutMs).toBe(1000);
   });
 });

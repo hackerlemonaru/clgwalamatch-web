@@ -21,6 +21,8 @@ import {
 } from "@/lib/chatmesh/core/chat";
 import { DatabaseMesh, type Placement } from "./mesh";
 import { DatabaseNodeAdapter } from "./adapters";
+import { nodeRuntimeDatabaseUrl } from "./connection-url";
+import { recordAdapterReused, recordRegistryRefresh } from "./instrumentation";
 import { withWriterContext } from "./context";
 import { withPerf } from "@/lib/chatmesh/observability/perf";
 import {
@@ -63,8 +65,9 @@ type NodeDef = {
   permissions: string[] | null;
   capabilities: string[] | null;
   placementEligible: boolean;
+  maxPool: number;
 };
-type AppMeshContext = {
+export type AppMeshContext = {
   mode: "mesh";
   mesh: DatabaseMesh;
   control: Database;
@@ -72,11 +75,14 @@ type AppMeshContext = {
   nodes: NodeDef[];
   initialNodeId: string | null;
   registryVersion: string;
+  /** Hash of the effective node set/URLs/pool caps; detects env credential swaps. */
+  contextKey: string;
   loadedAt: number;
 };
 
 const globalForRouter = globalThis as unknown as {
-  __cwmAppMesh?: Promise<AppMeshContext>;
+  __cwmAppMesh?: AppMeshContext;
+  __cwmAppMeshRefresh?: Promise<AppMeshContext>;
   __cwmAppMeshKey?: string;
   __cwmEnvKey?: string;
   __cwmProvisioned?: Map<string, { writer: string; epoch: number }>;
@@ -186,6 +192,31 @@ function nodeWeight(row: { config: unknown }): number {
   return Math.max(0, Math.min(100, raw));
 }
 
+/** Conservative per-node pool cap: default 2, bounded 1..10. */
+function nodeMaxPool(row: { config: unknown }): number {
+  const config = (row.config ?? {}) as Record<string, unknown>;
+  const raw = Number(config.maxPool ?? 2);
+  if (!Number.isFinite(raw)) return 2;
+  return Math.max(1, Math.min(10, Math.round(raw)));
+}
+
+/**
+ * Single version formula for both initial load and refresh. Callers must pass
+ * the same filtered chat-store rows; realtime-only and compute-only registry
+ * rows do not invalidate the mesh context.
+ */
+function registryVersionOf(
+  rows: { id: string; version: number; state: string; config: unknown }[],
+): string {
+  return rows
+    .map(
+      (row) =>
+        `${row.id}:${row.version}:${row.state}:${nodeWeight(row)}:${nodeMaxPool(row)}`,
+    )
+    .sort()
+    .join(",");
+}
+
 function stringArray(value: unknown): string[] | null {
   if (!Array.isArray(value)) return null;
   return value.filter((item): item is string => typeof item === "string");
@@ -227,6 +258,7 @@ function defFromRow(row: typeof providerNodes.$inferSelect, url: string): NodeDe
     capabilities: stringArray(config.capabilities),
     placementEligible:
       config.placementEligible !== false && config.quotaExhausted !== true,
+    maxPool: nodeMaxPool(row),
   };
 }
 
@@ -236,7 +268,7 @@ function defFromRow(row: typeof providerNodes.$inferSelect, url: string): NodeDe
  * runtime. Nodes in draining/retired/read_only/quarantined stay connected only
  * so existing placements remain readable/stable until a validated migration.
  */
-async function loadContext(): Promise<AppMeshContext> {
+async function loadContext(previous?: AppMeshContext): Promise<AppMeshContext> {
   if (!meshAppRoutingEnabled()) {
     throw new MeshRouteError("CONFIG", "ChatMesh app routing is not enabled");
   }
@@ -288,7 +320,17 @@ async function loadContext(): Promise<AppMeshContext> {
       );
     }
     seenIds.add(row.id);
-    nodes.push(defFromRow(row, url));
+    nodes.push(
+      defFromRow(
+        row,
+        nodeRuntimeDatabaseUrl({
+          id: row.id,
+          name: row.name,
+          directUrl: url,
+          config: nodeConfig(row),
+        }),
+      ),
+    );
   }
   // Registry-discovered nodes not already supplied by explicit env definitions.
   for (const row of registryRows) {
@@ -301,7 +343,15 @@ async function loadContext(): Promise<AppMeshContext> {
     if (row.state === "retired" && !nodesWithPlacements.has(row.id)) continue;
     const url = resolveRegistryNodeUrl(row);
     if (!url) continue;
-    const def = defFromRow(row, url);
+    const def = defFromRow(
+      row,
+      nodeRuntimeDatabaseUrl({
+        id: row.id,
+        name: row.name,
+        directUrl: url,
+        config: nodeConfig(row),
+      }),
+    );
     // Ineligible contributed nodes connect only when they still own partitions
     // that need stable access until migration; otherwise they are not loaded.
     if (!isPlacementEligible(def) && !nodesWithPlacements.has(row.id)) continue;
@@ -309,21 +359,33 @@ async function loadContext(): Promise<AppMeshContext> {
     nodes.push(def);
   }
   const adapters = new Map<string, DatabaseNodeAdapter>();
-  for (const node of nodes) {
-    const config = (registryRows.find((r) => r.id === node.id)?.config ?? {}) as Record<
-      string,
-      unknown
-    >;
-    const maxPool = Math.max(1, Math.min(10, Number(config.maxPool ?? 5) || 5));
-    adapters.set(
-      node.id,
-      new DatabaseNodeAdapter({
-        id: node.id,
-        name: node.name,
-        url: node.url,
-        maxPool,
-      }),
-    );
+  try {
+    for (const node of nodes) {
+      const existing = previous?.adapters.get(node.id);
+      if (existing && existing.url === node.url && existing.maxPool === node.maxPool) {
+        adapters.set(node.id, existing);
+        recordAdapterReused();
+        continue;
+      }
+      adapters.set(
+        node.id,
+        new DatabaseNodeAdapter({
+          id: node.id,
+          name: node.name,
+          url: node.url,
+          maxPool: node.maxPool,
+        }),
+      );
+    }
+  } catch (error) {
+    // A failed context build must not leak pools that were created before the
+    // failure; adapters reused from the live context are left untouched.
+    for (const [id, adapter] of adapters) {
+      if (previous?.adapters.get(id) !== adapter) {
+        void adapter.drainAndClose().catch(() => undefined);
+      }
+    }
+    throw error;
   }
   const mesh = new DatabaseMesh({ controlDb: control, nodes: [...adapters.values()] });
   const initialRaw = process.env.CHATMESH_APP_INITIAL_NODE ?? null;
@@ -336,10 +398,29 @@ async function loadContext(): Promise<AppMeshContext> {
       `CHATMESH_APP_INITIAL_NODE ${initialRaw} does not match a configured node`,
     );
   }
-  const registryVersion = registryRows
-    .map((row) => `${row.id}:${row.version}:${row.state}:${nodeWeight(row)}`)
-    .sort()
-    .join(",");
+  const registryVersion = registryVersionOf(registryRows);
+  const contextKey = createHash("sha256")
+    .update(
+      JSON.stringify({
+        initialNodeId: initial?.id ?? null,
+        nodes: nodes
+          .map((node) => ({
+            id: node.id,
+            name: node.name,
+            version: node.version,
+            state: node.state,
+            weight: node.weight,
+            maxPool: node.maxPool,
+            roles: node.roles,
+            placementEligible: node.placementEligible,
+            permissions: node.permissions,
+            capabilities: node.capabilities,
+            urlHash: createHash("sha256").update(node.url).digest("hex"),
+          }))
+          .sort((a, b) => a.id.localeCompare(b.id)),
+      }),
+    )
+    .digest("hex");
   return {
     mode: "mesh",
     mesh,
@@ -348,6 +429,7 @@ async function loadContext(): Promise<AppMeshContext> {
     nodes,
     initialNodeId: initial?.id ?? null,
     registryVersion,
+    contextKey,
     loadedAt: Date.now(),
   };
 }
@@ -357,44 +439,82 @@ const NODE_REFRESH_MS = Math.max(
   Number(process.env.CHATMESH_NODE_REFRESH_MS ?? 30_000) || 30_000,
 );
 
+async function performRefresh(input: {
+  forceBuild: boolean;
+  checkFreshness: boolean;
+}): Promise<AppMeshContext> {
+  const startedAt = Date.now();
+  const previous = globalForRouter.__cwmAppMesh;
+  try {
+    if (
+      input.checkFreshness &&
+      previous &&
+      Date.now() - previous.loadedAt < NODE_REFRESH_MS
+    ) {
+      return previous;
+    }
+    // B107: initial load and refresh use the same filtered loader and
+    // contextKey. Realtime-only and compute-only registry rows are excluded;
+    // URL or credential changes are part of contextKey even when the registry
+    // version does not change.
+    const next = await loadContext(previous);
+    if (previous && next.contextKey === previous.contextKey) {
+      previous.loadedAt = Date.now();
+      recordRegistryRefresh({ durationMs: Date.now() - startedAt, changed: false });
+      return previous;
+    }
+    const retired = previous
+      ? [...previous.adapters.entries()]
+          .filter(([id, adapter]) => next.adapters.get(id) !== adapter)
+          .map(([, adapter]) => adapter)
+      : [];
+    globalForRouter.__cwmAppMesh = next;
+    globalForRouter.__cwmAppMeshKey = next.contextKey;
+    recordRegistryRefresh({
+      durationMs: Date.now() - startedAt,
+      changed: true,
+    });
+    for (const adapter of retired) {
+      void adapter.drainAndClose().catch((error) => {
+        console.error("[chatmesh-mesh-retire]", adapter.id, String(error).slice(0, 200));
+      });
+    }
+    return next;
+  } catch (error) {
+    recordRegistryRefresh({
+      durationMs: Date.now() - startedAt,
+      changed: false,
+      failed: true,
+    });
+    throw error;
+  }
+}
+
 /**
  * Refreshes the registry view at runtime. New eligible nodes become usable,
- * draining/retired nodes stop receiving new placements, and removed pools are
- * closed after the context is swapped. Existing placement ownership is never
- * moved implicitly.
+ * draining/retired nodes stop receiving new placements, unchanged adapters are
+ * reused, and replaced/removed pools drain in-flight transactions before close.
+ * Concurrent callers share one single-flight refresh; a failed load clears the
+ * in-flight promise so a later call can recover. Existing placement ownership
+ * is never moved implicitly.
  */
 export async function refreshAppMeshContext(force = false): Promise<AppMeshContext> {
-  const pending = globalForRouter.__cwmAppMesh;
-  const ctx = pending ? await pending : null;
-  if (ctx && !force && Date.now() - ctx.loadedAt < NODE_REFRESH_MS) return ctx;
-  const control = getDb();
-  const rows = await control
-    .select({
-      id: providerNodes.id,
-      version: providerNodes.version,
-      state: providerNodes.state,
-      config: providerNodes.config,
-    })
-    .from(providerNodes);
-  const key = rows
-    .map((r) => `${r.id}:${r.version}:${r.state}:${nodeWeight(r)}`)
-    .sort()
-    .join(",");
-  if (ctx && !force && key === ctx.registryVersion) {
-    ctx.loadedAt = Date.now();
-    return ctx;
+  if (globalForRouter.__cwmAppMeshRefresh) {
+    return globalForRouter.__cwmAppMeshRefresh;
   }
-  const next = await loadContext();
-  if (ctx) {
-    const removed = [...ctx.adapters.keys()].filter((id) => !next.adapters.has(id));
-    for (const id of removed) {
-      const adapter = ctx.adapters.get(id);
-      if (adapter) void adapter.close();
+  const previous = globalForRouter.__cwmAppMesh;
+  if (!force && previous && Date.now() - previous.loadedAt < NODE_REFRESH_MS) {
+    return previous;
+  }
+  const promise = performRefresh({ forceBuild: force, checkFreshness: !force });
+  globalForRouter.__cwmAppMeshRefresh = promise;
+  try {
+    return await promise;
+  } finally {
+    if (globalForRouter.__cwmAppMeshRefresh === promise) {
+      globalForRouter.__cwmAppMeshRefresh = undefined;
     }
   }
-  globalForRouter.__cwmAppMesh = Promise.resolve(next);
-  globalForRouter.__cwmAppMeshKey = key;
-  return next;
 }
 
 /** Returns the loaded mesh context (throws CONFIG on bad/missing configuration). */
@@ -402,25 +522,35 @@ export async function getAppMeshContext(): Promise<AppMeshContext> {
   if (!meshAppRoutingEnabled()) {
     throw new MeshRouteError("CONFIG", "ChatMesh app routing is not enabled");
   }
-  const envKey = [
-    process.env.CHATMESH_DB_NODES ?? "",
-    ...Array.from(
-      { length: 4 },
-      (_, i) => process.env[`CHATMESH_DB_NODE_${i + 1}_URL`] ?? "",
-    ),
-    process.env.CHAT_NEON_DATABASE_URL_2 ?? "",
-    process.env.CHAT_NEON_DATABASE_URL_3B ?? "",
-    process.env.CHATMESH_APP_INITIAL_NODE ?? "",
-    process.env.DATABASE_URL ?? "",
-  ].join("|");
-  if (!globalForRouter.__cwmAppMesh || globalForRouter.__cwmEnvKey !== envKey) {
-    globalForRouter.__cwmEnvKey = envKey;
-    globalForRouter.__cwmAppMeshKey = envKey;
-    globalForRouter.__cwmAppMesh = loadContext();
+  // Hash all database-related env values so credential/URL replacement is
+  // detected immediately without logging or exposing the values.
+  const envKey = createHash("sha256")
+    .update(
+      JSON.stringify({
+        init: process.env.CHATMESH_APP_INITIAL_NODE ?? "",
+        vars: Object.keys(process.env)
+          .filter(
+            (key) =>
+              /DATABASE|NEON|POSTGRES|^CHATMESH_DB_|^CHATMESH_.*_URL$/i.test(key) ||
+              key === "CHATMESH_DB_NODES",
+          )
+          .sort()
+          .map((key) => [key, process.env[key] ?? ""]),
+      }),
+    )
+    .digest("hex");
+  const envChanged = globalForRouter.__cwmEnvKey !== envKey;
+  if (envChanged) {
+    globalForRouter.__cwmEnvKey = undefined;
     globalForRouter.__cwmProvisioned = new Map();
     globalForRouter.__cwmProvisioning = new Map();
   }
-  const ctx = await globalForRouter.__cwmAppMesh;
+  if (!globalForRouter.__cwmAppMesh || envChanged) {
+    const ctx = await refreshAppMeshContext(true);
+    globalForRouter.__cwmEnvKey = envKey;
+    return ctx;
+  }
+  const ctx = globalForRouter.__cwmAppMesh;
   if (Date.now() - ctx.loadedAt >= NODE_REFRESH_MS) {
     return refreshAppMeshContext();
   }
@@ -429,14 +559,17 @@ export async function getAppMeshContext(): Promise<AppMeshContext> {
 
 /** Test/CLI seam: closes pools and clears cached context. */
 export async function resetAppMeshForTests(close = true): Promise<void> {
-  const pending = globalForRouter.__cwmAppMesh;
+  const inflight = globalForRouter.__cwmAppMeshRefresh;
+  if (inflight) await inflight.catch(() => null);
+  const ctx = globalForRouter.__cwmAppMesh;
   globalForRouter.__cwmAppMesh = undefined;
+  globalForRouter.__cwmAppMeshRefresh = undefined;
   globalForRouter.__cwmAppMeshKey = undefined;
+  globalForRouter.__cwmEnvKey = undefined;
   provisioned().clear();
   provisioning().clear();
-  if (pending && close) {
-    const ctx = await pending.catch(() => null);
-    if (ctx) await Promise.all([...ctx.adapters.values()].map((a) => a.close()));
+  if (ctx && close) {
+    await Promise.all([...ctx.adapters.values()].map((a) => a.close()));
   }
 }
 

@@ -2,8 +2,9 @@
  * Postgres pool settings derived from the environment.
  *
  * Serverless fan-out multiplies connections: the default cap is intentionally
- * small (5) and every socket has a statement timeout so a stuck query cannot
- * hold a connection for the whole invocation lifetime.
+ * conservative (2 per node per instance) and every socket has a statement
+ * timeout so a stuck query cannot hold a connection for the whole invocation.
+ * Increase only after measured connection and latency results.
  */
 export type PoolSettings = {
   max: number;
@@ -32,8 +33,10 @@ function intEnv(
 
 export function poolSettings(env: EnvLike = process.env): PoolSettings {
   return {
-    max: intEnv(env, "DATABASE_POOL_MAX", 5, 1, 50),
-    idleTimeoutSeconds: intEnv(env, "DATABASE_POOL_IDLE_SECONDS", 240, 10, 600),
+    max: intEnv(env, "DATABASE_POOL_MAX", 2, 1, 10),
+    // Short idle timeout bounds stale sockets held across Fluid Compute pauses;
+    // postgres.js reconnects on the next query when a socket is gone.
+    idleTimeoutSeconds: intEnv(env, "DATABASE_POOL_IDLE_SECONDS", 60, 10, 600),
     maxLifetimeSeconds: intEnv(env, "DATABASE_POOL_LIFETIME_SECONDS", 1800, 60, 3600),
     connectTimeoutSeconds: intEnv(env, "DATABASE_CONNECT_TIMEOUT_SECONDS", 15, 2, 60),
     statementTimeoutMs: intEnv(

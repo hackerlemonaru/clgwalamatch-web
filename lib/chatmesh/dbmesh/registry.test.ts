@@ -26,6 +26,7 @@ const DB_B = `cwm_reg_b_${suffix}`;
 const DB_C = `cwm_reg_c_${suffix}`;
 
 function replaceDbName(baseUrl: string, name: string): string {
+  if (!baseUrl) return "";
   const url = new URL(baseUrl);
   url.pathname = `/${name}`;
   return url.toString();

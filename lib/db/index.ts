@@ -3,6 +3,7 @@ import postgres from "postgres";
 import { markDbAttempt } from "./health";
 import { recordDbQuery } from "./metrics";
 import { poolSettings } from "./pool-config";
+import { controlRuntimeDatabaseUrl } from "@/lib/chatmesh/dbmesh/connection-url";
 import {
   instrumentPostgresClient,
   traceQueryDispatched,
@@ -22,10 +23,12 @@ const globalForDb = globalThis as unknown as {
 };
 
 function createDb() {
-  const url = process.env.DATABASE_URL;
+  // Runtime reads DATABASE_POOL_URL when set and valid; migrations, backups and
+  // session-dependent scripts keep using the direct DATABASE_URL.
+  const url = controlRuntimeDatabaseUrl(process.env);
   if (!url) {
     throw new Error(
-      "DATABASE_URL is not set. Copy .env.example to .env.local (or run docker compose up) and try again.",
+      "DATABASE_URL (or DATABASE_POOL_URL) is not set. Copy .env.example to .env.local (or run docker compose up) and try again.",
     );
   }
 
@@ -46,6 +49,7 @@ function createDb() {
       connect_timeout: pool.connectTimeoutSeconds,
       max_lifetime: pool.maxLifetimeSeconds,
       connection: {
+        application_name: "chatmesh-control",
         statement_timeout: pool.statementTimeoutMs,
         idle_in_transaction_session_timeout: pool.idleInTransactionTimeoutMs,
       },

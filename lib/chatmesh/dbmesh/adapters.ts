@@ -6,42 +6,84 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import type { Database } from "@/lib/db";
 import * as schema from "@/lib/db/schema";
 import {
+  classifySqlError,
   instrumentPostgresClient,
   traceQueryDispatched,
 } from "@/lib/chatmesh/observability/request-trace";
+import { recordAdapterCreated, recordAdapterRetired } from "./instrumentation";
 
 export type DatabaseNodeConfig = {
   id: string;
   name?: string;
   url: string;
   maxPool?: number;
+  /** How long retirement waits for in-flight transactions before closing. */
+  drainTimeoutMs?: number;
+};
+
+export type DatabaseNodeAdapterStats = {
+  id: string;
+  name: string;
+  maxPool: number;
+  retired: boolean;
+  retiredAt: number | null;
+  closedAt: number | null;
+  drainTimedOut: boolean;
+  activeTransactions: number;
+  totalTransactions: number;
+  maxActiveTransactions: number;
+  transactionErrors: number;
+  transactionLatencyMs: number;
+  lastSqlErrorClass: string | null;
+  createdAt: number;
 };
 
 /**
  * Dedicated per-node connection adapter (Task 4). Each DatabaseMesh node gets
- * its own pool; no query can accidentally use another node's DATABASE_URL.
+ * its own small pool; no query can accidentally use another node's URL.
+ * Runtime transactions are counted so a replaced adapter can drain them
+ * before its sockets are closed.
  */
 export class DatabaseNodeAdapter {
   readonly id: string;
   readonly name: string;
   readonly url: string;
+  readonly maxPool: number;
+  readonly createdAt = Date.now();
   readonly sql: ReturnType<typeof postgres>;
   readonly db: Database;
+  private readonly drainTimeoutMs: number;
+  retired = false;
+  retiredAt: number | null = null;
+  closedAt: number | null = null;
+  drainTimedOut = false;
+  retirement: Promise<void> | null = null;
+  private activeTransactions = 0;
+  private totalTransactions = 0;
+  private maxActiveTransactions = 0;
+  private transactionErrors = 0;
+  private transactionLatencyMs = 0;
+  private lastSqlErrorClass: string | null = null;
 
   constructor(config: DatabaseNodeConfig) {
     this.id = config.id;
     this.name = config.name ?? config.id;
     this.url = config.url;
+    this.maxPool = Math.max(1, Math.min(10, Math.round(config.maxPool ?? 2)));
+    this.drainTimeoutMs = Math.max(0, config.drainTimeoutMs ?? 30_000);
+    const applicationName = `chatmesh-node:${this.name}`.slice(0, 63);
     this.sql = instrumentPostgresClient(
       postgres(config.url, {
-        max: config.maxPool ?? 5,
-        // Neon direct endpoints from India occasionally take >10s to connect;
-        // keep pooled sockets warm long enough to span transfer phases.
+        max: this.maxPool,
+        // Neon endpoints from India occasionally take >10s to connect.
         connect_timeout: 30,
+        // 60s bounds stale sockets after Fluid Compute pauses; postgres.js
+        // reconnects on the next query when a socket is gone.
         idle_timeout: 60,
         prepare: false,
         onnotice: () => undefined,
         connection: {
+          application_name: applicationName,
           statement_timeout: 30_000,
           idle_in_transaction_session_timeout: 60_000,
         },
@@ -50,7 +92,63 @@ export class DatabaseNodeAdapter {
         },
       }),
     );
-    this.db = drizzle(this.sql, { schema, casing: "snake_case" }) as unknown as Database;
+    const rawDb = drizzle(this.sql, {
+      schema,
+      casing: "snake_case",
+    }) as unknown as Database;
+    this.db = new Proxy(rawDb as object, {
+      get: (target, prop) => {
+        if (prop === "transaction") {
+          return (...args: unknown[]) => {
+            if (this.retired) {
+              return Promise.reject(new Error(`mesh_adapter_retired:${this.id}`));
+            }
+            this.activeTransactions += 1;
+            this.totalTransactions += 1;
+            if (this.activeTransactions > this.maxActiveTransactions) {
+              this.maxActiveTransactions = this.activeTransactions;
+            }
+            const startedAt = performance.now();
+            const result = (
+              rawDb.transaction as unknown as (...a: unknown[]) => Promise<unknown>
+            ).apply(rawDb, args);
+            return Promise.resolve(result)
+              .catch((error: unknown) => {
+                this.transactionErrors += 1;
+                this.lastSqlErrorClass = classifySqlError(error).className;
+                throw error;
+              })
+              .finally(() => {
+                this.transactionLatencyMs +=
+                  Math.round((performance.now() - startedAt) * 100) / 100;
+                this.activeTransactions = Math.max(0, this.activeTransactions - 1);
+              });
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(rawDb) : value;
+      },
+    }) as Database;
+    recordAdapterCreated();
+  }
+
+  getStats(): DatabaseNodeAdapterStats {
+    return {
+      id: this.id,
+      name: this.name,
+      maxPool: this.maxPool,
+      retired: this.retired,
+      retiredAt: this.retiredAt,
+      closedAt: this.closedAt,
+      drainTimedOut: this.drainTimedOut,
+      activeTransactions: this.activeTransactions,
+      totalTransactions: this.totalTransactions,
+      maxActiveTransactions: this.maxActiveTransactions,
+      transactionErrors: this.transactionErrors,
+      transactionLatencyMs: this.transactionLatencyMs,
+      lastSqlErrorClass: this.lastSqlErrorClass,
+      createdAt: this.createdAt,
+    };
   }
 
   async ping(): Promise<boolean> {
@@ -171,8 +269,32 @@ export class DatabaseNodeAdapter {
     return (await this.readFenceRow(partitionKey))?.fencingToken ?? null;
   }
 
+  /**
+   * Stops new transactions, waits for admitted transactions to finish (bounded
+   * by drainTimeoutMs), then ends the pool. Idempotent and safe to call on a
+   * replaced or removed adapter.
+   */
+  drainAndClose(timeoutMs = this.drainTimeoutMs): Promise<void> {
+    if (!this.retired) {
+      this.retired = true;
+      this.retiredAt = Date.now();
+      recordAdapterRetired();
+    }
+    if (this.retirement) return this.retirement;
+    this.retirement = (async () => {
+      const deadline = Date.now() + Math.max(0, timeoutMs);
+      while (this.activeTransactions > 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      if (this.activeTransactions > 0) this.drainTimedOut = true;
+      await this.sql.end({ timeout: 3 }).catch(() => undefined);
+      this.closedAt = Date.now();
+    })();
+    return this.retirement;
+  }
+
   async close(): Promise<void> {
-    await this.sql.end({ timeout: 3 }).catch(() => undefined);
+    await this.drainAndClose();
   }
 }
 

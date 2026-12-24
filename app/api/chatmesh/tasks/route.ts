@@ -12,6 +12,7 @@ import { perfSnapshot } from "@/lib/chatmesh/observability/perf";
 import { snapshotDbMetrics } from "@/lib/db/metrics";
 import { snapshotProviderMetrics } from "@/lib/chatmesh/infra/provider-metrics";
 import { runDbProbe } from "@/lib/chatmesh/observability/db-probe";
+import { snapshotMeshRuntimeMetrics } from "@/lib/chatmesh/dbmesh/instrumentation";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -75,6 +76,19 @@ async function runTask(
   if (task === "diagnostics") {
     await validateCloudTarget("cloud-diagnostics");
     const db = await runDbProbe();
+    let mesh: ReturnType<typeof snapshotMeshRuntimeMetrics> & { error?: string } =
+      snapshotMeshRuntimeMetrics();
+    try {
+      const { getAppMeshContext } = await import("@/lib/chatmesh/dbmesh/app-router");
+      await getAppMeshContext();
+      mesh = snapshotMeshRuntimeMetrics();
+    } catch (error) {
+      mesh = {
+        ...mesh,
+        error:
+          error instanceof Error ? error.message.slice(0, 160) : "mesh_context_failed",
+      };
+    }
     const vercelId = request?.headers.get("x-vercel-id") ?? null;
     const regionParts = vercelId ? vercelId.split("::") : [];
     return {
@@ -90,6 +104,7 @@ async function runTask(
         platform: process.platform,
       },
       db,
+      mesh,
       phases: perfSnapshot(true),
       dbMetrics: snapshotDbMetrics(),
       providers: snapshotProviderMetrics(),

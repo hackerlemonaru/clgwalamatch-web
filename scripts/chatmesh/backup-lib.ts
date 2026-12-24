@@ -1112,10 +1112,13 @@ export async function restoreEncryptedStream(input: {
       };
       columnCache.set(table, meta);
     }
-    for (const row of rows) {
+    if (rows.length > 0) {
+      // One set-based insert per dump chunk. The previous row-by-row path did
+      // one round trip per row, which is tens of minutes for a remote restore
+      // target and exceeded the target's connection lifetime at ~13k rows.
       await tx.unsafe(
-        `insert into "${table}" (${meta.columnList}) ${meta.overriding}select ${meta.columnList} from jsonb_populate_record(null::"${table}", $1::text::jsonb)`,
-        [JSON.stringify(row)],
+        `insert into "${table}" (${meta.columnList}) ${meta.overriding}select ${meta.columnList} from jsonb_populate_recordset(null::"${table}", $1::text::jsonb)`,
+        [JSON.stringify(rows)],
       );
     }
     restoredCounts[table] = (restoredCounts[table] ?? 0) + rows.length;

@@ -211,6 +211,26 @@ export async function applyReplicationChanges(
       }
       const data = change.rowData;
       if (!data) continue;
+      // Outbox rows are disposable, content-free realtime hints. A target may
+      // already hold a pending hint (leased/coalesced) for the same recipient
+      // from another partition, which collides with the partial unique index
+      // outbox_events_pending_dedupe_unique. The incoming canonical hint
+      // supersedes that pending hint; publish the old one instead of failing
+      // the whole partition batch. Canonical messages/events stay fail-closed.
+      if (
+        change.tableName === "outbox_events" &&
+        data.status === "pending" &&
+        typeof data.dedupe_key === "string" &&
+        data.dedupe_key.length > 0
+      ) {
+        await tx.unsafe(
+          `update outbox_events
+              set status = 'published', published_at = now(),
+                  last_error = 'superseded_by_replication'
+            where dedupe_key = $1 and status = 'pending' and id <> $2::uuid`,
+          [data.dedupe_key, String(data.id)],
+        );
+      }
       const columns = Object.keys(data);
       const nonPk = columns.filter((col) => !pk.includes(col));
       const updates = nonPk

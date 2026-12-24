@@ -18,9 +18,11 @@ import postgres from "postgres";
 import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
 import { resolveClusterNodeUrl } from "@/lib/chatmesh/backup/node-url";
 import {
+  evaluateCheckpointEvidence,
   evaluateConversationIntegrity,
-  writerChangeHighWaterMark,
+  evaluateReplicaConversation,
   type ConversationCheckInput,
+  type PartitionLogRange,
 } from "@/lib/chatmesh/dbmesh/distributed-integrity";
 
 function arg(name: string, fallback = ""): string {
@@ -39,6 +41,15 @@ type Placement = {
   ownership_epoch: string | number;
   migration_state: string;
   replication_state: string;
+  version: number;
+  route_epoch: number;
+};
+type OwnershipKey = {
+  writer_node_id: string | null;
+  canonical_node_id: string | null;
+  ownership_epoch: string;
+  version: number;
+  route_epoch: number;
 };
 type RegistryRow = {
   id: string;
@@ -67,6 +78,8 @@ type NodeAnalysis = {
   error?: string;
   conversations: Map<string, ConversationCheckInput & { partitionKey: string }>;
   changeHeads: Map<string, number>;
+  partitionLogs: Map<string, PartitionLogRange>;
+  baselines: Map<string, { verified: boolean; baselineEpoch: number }>;
   changeLogSequenceLast: number;
   fences: Map<string, number>;
   checkpoints: Map<
@@ -94,6 +107,8 @@ async function analyzeNode(input: {
     reachable: false,
     conversations: new Map(),
     changeHeads: new Map(),
+    partitionLogs: new Map(),
+    baselines: new Map(),
     changeLogSequenceLast: 0,
     fences: new Map(),
     checkpoints: new Map(),
@@ -118,7 +133,12 @@ async function analyzeNode(input: {
     prepare: false,
     fetch_types: false,
   });
+  let txOpen = false;
   try {
+    // B114: one consistent read-only snapshot per node so conversations,
+    // checkpoints, baselines, sequence bounds and event retention agree.
+    await sql.unsafe("begin transaction isolation level repeatable read read only");
+    txOpen = true;
     await sql`select 1`;
     const tableCount = await sql<{ c: number }[]>`
       select count(*)::int as c
@@ -169,10 +189,12 @@ async function analyzeNode(input: {
             conversation_id: string;
             messages_count: number;
             duplicate_client_ids: number;
+            tombstoned_messages: number;
           }[]
         >`
           select m.match_id::text as conversation_id,
                  count(*)::int as messages_count,
+                 count(*) filter (where m.deleted_at is not null)::int as tombstoned_messages,
                  (select count(*)::int from (
                     select client_id from messages m2
                     where m2.match_id = m.match_id and client_id is not null
@@ -244,10 +266,30 @@ async function analyzeNode(input: {
         `
       : [];
     const inboxMap = new Map(inboxRows.map((row) => [row.conversation_id, row]));
+    // B114: a missing message row is only an orphan violation when the sender
+    // is still an active account. Erased/deleted accounts and tombstones are
+    // classified separately instead of being hidden or mislabeled.
     const orphanRows = conversationIds.length
-      ? await sql<{ conversation_id: string; orphans: number }[]>`
-          select e.conversation_id::text as conversation_id, count(*)::int as orphans
+      ? await sql<
+          {
+            conversation_id: string;
+            active_orphans: number;
+            erased_events: number;
+          }[]
+        >`
+          select e.conversation_id::text as conversation_id,
+                 count(*) filter (
+                   where u.id is not null
+                     and u.deleted_at is null
+                     and coalesce(u.account_status, 'active') not in ('deleted', 'erased')
+                 )::int as active_orphans,
+                 count(*) filter (
+                   where u.id is null
+                      or u.deleted_at is not null
+                      or coalesce(u.account_status, 'active') in ('deleted', 'erased')
+                 )::int as erased_events
           from message_events e
+          left join users u on u.id = e.payload->'message'->>'senderId'
           where e.conversation_id = any(${conversationIdArray}::uuid[])
             and e.type = 'message.created'
             and e.entity_id is not null
@@ -256,7 +298,10 @@ async function analyzeNode(input: {
         `
       : [];
     const orphanMap = new Map(
-      orphanRows.map((row) => [row.conversation_id, row.orphans]),
+      orphanRows.map((row) => [row.conversation_id, row.active_orphans]),
+    );
+    const erasedEventMap = new Map(
+      orphanRows.map((row) => [row.conversation_id, row.erased_events]),
     );
 
     for (const conversationId of conversationIds) {
@@ -270,6 +315,7 @@ async function analyzeNode(input: {
         partitionKey: partitionForConversation(conversationId),
         streamPresent: Boolean(stream),
         streamLastSequence: stream ? stream.last : null,
+        minReplaySequence: stream?.minReplay ?? 1,
         eventsCount: Number(event?.events_count ?? 0),
         eventsMinSequence:
           event?.min_seq === null || event?.min_seq === undefined
@@ -290,6 +336,8 @@ async function analyzeNode(input: {
         receiptEvents: Number(receipt?.receipt_events ?? 0),
         maxReceiptSequence: receipt?.max_receipt_seq ?? null,
         orphanCreatedEvents: Number(orphanMap.get(conversationId) ?? 0),
+        erasedCreatedEvents: Number(erasedEventMap.get(conversationId) ?? 0),
+        tombstonedMessages: Number(msg?.tombstoned_messages ?? 0),
       });
     }
 
@@ -308,28 +356,54 @@ async function analyzeNode(input: {
       // Older/partial schemas may not expose the sequence; fall back below.
     }
     analysis.changeLogSequenceLast = sequenceLast;
-    const headRows = await sql<{ partition_key: string; max_id: string | number }[]>`
-      select partition_key, coalesce(max(id), 0) as max_id
-      from replication_changes group by partition_key
+    // B112: partition-specific remaining log range. The global sequence value
+    // is only an upper bound and is not used as checkpoint proof by itself.
+    const rangeRows = await sql<
+      {
+        partition_key: string;
+        min_id: string | number;
+        max_id: string | number;
+        row_count: number;
+      }[]
+    >`
+      select partition_key,
+             min(id) as min_id,
+             max(id) as max_id,
+             count(*)::int as row_count
+        from replication_changes
+       group by partition_key
     `;
-    for (const row of headRows) {
-      analysis.changeHeads.set(
-        row.partition_key,
-        writerChangeHighWaterMark(Number(row.max_id), sequenceLast),
-      );
+    for (const row of rangeRows) {
+      const range: PartitionLogRange = {
+        minId: Number(row.min_id),
+        maxId: Number(row.max_id),
+        rowCount: Number(row.row_count),
+      };
+      analysis.partitionLogs.set(row.partition_key, range);
+      analysis.changeHeads.set(row.partition_key, range.maxId);
     }
-    if (sequenceLast > 0) {
-      const checkpointPartitions = await sql<{ partition_key: string }[]>`
-        select distinct partition_key from replication_target_checkpoints
+    try {
+      const baselineRows = await sql<
+        {
+          partition_key: string;
+          source_node_id: string;
+          baseline_epoch: string | number;
+          verified: boolean;
+        }[]
+      >`
+        select partition_key, source_node_id::text as source_node_id,
+               baseline_epoch, verified
+          from replication_baselines
       `;
-      for (const row of checkpointPartitions) {
-        if (!analysis.changeHeads.has(row.partition_key)) {
-          analysis.changeHeads.set(
-            row.partition_key,
-            writerChangeHighWaterMark(0, sequenceLast),
-          );
-        }
+      for (const row of baselineRows) {
+        analysis.baselines.set(`${row.partition_key}:${row.source_node_id}`, {
+          verified: Boolean(row.verified),
+          baselineEpoch: Number(row.baseline_epoch),
+        });
       }
+    } catch {
+      // Older schemas may not have the baseline table; checkpoint proof then
+      // requires the partition log or control acknowledgment.
     }
     const fenceRows = await sql<
       { partition_key: string; active_epoch: string | number }[]
@@ -365,6 +439,7 @@ async function analyzeNode(input: {
     analysis.error = error instanceof Error ? error.message.slice(0, 200) : "unknown";
     return analysis;
   } finally {
+    if (txOpen) await sql.unsafe("rollback").catch(() => undefined);
     await sql.end({ timeout: 2 }).catch(() => undefined);
   }
 }
@@ -386,10 +461,14 @@ async function main() {
     prepare: false,
     fetch_types: false,
   });
+  let controlTxOpen = false;
   try {
+    // B114: control reads share one consistent read-only snapshot.
+    await control.unsafe("begin transaction isolation level repeatable read read only");
+    controlTxOpen = true;
     const placements = await control<Placement[]>`
       select partition_key, writer_node_id, canonical_node_id, ownership_epoch,
-             migration_state, replication_state
+             migration_state, replication_state, version, route_epoch
       from database_placements order by partition_key
     `;
     const registry = await control<RegistryRow[]>`
@@ -401,6 +480,8 @@ async function main() {
              last_change_id, updated_at
       from partition_replication_state order by partition_key, target_node_id
     `;
+    await control.unsafe("rollback");
+    controlTxOpen = false;
     const registryById = new Map(registry.map((row) => [row.id, row]));
     const neededIds = new Set<string>();
     for (const p of placements) {
@@ -426,6 +507,62 @@ async function main() {
       if (!analysis.reachable)
         failures.push(`node_unreachable:${row.name}:${analysis.error ?? ""}`);
       if (!analysis.tablesPresent) failures.push(`node_tables_missing:${row.name}`);
+    }
+
+    // B114: detect concurrent ownership changes that happened while the node
+    // snapshots were read. A fresh connection sees committed state after the
+    // reads; any difference invalidates this run as a clean authority check.
+    const ownershipBefore = new Map<string, OwnershipKey>(
+      placements.map((p) => [
+        p.partition_key,
+        {
+          writer_node_id: p.writer_node_id,
+          canonical_node_id: p.canonical_node_id,
+          ownership_epoch: String(p.ownership_epoch),
+          version: Number(p.version),
+          route_epoch: Number(p.route_epoch),
+        },
+      ]),
+    );
+    const controlFresh = postgres(DATABASE_URL, {
+      max: 1,
+      connect_timeout: 20,
+      idle_timeout: 5,
+      prepare: false,
+      fetch_types: false,
+    });
+    try {
+      const afterRows = await controlFresh<Placement[]>`
+        select partition_key, writer_node_id, canonical_node_id, ownership_epoch,
+               version, route_epoch
+          from database_placements order by partition_key
+      `;
+      const afterKeys = new Set(afterRows.map((row) => row.partition_key));
+      for (const row of afterRows) {
+        const before = ownershipBefore.get(row.partition_key);
+        if (!before) {
+          failures.push(`ownership_changed_during_check:${row.partition_key}:added`);
+          continue;
+        }
+        if (
+          before.writer_node_id !== row.writer_node_id ||
+          before.canonical_node_id !== row.canonical_node_id ||
+          before.ownership_epoch !== String(row.ownership_epoch) ||
+          before.version !== Number(row.version) ||
+          before.route_epoch !== Number(row.route_epoch)
+        ) {
+          failures.push(
+            `ownership_changed_during_check:${row.partition_key}:${before.ownership_epoch}->${String(row.ownership_epoch)}:v${before.version}->${Number(row.version)}`,
+          );
+        }
+      }
+      for (const partitionKey of ownershipBefore.keys()) {
+        if (!afterKeys.has(partitionKey)) {
+          failures.push(`ownership_changed_during_check:${partitionKey}:removed`);
+        }
+      }
+    } finally {
+      await controlFresh.end({ timeout: 2 }).catch(() => undefined);
     }
 
     const placementResults: Array<Record<string, unknown>> = [];
@@ -461,9 +598,19 @@ async function main() {
             `writer_integrity:${conversation.conversationId}:${check.failures.join(",")}`,
           );
         }
-        if (conversation.eventsCount > 0 && conversation.eventsMinSequence !== 1) {
+        const retentionFloor = Math.max(
+          1,
+          Number(conversation.minReplaySequence ?? 1) || 1,
+        );
+        const eventsStartOk =
+          conversation.eventsCount === 0 ||
+          conversation.eventsMinSequence === 1 ||
+          (retentionFloor > 1 &&
+            conversation.eventsMinSequence !== null &&
+            conversation.eventsMinSequence >= retentionFloor);
+        if (conversation.eventsCount > 0 && !eventsStartOk) {
           placementFailures.push(
-            `event_sequence_does_not_start_at_1:${conversation.conversationId}:${conversation.eventsMinSequence}`,
+            `event_sequence_start_invalid:${conversation.conversationId}:${conversation.eventsMinSequence}:floor=${retentionFloor}`,
           );
         }
         const replicas: Array<Record<string, unknown>> = [];
@@ -485,33 +632,57 @@ async function main() {
           const targetConversation = target.conversations.get(
             conversation.conversationId,
           );
-          const writerHead =
-            writer?.changeHeads.get(placement.partition_key) ??
-            writer?.changeLogSequenceLast ??
-            0;
+          const partitionLog = writer?.partitionLogs.get(placement.partition_key) ?? null;
           const actual = placement.writer_node_id
             ? target.checkpoints.get(
                 `${placement.partition_key}:${placement.writer_node_id}`,
               )
             : undefined;
           const checkpoint = actual?.lastChangeId ?? 0;
-          if (!actual) {
-            placementFailures.push(
-              `replication_checkpoint_missing:${placement.partition_key}:${target.name}`,
-            );
-          } else if (actual.sourceEpoch < placementEpoch) {
-            placementFailures.push(
-              `replication_checkpoint_stale_epoch:${placement.partition_key}:${target.name}:${actual.sourceEpoch}<${placementEpoch}`,
-            );
-          } else if (actual.sourceEpoch > placementEpoch) {
-            placementFailures.push(
-              `replication_checkpoint_ahead_of_writer_epoch:${placement.partition_key}:${target.name}:${actual.sourceEpoch}>${placementEpoch}`,
-            );
-          } else if (checkpoint > writerHead) {
-            placementFailures.push(
-              `replication_checkpoint_ahead_of_writer_changes:${placement.partition_key}:${checkpoint}>${writerHead}`,
-            );
-          }
+          const baseline = placement.writer_node_id
+            ? target.baselines.get(
+                `${placement.partition_key}:${placement.writer_node_id}`,
+              )
+            : undefined;
+          const controlAckMatches =
+            Boolean(placement.writer_node_id) &&
+            state.writer_node_id === placement.writer_node_id &&
+            Number(state.writer_epoch) === placementEpoch;
+          const checkpointEvidence = evaluateCheckpointEvidence({
+            placementEpoch,
+            checkpointSourceEpoch: actual?.sourceEpoch ?? null,
+            checkpointLastChangeId: checkpoint,
+            partitionLog,
+            baseline: baseline ?? null,
+            controlAck: controlAckMatches
+              ? {
+                  writerEpoch: Number(state.writer_epoch),
+                  lastChangeId: Number(state.last_change_id),
+                }
+              : null,
+            globalSequenceLast: writer?.changeLogSequenceLast ?? 0,
+          });
+          placementFailures.push(
+            ...checkpointEvidence.failures.map(
+              (failure) => `${failure}:${placement.partition_key}:${target.name}`,
+            ),
+          );
+          const replicaSafety = evaluateReplicaConversation({
+            placementState: placement.replication_state,
+            targetPresent: Boolean(targetConversation),
+            targetMessages: targetConversation?.messagesCount ?? 0,
+            targetLastSequence: targetConversation?.streamLastSequence ?? null,
+            targetEvents: targetConversation?.eventsCount ?? 0,
+            targetMinReplaySequence: targetConversation?.minReplaySequence ?? 1,
+            writerMessages: conversation.messagesCount,
+            writerLastSequence: conversation.streamLastSequence,
+            writerEvents: conversation.eventsCount,
+          });
+          placementFailures.push(
+            ...replicaSafety.failures.map(
+              (failure) => `${failure}:${placement.partition_key}:${target.name}`,
+            ),
+          );
           if (targetConversation) {
             const targetCheck = evaluateConversationIntegrity(targetConversation);
             if (targetCheck.failures.length > 0) {
@@ -528,9 +699,17 @@ async function main() {
             controlMirrorWriterEpoch: Number(state.writer_epoch),
             controlMirrorLastChangeId: Number(state.last_change_id),
             lastChangeId: checkpoint,
-            writerChangeHead: writerHead,
-            checkpointWithinWriterLog:
-              actual?.sourceEpoch === placementEpoch && checkpoint <= writerHead,
+            checkpointEvidence: checkpointEvidence.evidence,
+            checkpointEvidenceOk: checkpointEvidence.ok,
+            retentionBoundary: checkpointEvidence.retentionBoundary,
+            baselineVerified: baseline?.verified ?? null,
+            baselineEpoch: baseline?.baselineEpoch ?? null,
+            writerChangeHead: partitionLog?.maxId ?? 0,
+            writerPartitionLog: partitionLog,
+            writerGlobalSequenceLast: writer?.changeLogSequenceLast ?? 0,
+            checkpointWithinWriterLog: checkpointEvidence.ok,
+            replicaClassification: replicaSafety.classification,
+            replicaSafetyOk: replicaSafety.ok,
             replicaHasConversation: Boolean(targetConversation),
             replicaMessages: targetConversation?.messagesCount ?? 0,
             replicaEvents: targetConversation?.eventsCount ?? 0,
@@ -561,10 +740,11 @@ async function main() {
           lastSequence: conversation.streamLastSequence,
           inboxRows: conversation.inboxRows,
           receiptEvents: conversation.receiptEvents,
-          ok:
-            check.ok &&
-            (conversation.eventsCount === 0 || conversation.eventsMinSequence === 1),
+          ok: check.ok && eventsStartOk,
           failures: check.failures,
+          minReplaySequence: retentionFloor,
+          tombstonedMessages: conversation.tombstonedMessages ?? 0,
+          erasedCreatedEvents: conversation.erasedCreatedEvents ?? 0,
           replicas,
         });
       }
@@ -580,10 +760,9 @@ async function main() {
         fenceEpoch,
         migrationState: placement.migration_state,
         replicationState: placement.replication_state,
-        writerChangeHead:
-          writer?.changeHeads.get(placement.partition_key) ??
-          writer?.changeLogSequenceLast ??
-          0,
+        ownershipVersion: Number(placement.version),
+        writerChangeHead: writer?.partitionLogs.get(placement.partition_key)?.maxId ?? 0,
+        writerGlobalSequenceLast: writer?.changeLogSequenceLast ?? 0,
         conversations: conversationResults,
         ok: placementFailures.length === 0,
         failures: placementFailures,
@@ -617,6 +796,8 @@ async function main() {
         tablesPresent: node.tablesPresent,
         conversations: node.conversations.size,
         changeHeads: Object.fromEntries(node.changeHeads),
+        partitionLogs: Object.fromEntries(node.partitionLogs),
+        baselines: Object.fromEntries(node.baselines),
         changeLogSequenceLast: node.changeLogSequenceLast,
         error: node.error ?? null,
       })),
@@ -632,6 +813,7 @@ async function main() {
       process.exitCode = 1;
     }
   } finally {
+    if (controlTxOpen) await control.unsafe("rollback").catch(() => undefined);
     await control.end({ timeout: 2 }).catch(() => undefined);
   }
 }

@@ -278,6 +278,27 @@ describe.skipIf(!hasDb)("chat durability (local Postgres)", () => {
     ).map((row) => row.type);
     expect(types).toEqual(["message.created", "message.edited", "message.deleted"]);
 
+    // B111 regression: delete-for-everyone must keep the message tombstone row
+    // paired with its message.created event. Direct row deletion in test
+    // cleanup leaves an active-account orphan created event.
+    const [tombstone] = await getDb()
+      .select({ id: messages.id, deletedAt: messages.deletedAt, body: messages.body })
+      .from(messages)
+      .where(eq(messages.id, id));
+    expect(tombstone?.deletedAt).not.toBeNull();
+    expect(tombstone?.body).toBe("");
+    const createdEvents = await getDb()
+      .select({ entityId: messageEvents.entityId })
+      .from(messageEvents)
+      .where(
+        and(
+          eq(messageEvents.conversationId, matchId),
+          eq(messageEvents.type, "message.created"),
+        ),
+      );
+    expect(createdEvents).toHaveLength(1);
+    expect(createdEvents[0]?.entityId).toBe(id);
+
     const [inbox] = await getDb()
       .select()
       .from(conversationInbox)

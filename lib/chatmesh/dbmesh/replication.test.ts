@@ -740,6 +740,47 @@ describe.skipIf(!hasDb)(
       expect(Number(outboxOnBAfter[0]!.count)).toBe(520);
     }, 60_000);
 
+    it("supersedes a conflicting pending outbox dedupe hint on the target without failing replication", async () => {
+      const p = await seed("outbox-dedupe", 1);
+      expect((await replicatePartition(p.partitionKey, { force: true })).caughtUp).toBe(
+        true,
+      );
+      const dedupeKey = `user:outbox-collision-${p.matchId}:sync`;
+      // A standby may already hold a pending hint with the same recipient
+      // dedupe key from another partition. Replicating the canonical writer
+      // hint must supersede it instead of aborting the whole partition batch.
+      const [existingTarget] = await adapterB.sql<{ id: string }[]>`
+        insert into outbox_events (id, conversation_id, topic, payload, status, dedupe_key)
+        values (gen_random_uuid(), ${p.matchId}::uuid, 'target.existing', '{}'::jsonb, 'pending', ${dedupeKey})
+        returning id::text as id
+      `;
+      const [writerHint] = await adapterA.sql<{ id: string }[]>`
+        with ctx as (
+          select set_config('chatmesh.partition_key', ${p.partitionKey}, true),
+                 set_config('chatmesh.writer_epoch', '1', true)
+        )
+        insert into outbox_events (id, conversation_id, topic, payload, status, dedupe_key)
+        select gen_random_uuid(), ${p.matchId}::uuid, 'writer.canonical', '{}'::jsonb, 'pending', ${dedupeKey}
+          from ctx
+        returning id::text as id
+      `;
+      const replicated = await replicatePartition(p.partitionKey, { force: true });
+      expect(replicated.caughtUp).toBe(true);
+      expect(replicated.targets[0]?.error).toBeUndefined();
+      const targetRows = await adapterB.sql<
+        { id: string; topic: string; status: string; last_error: string | null }[]
+      >`
+        select id::text as id, topic, status, last_error
+          from outbox_events where dedupe_key = ${dedupeKey} order by topic
+      `;
+      const superseded = targetRows.find((row) => row.id === existingTarget!.id);
+      const canonical = targetRows.find((row) => row.id === writerHint!.id);
+      expect(superseded?.status).toBe("published");
+      expect(superseded?.last_error).toBe("superseded_by_replication");
+      expect(canonical?.status).toBe("pending");
+      expect(canonical?.topic).toBe("writer.canonical");
+    }, 60_000);
+
     it("retains only acknowledged change-log rows after every required target checkpoint", async () => {
       const p = await seed("retention", 1);
       const before = await pruneReplicationLog({ partitionKey: p.partitionKey });

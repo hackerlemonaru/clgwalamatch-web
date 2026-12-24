@@ -38,6 +38,7 @@ import {
   updateReceipt,
 } from "@/lib/chatmesh/core/chat";
 import { canViewMedia } from "@/lib/media/access";
+import { resetDisposableConversation } from "@/lib/chatmesh/testing/fixture-cleanup";
 
 const createdUsers: string[] = [];
 const createdMatches: string[] = [];
@@ -307,6 +308,30 @@ describe.skipIf(!hasDb)("chat durability (local Postgres)", () => {
       );
     expect(inbox?.lastPreview).toBeNull();
     expect(inbox?.unreadCount).toBe(0);
+  });
+
+  it("resets disposable fixture conversations atomically without orphan events", async () => {
+    const { a, matchId } = await makePair();
+    await send(matchId, a, "fixture one");
+    await send(matchId, a, "fixture two");
+
+    const cleaned = await resetDisposableConversation(TEST_DB, matchId);
+    expect(cleaned.messages).toBe(2);
+    expect(cleaned.messageEvents).toBe(2);
+    expect(cleaned.inboxRows).toBe(2);
+    expect(cleaned.streamRows).toBe(1);
+    expect(cleaned.matches).toBe(1);
+
+    const remainingMessages = await getDb()
+      .select({ id: messages.id })
+      .from(messages)
+      .where(eq(messages.matchId, matchId));
+    const remainingEvents = await getDb()
+      .select({ id: messageEvents.eventId })
+      .from(messageEvents)
+      .where(eq(messageEvents.conversationId, matchId));
+    expect(remainingMessages).toHaveLength(0);
+    expect(remainingEvents).toHaveLength(0);
   });
 
   it("replays more than 200 events contiguously, pages, and resets on an expired cursor", async () => {

@@ -15,7 +15,7 @@
  *     --out=.secrets/final-load.json
  */
 import { randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import postgres from "postgres";
 import { hashPassword } from "better-auth/crypto";
 import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
@@ -44,6 +44,10 @@ const SOAK_USERS = Number(arg("soak-users", "50"));
 const THINK_MS = Number(arg("think-ms", "300"));
 const SOAK_THINK_MS = Number(arg("soak-think-ms", "2500"));
 const OUT = arg("out", ".secrets/final-load.json");
+// Optional reusable synthetic fixture set (users, cookie sessions, matches).
+// Reusing signed-in sessions avoids tripping the production sign-in rate limit
+// (10/60s per client IP) for every repeat run and the soak.
+const FIXTURES_FILE = arg("fixtures-file", "");
 const RUN_ID = `${Date.now().toString(36)}`;
 const PASSWORD = "E2ePass123!";
 // Optional comma-separated writer database URLs. In DatabaseMesh mode the
@@ -189,50 +193,66 @@ async function setupFixtures(): Promise<Fixture[]> {
   let signinsOk = 0;
   let signins429 = 0;
   const signInErrors: string[] = [];
-  const workers = Array.from({ length: Math.min(40, MAX_USERS) }, async () => {
+  // Bound auth concurrency and retry transient 429/5xx/network failures with
+  // backoff. A burst of 40 concurrent sign-ins can trip the auth rate limiter
+  // or a cold serverless pool; real users do not all sign in from one host at
+  // the same instant.
+  const workers = Array.from({ length: Math.min(16, MAX_USERS) }, async () => {
     for (;;) {
       const i = cursor;
       cursor += 1;
       if (i >= MAX_USERS) return;
       const u = users[i]!;
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      let lastError = "auth failed";
+      for (let attempt = 0; attempt < 8; attempt += 1) {
         const ip = `10.${20 + Math.floor((i + attempt * 37) / 65536)}.${Math.floor(((i + attempt * 37) / 256) % 256)}.${(i + attempt * 37) % 256}`;
-        const r = await fetch(`${BASE}/api/auth/sign-in/email`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            origin: BASE,
-            "x-forwarded-for": ip,
-          },
-          body: JSON.stringify({ email: u.email, password: PASSWORD }),
-        });
-        if (r.status === 429) {
-          signins429 += 1;
-          await r.arrayBuffer().catch(() => undefined);
-          await sleep(100);
+        try {
+          const r = await fetch(`${BASE}/api/auth/sign-in/email`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              origin: BASE,
+              "x-forwarded-for": ip,
+            },
+            body: JSON.stringify({ email: u.email, password: PASSWORD }),
+            signal: AbortSignal.timeout(20_000),
+          });
+          if (r.status === 429 || r.status >= 500) {
+            if (r.status === 429) signins429 += 1;
+            lastError = `${r.status} ${(await r.text().catch(() => "")).slice(0, 80)}`;
+            // /sign-in/email is rate-limited to 10/60s per client IP. When
+            // many synthetic users sign in from one test host, wait out the
+            // window instead of failing setup.
+            await sleep(r.status === 429 ? 61_000 : 500 * 2 ** attempt);
+            continue;
+          }
+          if (r.ok) {
+            const cookie = (r.headers.getSetCookie?.() ?? [])
+              .map((c) => c.split(";")[0])
+              .join("; ");
+            if (cookie) {
+              signinsOk += 1;
+              const m = matches[Math.floor(i / 2)]!;
+              rows[i] = {
+                userId: u.id,
+                email: u.email,
+                cookie,
+                matchId: m.id,
+                partnerId: i % 2 === 0 ? m.b : m.a,
+              };
+            } else lastError = "no cookie";
+          } else {
+            lastError = `${r.status} ${(await r.text().catch(() => "")).slice(0, 80)}`;
+          }
+        } catch (error) {
+          lastError =
+            error instanceof Error ? error.message.slice(0, 120) : String(error);
+          await sleep(500 * 2 ** attempt);
           continue;
-        }
-        if (r.ok) {
-          const cookie = (r.headers.getSetCookie?.() ?? [])
-            .map((c) => c.split(";")[0])
-            .join("; ");
-          if (cookie) {
-            signinsOk += 1;
-            const m = matches[Math.floor(i / 2)]!;
-            rows[i] = {
-              userId: u.id,
-              email: u.email,
-              cookie,
-              matchId: m.id,
-              partnerId: i % 2 === 0 ? m.b : m.a,
-            };
-          } else signInErrors.push(`${u.email}: no cookie`);
-        } else {
-          signInErrors.push(`${u.email}: ${r.status} ${(await r.text()).slice(0, 80)}`);
         }
         break;
       }
-      if (!rows[i]) signInErrors.push(`${u.email}: auth failed`);
+      if (!rows[i]) signInErrors.push(`${u.email}: ${lastError}`);
     }
   });
   await Promise.all(workers);
@@ -601,17 +621,42 @@ async function main() {
   }
   const started = Date.now();
   const setupStarted = Date.now();
-  const setup = (await setupFixtures()) as unknown as {
+  type FixtureSetup = {
     rows: Fixture[];
     signinsOk: number;
     signins429: number;
     signInErrors: string[];
     matches: { id: string; a: string; b: string }[];
   };
+  let fixturesReused = false;
+  let setup: FixtureSetup;
+  if (FIXTURES_FILE && existsSync(FIXTURES_FILE)) {
+    const saved = JSON.parse(readFileSync(FIXTURES_FILE, "utf8")) as FixtureSetup;
+    if (
+      !Array.isArray(saved.rows) ||
+      saved.rows.filter(Boolean).length < MAX_USERS ||
+      !Array.isArray(saved.matches) ||
+      saved.matches.length < Math.ceil(MAX_USERS / 2)
+    ) {
+      throw new Error(
+        `fixtures file ${FIXTURES_FILE} has ${saved.rows?.length ?? 0} rows / ${saved.matches?.length ?? 0} matches; ${MAX_USERS} users required`,
+      );
+    }
+    setup = saved;
+    fixturesReused = true;
+  } else {
+    setup = (await setupFixtures()) as unknown as FixtureSetup;
+    if (FIXTURES_FILE) {
+      writeFileSync(
+        FIXTURES_FILE,
+        JSON.stringify({ createdAt: new Date().toISOString(), ...setup }),
+      );
+    }
+  }
   const fixtures = setup.rows;
-  const setupMs = Date.now() - setupStarted;
+  const setupMs = fixturesReused ? 0 : Date.now() - setupStarted;
   console.log(
-    `setup users=${MAX_USERS} signinsOk=${setup.signinsOk} signins429=${setup.signins429} setupMs=${setupMs}`,
+    `setup users=${MAX_USERS} signinsOk=${setup.signinsOk} signins429=${setup.signins429} setupMs=${setupMs} reused=${fixturesReused}`,
   );
   const allMatchIds = setup.matches.map((m) => m.id);
   const output: Record<string, unknown> = {
@@ -632,6 +677,7 @@ async function main() {
       authSigninsOk: setup.signinsOk,
       authSignins429: setup.signins429,
       setupMs,
+      reused: fixturesReused,
     },
     stages: [],
     inProgress: true,

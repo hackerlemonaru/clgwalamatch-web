@@ -6,6 +6,7 @@
 import postgres from "postgres";
 import { hashPassword } from "better-auth/crypto";
 import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
+import { resetDisposableConversation } from "@/lib/chatmesh/testing/fixture-cleanup";
 
 const url = process.env.DATABASE_URL;
 if (!url) throw new Error("DATABASE_URL required");
@@ -64,8 +65,9 @@ async function main() {
   const a = "e2e-u1";
   const b = "e2e-u2";
   await sql`delete from blocks where blocker in ('e2e-u1', 'e2e-u2', 'e2e-u3', 'e2e-u4', 'e2e-u5') or blocked in ('e2e-u1', 'e2e-u2', 'e2e-u3', 'e2e-u4', 'e2e-u5')`;
-  await sql`delete from messages where match_id = ${MATCH_ID}`;
-  await sql`delete from message_events where conversation_id = ${MATCH_ID}`;
+  // B111/B115: reset the disposable conversation in one transaction so
+  // messages and their message.created events are never partially deleted.
+  await resetDisposableConversation(url as string, MATCH_ID);
   await sql`insert into matches (id, user_a, user_b, source)
     values (${MATCH_ID}, ${a}, ${b}, 'pair') on conflict (id) do nothing`;
   await sql`insert into conversation_streams (conversation_id, last_sequence, min_replay_sequence)

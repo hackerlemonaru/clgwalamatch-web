@@ -853,9 +853,13 @@ function emptyDispatchResult(coalesced: boolean): DispatchResult {
 }
 
 const DISPATCH_LEASE_NAME = "outbox_global";
-const DISPATCH_LEASE_MS = Math.max(
-  10_000,
-  Math.min(55_000, Number(process.env.OUTBOX_DISPATCH_LEASE_MS ?? 45_000) || 45_000),
+// B116: a serverless invocation frozen before finally{} leaves this row in
+// place. Keep the coordination lease short so a leaked lease delays hints by
+// at most ~10s; row-level leases and destination claims still prevent
+// duplicate publication if two sweeps overlap.
+export const DISPATCH_LEASE_MS = Math.max(
+  5_000,
+  Math.min(15_000, Number(process.env.OUTBOX_DISPATCH_LEASE_MS ?? 10_000) || 10_000),
 );
 const globalForDispatch = globalThis as unknown as {
   __cwmDispatchInFlight?: Promise<DispatchResult>;

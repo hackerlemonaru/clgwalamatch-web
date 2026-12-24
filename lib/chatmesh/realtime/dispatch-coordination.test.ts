@@ -8,7 +8,7 @@ const hasDb = Boolean(TEST_DB && LOOPBACK);
 if (hasDb) process.env.DATABASE_URL = TEST_DB;
 
 import { getDb } from "@/lib/db";
-import { dispatchOutbox } from "./dispatch";
+import { dispatchOutbox, DISPATCH_LEASE_MS } from "./dispatch";
 
 describe.skipIf(!hasDb)("B93 distributed outbox dispatch coordination", () => {
   beforeEach(async () => {
@@ -30,6 +30,11 @@ describe.skipIf(!hasDb)("B93 distributed outbox dispatch coordination", () => {
       ? leases
       : ((leases as { rows?: unknown[] }).rows ?? []);
     expect(rows).toHaveLength(0);
+  });
+
+  it("bounds the coordination lease so a frozen invocation cannot block hints for 45s", () => {
+    expect(DISPATCH_LEASE_MS).toBeGreaterThanOrEqual(5_000);
+    expect(DISPATCH_LEASE_MS).toBeLessThanOrEqual(15_000);
   });
 
   it("reclaims an expired durable coordination lease", async () => {

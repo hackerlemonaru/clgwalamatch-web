@@ -1,4 +1,5 @@
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { eq, inArray, sql } from "drizzle-orm";
 
@@ -163,8 +164,12 @@ describe.skipIf(!hasDb)("outbox hint coalescing and bounded offline queue", () =
     }
     expect(recovered).toBe(total);
     expect(pages).toBeLessThanOrEqual(Math.ceil((total * 2) / 200) + 2);
+    const artifactDir =
+      process.env.TEST_ARTIFACT_DIR ??
+      (process.env.CI ? "/tmp/chatmesh-test-artifacts" : ".secrets");
+    mkdirSync(artifactDir, { recursive: true });
     writeFileSync(
-      ".secrets/outbox-after.json",
+      path.join(artifactDir, "outbox-after.json"),
       JSON.stringify(
         {
           capturedAt: new Date().toISOString(),

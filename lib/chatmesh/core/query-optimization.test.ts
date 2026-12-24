@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import postgres from "postgres";
 import { inArray, sql } from "drizzle-orm";
 
@@ -100,8 +101,12 @@ describe.skipIf(!hasDb)("P1 measured query optimization (baseline vs optimized)"
     if (createdUsers.length > 0) {
       await getDb().delete(users).where(inArray(users.id, createdUsers));
     }
+    const artifactDir =
+      process.env.TEST_ARTIFACT_DIR ??
+      (process.env.CI ? "/tmp/chatmesh-test-artifacts" : ".secrets");
+    mkdirSync(artifactDir, { recursive: true });
     writeFileSync(
-      ".secrets/query-optimization-measurements.json",
+      path.join(artifactDir, "query-optimization-measurements.json"),
       JSON.stringify(measured, null, 2),
     );
   });

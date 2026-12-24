@@ -758,6 +758,26 @@ export class ComputeMeshScheduler {
     return this.publicTask(this.store.get(id));
   }
 
+  /**
+   * Bounded batch lookup used by soak/reporting tools. Callers pass at most
+   * 200 unique ids per request; missing rows are reported separately so
+   * retention pruning is visible instead of appearing as an error.
+   */
+  getTasks(ids) {
+    const tasks = [];
+    const missing = [];
+    const seen = new Set();
+    for (const id of ids) {
+      if (typeof id !== "string" || !/^[A-Za-z0-9-]{4,80}$/.test(id)) continue;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const task = this.getTask(id);
+      if (task) tasks.push(task);
+      else missing.push(id);
+    }
+    return { tasks, missing };
+  }
+
   computeThrottle(now) {
     if (!this.hostGuard.ok) return { workers: 0, reason: `host_guard:${this.hostGuard.reason}` };
     if (!this.connected || this.lastHeartbeatAt === null) return { workers: 0, reason: "phone_unavailable" };

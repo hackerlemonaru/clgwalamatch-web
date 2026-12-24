@@ -46,6 +46,14 @@ const SOAK_THINK_MS = Number(arg("soak-think-ms", "2500"));
 const OUT = arg("out", ".secrets/final-load.json");
 const RUN_ID = `${Date.now().toString(36)}`;
 const PASSWORD = "E2ePass123!";
+// Optional comma-separated writer database URLs. In DatabaseMesh mode the
+// control database does not hold canonical messages; committed messages,
+// receipts and inbox rows must be verified on the partition writer databases.
+const WRITER_URLS = arg("writer-urls", process.env.FINAL_LOAD_WRITER_URLS ?? "")
+  .split(",")
+  .map((value) => value.trim())
+  .filter(Boolean);
+if (WRITER_URLS.length > 8) throw new Error("at most 8 writer URLs are supported");
 
 if (!DATABASE_URL) throw new Error("DATABASE_URL is required");
 const ALLOW_STAGING = arg("allow-staging", "0") === "1";
@@ -58,7 +66,8 @@ if (!isLoopback && !ALLOW_STAGING) {
 }
 if (MAX_USERS < 2 || MAX_USERS > 1000) throw new Error("users must be 2..1000");
 
-const sql = postgres(DATABASE_URL, { max: 4 });
+const sql = postgres(DATABASE_URL, { max: 2, prepare: false });
+const writerSql = WRITER_URLS.map((url) => postgres(url, { max: 2, prepare: false }));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 type Op = {
   feature: string;
@@ -290,35 +299,46 @@ async function timed(
   }
 }
 
-async function dbSnapshot(runId: string, matchIds: string[]) {
+async function snapshotClient(
+  client: ReturnType<typeof postgres>,
+  runId: string,
+  stageTag: string,
+  ids: string[],
+) {
+  const like = `load-${runId}-${stageTag}-%`;
   const outbox =
-    await sql`select status, count(*)::int as c from outbox_events group by status`;
+    await client`select status, count(*)::int as c from outbox_events group by status`;
   const pending = Number(outbox.find((r) => r.status === "pending")?.c ?? 0);
   const outboxTotal = outbox.reduce((s, r) => s + Number(r.c), 0);
   const [msg] =
-    await sql`select count(*)::int as c from messages where client_id like ${`load-${runId}-%`}`;
+    await client`select count(*)::int as c from messages where client_id like ${like}`;
   const dup =
-    await sql`select count(*)::int as c from (select client_id from messages where client_id like ${`load-${runId}-%`} group by client_id having count(*) > 1) x`;
-  const ids = matchIds.length > 0 ? matchIds : ["00000000-0000-0000-0000-000000000000"];
+    await client`select count(*)::int as c from (select client_id from messages where client_id like ${like} group by client_id having count(*) > 1) x`;
   // Event sequences are shared by message.created + receipt.delivered/read,
   // so contiguity must be checked on message_events, not messages alone.
-  const gaps = await sql`
+  const gaps = await client`
     select count(*)::int as c from (
       select conversation_id, sequence, lag(sequence) over (partition by conversation_id order by sequence) as prev
       from message_events where conversation_id = any(${ids}::uuid[])
     ) x where prev is not null and sequence <> prev + 1`;
-  const streamMismatch = await sql`
+  const streamMismatch = await client`
     select count(*)::int as c from conversation_streams s
     left join (select conversation_id, max(sequence) as max_seq from message_events where conversation_id = any(${ids}::uuid[]) group by conversation_id) m
       on m.conversation_id = s.conversation_id
     where s.conversation_id = any(${ids}::uuid[]) and s.last_sequence <> coalesce(m.max_seq, 0)`;
   const [events] =
-    await sql`select count(*)::int as c from message_events where conversation_id = any(${ids}::uuid[])`;
+    await client`select count(*)::int as c from message_events where conversation_id = any(${ids}::uuid[])`;
+  const [receipts] =
+    await client`select count(*) filter (where type = 'receipt.delivered')::int as delivered, count(*) filter (where type = 'receipt.read')::int as read from message_events where conversation_id = any(${ids}::uuid[])`;
+  const [inbox] =
+    await client`select count(*)::int as c from conversation_inbox where match_id = any(${ids}::uuid[])`;
   const changes =
-    await sql`select count(*)::int as c from replication_changes where table_name = 'messages'
+    await client`select count(*)::int as c from replication_changes where table_name = 'messages'
     and created_at >= now() - interval '2 hours'`;
   const [replState] =
-    await sql`select count(*)::int as c from partition_replication_state`;
+    await client`select count(*)::int as c from partition_replication_state`;
+  const [conns] =
+    await client`select count(*)::int as c from pg_stat_activity where datname = current_database()`;
   return {
     outboxPending: pending,
     outboxTotal,
@@ -327,8 +347,56 @@ async function dbSnapshot(runId: string, matchIds: string[]) {
     sequenceGaps: Number(gaps[0]?.c ?? 0),
     streamSequenceMismatches: Number(streamMismatch[0]?.c ?? 0),
     messageEventsTotal: Number(events?.c ?? 0),
+    deliveredReceiptEvents: Number(receipts?.delivered ?? 0),
+    readReceiptEvents: Number(receipts?.read ?? 0),
+    inboxRows: Number(inbox?.c ?? 0),
     replicationCaptureMessages: Number(changes[0]?.c ?? 0),
     replicationTargetsConfigured: Number(replState?.c ?? 0),
+    connections: Number(conns?.c ?? 0),
+  };
+}
+
+type SnapshotBase = Awaited<ReturnType<typeof snapshotClient>>;
+type WriterSnapshot = SnapshotBase & { label: string };
+type DbSnapshot = SnapshotBase & {
+  writerChecks?: WriterSnapshot[];
+  writerVerificationEnabled?: boolean;
+};
+
+async function dbSnapshot(
+  runId: string,
+  matchIds: string[],
+  stageTag = "stage",
+): Promise<DbSnapshot> {
+  const ids = matchIds.length > 0 ? matchIds : ["00000000-0000-0000-0000-000000000000"];
+  const control = await snapshotClient(sql, runId, stageTag, ids);
+  if (writerSql.length === 0) return control;
+  const writers: WriterSnapshot[] = [];
+  for (let i = 0; i < writerSql.length; i += 1) {
+    const writer = await snapshotClient(writerSql[i]!, runId, stageTag, ids);
+    writers.push({ label: `writer-${i + 1}`, ...writer });
+  }
+  const sum = (key: keyof SnapshotBase) =>
+    writers.reduce((total, writer) => total + Number(writer[key] ?? 0), 0);
+  return {
+    ...control,
+    outboxPending: sum("outboxPending"),
+    outboxTotal: sum("outboxTotal"),
+    messagesCommittedByRun: sum("messagesCommittedByRun"),
+    duplicateClientIds: sum("duplicateClientIds"),
+    sequenceGaps: sum("sequenceGaps"),
+    streamSequenceMismatches: sum("streamSequenceMismatches"),
+    messageEventsTotal: sum("messageEventsTotal"),
+    deliveredReceiptEvents: sum("deliveredReceiptEvents"),
+    readReceiptEvents: sum("readReceiptEvents"),
+    inboxRows: sum("inboxRows"),
+    replicationCaptureMessages: sum("replicationCaptureMessages"),
+    replicationTargetsConfigured: Math.max(
+      control.replicationTargetsConfigured,
+      ...writers.map((writer) => writer.replicationTargetsConfigured),
+    ),
+    writerChecks: writers,
+    writerVerificationEnabled: true,
   };
 }
 
@@ -342,7 +410,7 @@ async function runStage(
   stageTag: string,
   matchIds: string[],
 ) {
-  const before = await dbSnapshot(runId, matchIds);
+  const before = await dbSnapshot(runId, matchIds, stageTag);
   const ops: Op[] = [];
   const end = Date.now() + seconds * 1000;
   const safetyStop: string | null = null;
@@ -461,7 +529,7 @@ async function runStage(
   });
   await Promise.all(workers);
   clearInterval(monitor);
-  const after = await dbSnapshot(runId, matchIds);
+  const after = await dbSnapshot(runId, matchIds, stageTag);
   const summary = summarize(ops);
   const durationSeconds = Math.max(0.1, (Date.now() - (end - seconds * 1000)) / 1000);
   const msgOk = Number(
@@ -487,8 +555,15 @@ async function runStage(
       sequenceGaps: after.sequenceGaps,
       streamSequenceMismatches: after.streamSequenceMismatches,
       messageEventsTotal: after.messageEventsTotal,
+      deliveredReceiptEvents: after.deliveredReceiptEvents ?? 0,
+      readReceiptEvents: after.readReceiptEvents ?? 0,
+      inboxRows: after.inboxRows ?? 0,
       replicationCaptureMessages: after.replicationCaptureMessages,
       replicationTargetsConfigured: after.replicationTargetsConfigured,
+      writerVerificationEnabled: Boolean(after.writerVerificationEnabled),
+      writerChecks: after.writerChecks ?? [],
+      connectionsBefore: before.connections,
+      connectionsAfter: after.connections,
       replicationLagMs: null,
       replicationLagNote:
         "No remote replication target is configured in this single-DB staging run; capture trigger rows are measured, target lag is verified by dbmesh replication tests.",
@@ -507,6 +582,22 @@ async function main() {
     throw new Error(
       `final-load allows non-loopback only for verified staging targets (got ${targetValidation.classification.role})`,
     );
+  }
+  for (let i = 0; i < WRITER_URLS.length; i += 1) {
+    const writerUrl = new URL(WRITER_URLS[i]!);
+    const writerLoopback = ["127.0.0.1", "localhost", "::1"].includes(writerUrl.hostname);
+    const writerValidation = await assertDatabaseTarget({
+      url: WRITER_URLS[i],
+      operation: "final-load-writer-checks",
+    });
+    if (
+      !writerLoopback &&
+      (writerValidation.classification.role !== "staging" || !ALLOW_STAGING)
+    ) {
+      throw new Error(
+        `final-load writer-${i + 1} must be loopback or verified staging (got ${writerValidation.classification.role})`,
+      );
+    }
   }
   const started = Date.now();
   const setupStarted = Date.now();
@@ -589,11 +680,13 @@ async function main() {
   output.completedAt = new Date().toISOString();
   output.totalDurationMs = Date.now() - started;
   flush();
-  await sql.end();
+  await sql.end().catch(() => undefined);
+  await Promise.all(writerSql.map((client) => client.end().catch(() => undefined)));
   console.log(`wrote ${OUT}`);
 }
 main().catch(async (error) => {
   console.error("final-load failed:", error instanceof Error ? error.stack : error);
   await sql.end().catch(() => undefined);
+  await Promise.all(writerSql.map((client) => client.end().catch(() => undefined)));
   process.exit(1);
 });

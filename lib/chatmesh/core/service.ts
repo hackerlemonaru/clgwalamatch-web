@@ -2,6 +2,7 @@ import { z } from "zod";
 import { getDb } from "@/lib/db";
 import { checkLimit } from "@/lib/ratelimit";
 import { logger, newRequestId } from "@/lib/observability/logger";
+import { classifySqlError } from "@/lib/chatmesh/observability/request-trace";
 import { processDeletionJobs } from "@/lib/media/cleanup";
 import {
   appendMessage,
@@ -58,6 +59,29 @@ export function chatFail(
 }
 
 /** Maps a DatabaseMesh routing error to the durable-API failure contract. */
+function sqlErrorFields(error: unknown): {
+  error: string;
+  sqlErrorClass: string;
+  connectionExhaustion: boolean;
+} {
+  const classified = classifySqlError(error);
+  return {
+    error: String(error).slice(0, 300),
+    sqlErrorClass: classified.className,
+    connectionExhaustion:
+      classified.className.includes("too_many_connections") ||
+      classified.className.startsWith("connection"),
+  };
+}
+
+function logServiceFailure(event: string, userId: string, error: unknown): void {
+  logger.error(event, {
+    requestId: newRequestId(),
+    userId,
+    ...sqlErrorFields(error),
+  });
+}
+
 function routeFail(
   error: unknown,
 ): { ok: false; code: ChatErrorCode | "INTERNAL"; message: string } | null {
@@ -193,11 +217,15 @@ export async function sendChatMessage(
       logger.warn("message_send_routing_unavailable", {
         requestId,
         userId,
-        error: String(error),
+        ...sqlErrorFields(error),
       });
       return routed;
     }
-    logger.error("message_send_failed", { requestId, userId, error: String(error) });
+    logger.error("message_send_failed", {
+      requestId,
+      userId,
+      ...sqlErrorFields(error),
+    });
     return chatFail("INTERNAL");
   }
 }
@@ -242,7 +270,7 @@ export async function editChatMessage(
   } catch (error) {
     const routed = routeFail(error);
     if (routed) return routed;
-    logger.error("message_edit_failed", { userId, error: String(error) });
+    logServiceFailure("message_edit_failed", userId, error);
     return chatFail("INTERNAL");
   }
 }
@@ -279,7 +307,7 @@ export async function deleteChatMessage(
   } catch (error) {
     const routed = routeFail(error);
     if (routed) return routed;
-    logger.error("message_delete_failed", { userId, error: String(error) });
+    logServiceFailure("message_delete_failed", userId, error);
     return chatFail("INTERNAL");
   }
 }
@@ -306,7 +334,7 @@ export async function hideChatMessage(
   } catch (error) {
     const routed = routeFail(error);
     if (routed) return routed;
-    logger.error("message_hide_failed", { userId, error: String(error) });
+    logServiceFailure("message_hide_failed", userId, error);
     return chatFail("INTERNAL");
   }
 }
@@ -342,7 +370,7 @@ export async function updateChatReceipt(
   } catch (error) {
     const routed = routeFail(error);
     if (routed) return routed;
-    logger.error("receipt_failed", { userId, error: String(error) });
+    logServiceFailure("receipt_failed", userId, error);
     return chatFail("INTERNAL");
   }
 }
@@ -373,7 +401,7 @@ export async function getChatSync(
   } catch (error) {
     const routed = routeFail(error);
     if (routed) return routed;
-    logger.error("sync_failed", { userId, error: String(error) });
+    logServiceFailure("sync_failed", userId, error);
     return chatFail("INTERNAL");
   }
 }
@@ -402,7 +430,7 @@ export async function getChatHistory(
   } catch (error) {
     const routed = routeFail(error);
     if (routed) return routed;
-    logger.error("history_failed", { userId, error: String(error) });
+    logServiceFailure("history_failed", userId, error);
     return chatFail("INTERNAL");
   }
 }
@@ -434,7 +462,7 @@ export async function getChatReceipts(
   } catch (error) {
     const routed = routeFail(error);
     if (routed) return routed;
-    logger.error("receipt_state_failed", { userId, error: String(error) });
+    logServiceFailure("receipt_state_failed", userId, error);
     return chatFail("INTERNAL");
   }
 }

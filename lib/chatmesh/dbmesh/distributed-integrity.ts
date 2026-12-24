@@ -24,6 +24,21 @@ export type ConversationCheckResult = {
   failures: string[];
 };
 
+/**
+ * B75 safe log retention deletes acknowledged replication_changes rows. The
+ * surviving max(id) can therefore be 0 or below a target checkpoint even when
+ * that checkpoint is valid. The sequence last_value is the highest id ever
+ * issued, so it is the safe high-water mark for checkpoint bounds.
+ */
+export function writerChangeHighWaterMark(
+  maxRemainingId: number,
+  sequenceLastValue: number,
+): number {
+  const remaining = Number.isFinite(maxRemainingId) ? Math.max(0, maxRemainingId) : 0;
+  const issued = Number.isFinite(sequenceLastValue) ? Math.max(0, sequenceLastValue) : 0;
+  return Math.max(remaining, issued);
+}
+
 export function evaluateConversationIntegrity(
   input: ConversationCheckInput,
 ): ConversationCheckResult {

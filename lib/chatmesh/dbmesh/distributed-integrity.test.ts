@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   evaluateConversationIntegrity,
+  writerChangeHighWaterMark,
   type ConversationCheckInput,
 } from "./distributed-integrity";
 
@@ -61,5 +62,12 @@ describe("distributed integrity conversation checks (B97)", () => {
   it("requires message.created events to match messages", () => {
     const result = evaluateConversationIntegrity(clean({ messageCreatedEvents: 2 }));
     expect(result.failures).toContain("message_created_event_count_mismatch:3!=2");
+  });
+
+  it("uses the replication sequence high-water mark after log retention pruning", () => {
+    expect(writerChangeHighWaterMark(0, 19063)).toBe(19063);
+    expect(writerChangeHighWaterMark(120, 19063)).toBe(19063);
+    expect(writerChangeHighWaterMark(0, 0)).toBe(0);
+    expect(writerChangeHighWaterMark(Number.NaN, 42)).toBe(42);
   });
 });

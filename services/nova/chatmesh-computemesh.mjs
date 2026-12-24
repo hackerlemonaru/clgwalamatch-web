@@ -463,6 +463,19 @@ const controlServer = http.createServer(async (req, res) => {
       sendJson(res, 201, { ok: true, task: result.task, duplicate: result.duplicate });
       return;
     }
+    if (url.pathname === "/tasks/status" && req.method === "POST") {
+      const body = await readJsonBody(req, 32 * 1024);
+      const ids = Array.isArray(body.ids)
+        ? body.ids.filter((id) => typeof id === "string")
+        : [];
+      if (ids.length === 0 || ids.length > 200) {
+        sendJson(res, 400, { ok: false, error: "ids_must_be_1_to_200" });
+        return;
+      }
+      const result = scheduler.getTasks(ids);
+      sendJson(res, 200, { ok: true, ...result });
+      return;
+    }
     const taskMatch = url.pathname.match(/^\/tasks\/([A-Za-z0-9-]{4,80})$/);
     if (taskMatch && req.method === "GET") {
       const task = scheduler.getTask(taskMatch[1]);

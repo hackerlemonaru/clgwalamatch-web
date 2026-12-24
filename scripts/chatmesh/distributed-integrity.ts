@@ -19,6 +19,7 @@ import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
 import { resolveClusterNodeUrl } from "@/lib/chatmesh/backup/node-url";
 import {
   evaluateConversationIntegrity,
+  writerChangeHighWaterMark,
   type ConversationCheckInput,
 } from "@/lib/chatmesh/dbmesh/distributed-integrity";
 
@@ -66,6 +67,7 @@ type NodeAnalysis = {
   error?: string;
   conversations: Map<string, ConversationCheckInput & { partitionKey: string }>;
   changeHeads: Map<string, number>;
+  changeLogSequenceLast: number;
   fences: Map<string, number>;
   checkpoints: Map<
     string,
@@ -92,6 +94,7 @@ async function analyzeNode(input: {
     reachable: false,
     conversations: new Map(),
     changeHeads: new Map(),
+    changeLogSequenceLast: 0,
     fences: new Map(),
     checkpoints: new Map(),
     tablesPresent: false,
@@ -290,13 +293,44 @@ async function analyzeNode(input: {
       });
     }
 
-    // Replication change heads per partition present on this node.
+    // B75 safe log retention prunes acknowledged change rows, so max(id) can
+    // be 0 or lower than a target's acknowledged checkpoint after retention.
+    // The sequence last_value is the log high-water mark ever issued; compare
+    // checkpoints against it to distinguish pruned history from a target that
+    // claims changes the writer never issued.
+    let sequenceLast = 0;
+    try {
+      const seqRows = await sql<{ last_value: string | number }[]>`
+        select last_value from replication_changes_id_seq
+      `;
+      sequenceLast = Number(seqRows[0]?.last_value ?? 0);
+    } catch {
+      // Older/partial schemas may not expose the sequence; fall back below.
+    }
+    analysis.changeLogSequenceLast = sequenceLast;
     const headRows = await sql<{ partition_key: string; max_id: string | number }[]>`
       select partition_key, coalesce(max(id), 0) as max_id
       from replication_changes group by partition_key
     `;
-    for (const row of headRows)
-      analysis.changeHeads.set(row.partition_key, Number(row.max_id));
+    for (const row of headRows) {
+      analysis.changeHeads.set(
+        row.partition_key,
+        writerChangeHighWaterMark(Number(row.max_id), sequenceLast),
+      );
+    }
+    if (sequenceLast > 0) {
+      const checkpointPartitions = await sql<{ partition_key: string }[]>`
+        select distinct partition_key from replication_target_checkpoints
+      `;
+      for (const row of checkpointPartitions) {
+        if (!analysis.changeHeads.has(row.partition_key)) {
+          analysis.changeHeads.set(
+            row.partition_key,
+            writerChangeHighWaterMark(0, sequenceLast),
+          );
+        }
+      }
+    }
     const fenceRows = await sql<
       { partition_key: string; active_epoch: string | number }[]
     >`
@@ -451,7 +485,10 @@ async function main() {
           const targetConversation = target.conversations.get(
             conversation.conversationId,
           );
-          const writerHead = writer?.changeHeads.get(placement.partition_key) ?? 0;
+          const writerHead =
+            writer?.changeHeads.get(placement.partition_key) ??
+            writer?.changeLogSequenceLast ??
+            0;
           const actual = placement.writer_node_id
             ? target.checkpoints.get(
                 `${placement.partition_key}:${placement.writer_node_id}`,
@@ -543,7 +580,10 @@ async function main() {
         fenceEpoch,
         migrationState: placement.migration_state,
         replicationState: placement.replication_state,
-        writerChangeHead: writer?.changeHeads.get(placement.partition_key) ?? 0,
+        writerChangeHead:
+          writer?.changeHeads.get(placement.partition_key) ??
+          writer?.changeLogSequenceLast ??
+          0,
         conversations: conversationResults,
         ok: placementFailures.length === 0,
         failures: placementFailures,
@@ -577,6 +617,7 @@ async function main() {
         tablesPresent: node.tablesPresent,
         conversations: node.conversations.size,
         changeHeads: Object.fromEntries(node.changeHeads),
+        changeLogSequenceLast: node.changeLogSequenceLast,
         error: node.error ?? null,
       })),
       placements: placementResults,

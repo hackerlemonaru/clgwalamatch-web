@@ -1226,18 +1226,22 @@ export async function pruneReplicationLog(
   return { pruned, skipped };
 }
 
-async function findMatchIdForPartition(
+async function findMatchIdsForPartition(
   adapter: DatabaseNodeAdapter,
   partitionKey: string,
   hashFn: (conversationId: string) => string,
-): Promise<string> {
+): Promise<string[]> {
   const rows = await adapter.sql<{ id: string }[]>`
-    select id::text as id from matches
+    select id::text as id from matches order by id
   `;
-  for (const row of rows) {
-    if (hashFn(row.id) === partitionKey) return row.id;
+  // Hash partitions can legitimately contain more than one conversation
+  // (collision on the two-byte digest prefix). A baseline must include all of
+  // them or the replica silently loses the other conversations.
+  const matchIds = rows.map((row) => row.id).filter((id) => hashFn(id) === partitionKey);
+  if (matchIds.length === 0) {
+    throw new Error(`replication_partition_match_missing:${partitionKey}`);
   }
-  throw new Error(`replication_partition_match_missing:${partitionKey}`);
+  return matchIds;
 }
 
 /**
@@ -1281,7 +1285,7 @@ export async function establishReplicationBaseline(input: {
   }
   const target = ctx.adapters.get(targetNodeId);
   if (!target) throw new Error(`baseline_unknown_target:${targetNodeId}`);
-  const matchId = await findMatchIdForPartition(
+  const matchIds = await findMatchIdsForPartition(
     source,
     input.partitionKey,
     DatabaseMesh.partitionForConversation,
@@ -1291,7 +1295,8 @@ export async function establishReplicationBaseline(input: {
     target,
     partitionKey: input.partitionKey,
     sourceEpoch: input.sourceEpoch ?? Number(placement.ownershipEpoch),
-    matchId,
+    matchId: matchIds[0]!,
+    matchIds,
   });
   const checksums = await verifyStagedPartition(target, snapshot);
   const imported = await promoteStagedPartition({

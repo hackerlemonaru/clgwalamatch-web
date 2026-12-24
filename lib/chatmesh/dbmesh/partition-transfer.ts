@@ -13,7 +13,10 @@ import { quoteIdent, type DatabaseNodeAdapter } from "./adapters";
  */
 
 export type PartitionScopeContext = {
+  /** First match id, kept for compatibility with single-conversation callers. */
   matchId: string;
+  /** All match ids whose derived hash belongs to this partition. */
+  matchIds: string[];
   userA: string;
   userB: string;
   members: string[];
@@ -21,7 +24,7 @@ export type PartitionScopeContext = {
 
 // Ensures PostgreSQL can infer the type of both positional parameters even
 // when a predicate references only one of them (shared users use only $2).
-const PARAM_GUARD = "and $1::uuid is not null and $2::text[] is not null";
+const PARAM_GUARD = "and $1::uuid[] is not null and $2::text[] is not null";
 
 type TableScope = {
   name: string;
@@ -42,33 +45,33 @@ export const PARTITION_TABLE_SCOPES: TableScope[] = [
   {
     name: "outbox_deliveries",
     predicate:
-      "outbox_id in (select id from outbox_events where conversation_id = $1::uuid)",
+      "outbox_id in (select id from outbox_events where conversation_id = any($1::uuid[]))",
     deletable: true,
     phase: "delete",
   },
   {
     name: "message_hides",
-    predicate: "message_id in (select id from messages where match_id = $1::uuid)",
+    predicate: "message_id in (select id from messages where match_id = any($1::uuid[]))",
     deletable: true,
     phase: "delete",
   },
   {
     name: "attachment_intents",
     predicate:
-      "(message_id in (select id from messages where match_id = $1::uuid) or object_key in (select media_key from messages where match_id = $1::uuid and media_key is not null))",
+      "(message_id in (select id from messages where match_id = any($1::uuid[])) or object_key in (select media_key from messages where match_id = any($1::uuid[]) and media_key is not null))",
     deletable: true,
     phase: "delete",
   },
   {
     name: "deletion_jobs",
     predicate:
-      "(subject_id = $1::text or subject_id = any($2::text[]) or object_key in (select media_key from messages where match_id = $1::uuid and media_key is not null))",
+      "(subject_id = any(($1::uuid[])::text[]) or subject_id = any($2::text[]) or object_key in (select media_key from messages where match_id = any($1::uuid[]) and media_key is not null))",
     deletable: true,
     phase: "delete",
   },
   {
     name: "mutes",
-    predicate: "match_id = $1::uuid",
+    predicate: "match_id = any($1::uuid[])",
     deletable: true,
     phase: "delete",
   },
@@ -81,37 +84,37 @@ export const PARTITION_TABLE_SCOPES: TableScope[] = [
   },
   {
     name: "outbox_events",
-    predicate: "conversation_id = $1::uuid",
+    predicate: "conversation_id = any($1::uuid[])",
     deletable: true,
     phase: "delete",
   },
   {
     name: "messages",
-    predicate: "match_id = $1::uuid",
+    predicate: "match_id = any($1::uuid[])",
     deletable: true,
     phase: "delete",
   },
   {
     name: "message_events",
-    predicate: "conversation_id = $1::uuid",
+    predicate: "conversation_id = any($1::uuid[])",
     deletable: true,
     phase: "delete",
   },
   {
     name: "conversation_inbox",
-    predicate: "match_id = $1::uuid",
+    predicate: "match_id = any($1::uuid[])",
     deletable: true,
     phase: "delete",
   },
   {
     name: "conversation_streams",
-    predicate: "conversation_id = $1::uuid",
+    predicate: "conversation_id = any($1::uuid[])",
     deletable: true,
     phase: "delete",
   },
   {
     name: "matches",
-    predicate: "id = $1::uuid",
+    predicate: "id = any($1::uuid[])",
     deletable: true,
     phase: "delete",
   },
@@ -122,60 +125,65 @@ export const PARTITION_TABLE_SCOPES: TableScope[] = [
     deletable: false,
     phase: "insert",
   },
-  { name: "matches", predicate: "id = $1::uuid", deletable: true, phase: "insert" },
+  {
+    name: "matches",
+    predicate: "id = any($1::uuid[])",
+    deletable: true,
+    phase: "insert",
+  },
   {
     name: "conversation_streams",
-    predicate: "conversation_id = $1::uuid",
+    predicate: "conversation_id = any($1::uuid[])",
     deletable: true,
     phase: "insert",
   },
   {
     name: "conversation_inbox",
-    predicate: "match_id = $1::uuid",
+    predicate: "match_id = any($1::uuid[])",
     deletable: true,
     phase: "insert",
   },
   {
     name: "messages",
-    predicate: "match_id = $1::uuid",
+    predicate: "match_id = any($1::uuid[])",
     deletable: true,
     phase: "insert",
   },
   {
     name: "message_events",
-    predicate: "conversation_id = $1::uuid",
+    predicate: "conversation_id = any($1::uuid[])",
     deletable: true,
     phase: "insert",
   },
   {
     name: "message_hides",
-    predicate: "message_id in (select id from messages where match_id = $1::uuid)",
+    predicate: "message_id in (select id from messages where match_id = any($1::uuid[]))",
     deletable: true,
     phase: "insert",
   },
   {
     name: "outbox_events",
-    predicate: "conversation_id = $1::uuid",
+    predicate: "conversation_id = any($1::uuid[])",
     deletable: true,
     phase: "insert",
   },
   {
     name: "outbox_deliveries",
     predicate:
-      "outbox_id in (select id from outbox_events where conversation_id = $1::uuid)",
+      "outbox_id in (select id from outbox_events where conversation_id = any($1::uuid[]))",
     deletable: true,
     phase: "insert",
   },
   {
     name: "attachment_intents",
     predicate:
-      "(message_id in (select id from messages where match_id = $1::uuid) or object_key in (select media_key from messages where match_id = $1::uuid and media_key is not null))",
+      "(message_id in (select id from messages where match_id = any($1::uuid[])) or object_key in (select media_key from messages where match_id = any($1::uuid[]) and media_key is not null))",
     deletable: true,
     phase: "insert",
   },
   {
     name: "mutes",
-    predicate: "match_id = $1::uuid",
+    predicate: "match_id = any($1::uuid[])",
     deletable: true,
     phase: "insert",
   },
@@ -189,7 +197,7 @@ export const PARTITION_TABLE_SCOPES: TableScope[] = [
   {
     name: "deletion_jobs",
     predicate:
-      "(subject_id = $1::text or subject_id = any($2::text[]) or object_key in (select media_key from messages where match_id = $1::uuid and media_key is not null))",
+      "(subject_id = any(($1::uuid[])::text[]) or subject_id = any($2::text[]) or object_key in (select media_key from messages where match_id = any($1::uuid[]) and media_key is not null))",
     deletable: true,
     phase: "insert",
   },
@@ -255,22 +263,30 @@ async function insertableColumns(
   };
 }
 
-/** Reads partition context from the source snapshot (match must exist). */
+/** Reads partition context from the source snapshot (all matches must exist). */
 async function readScopeContext(
   sourceTx: { unsafe: (query: string, params?: unknown[]) => Promise<unknown[]> },
-  matchId: string,
+  matchIds: string[],
 ): Promise<PartitionScopeContext> {
+  const unique = [...new Set(matchIds)].sort();
+  if (unique.length === 0) throw new Error("mesh_partition_match_missing:none");
   const rows = (await sourceTx.unsafe(
-    `select id::text as id, user_a, user_b from matches where id = $1::uuid limit 1`,
-    [matchId],
+    `select id::text as id, user_a, user_b from matches where id = any($1::uuid[]) order by id`,
+    [unique],
   )) as { id: string; user_a: string; user_b: string }[];
-  const match = rows[0];
-  if (!match) throw new Error(`mesh_partition_match_missing:${matchId}`);
+  if (rows.length !== unique.length) {
+    const found = new Set(rows.map((row) => row.id));
+    const missing = unique.find((id) => !found.has(id)) ?? unique[0]!;
+    throw new Error(`mesh_partition_match_missing:${missing}`);
+  }
+  const first = rows[0]!;
+  const members = [...new Set(rows.flatMap((row) => [row.user_a, row.user_b]))].sort();
   return {
-    matchId: match.id,
-    userA: match.user_a,
-    userB: match.user_b,
-    members: [match.user_a, match.user_b],
+    matchId: first.id,
+    matchIds: rows.map((row) => row.id),
+    userA: first.user_a,
+    userB: first.user_b,
+    members,
   };
 }
 
@@ -314,10 +330,10 @@ export async function cleanupPartitionStaging(
 }
 
 /**
- * Copies exactly one conversation partition into target staging tables from a
- * repeatable-read source snapshot. Does not modify target authoritative rows.
- * Existing staging rows for this partition are cleared first so a retried
- * transfer starts from a clean, verifiable state.
+ * Copies a whole hash partition (all matching conversations) into target
+ * staging tables from a repeatable-read source snapshot. Does not modify target
+ * authoritative rows. Existing staging rows for this partition are cleared
+ * first so a retried transfer starts from a clean, verifiable state.
  */
 export async function stagePartitionSnapshot(input: {
   source: DatabaseNodeAdapter;
@@ -325,11 +341,16 @@ export async function stagePartitionSnapshot(input: {
   partitionKey: string;
   sourceEpoch: number;
   matchId: string;
+  /** All match ids in this hash partition; defaults to [matchId]. */
+  matchIds?: string[];
   transferId?: string;
   chunkSize?: number;
   onProgress?: (table: string, rows: number) => Promise<void> | void;
 }): Promise<PartitionSnapshot> {
   const transferId = input.transferId ?? randomUUID();
+  const matchIds = [
+    ...new Set(input.matchIds?.length ? input.matchIds : [input.matchId]),
+  ].sort();
   const chunk = Math.max(50, input.chunkSize ?? 500);
   await cleanupPartitionStaging(input.target, input.partitionKey);
   let context: PartitionScopeContext | null = null;
@@ -345,7 +366,7 @@ export async function stagePartitionSnapshot(input: {
         stx as unknown as {
           unsafe: (query: string, params?: unknown[]) => Promise<unknown[]>;
         },
-        input.matchId,
+        matchIds,
       );
       const changeRows = await stx<{ max_id: string }[]>`
       select coalesce(max(id), 0)::text as max_id
@@ -365,7 +386,7 @@ export async function stagePartitionSnapshot(input: {
                 md5(coalesce(string_agg(to_jsonb(t)::text, '|' order by to_jsonb(t)::text), '')) as hash
            from ${quoteIdent(table)} t
           where ${scope.predicate} ${PARAM_GUARD}`,
-          [context.matchId, context.members],
+          [context.matchIds, context.members],
         );
         const digestRow = tableDigest[0] as unknown as { count: string; hash: string };
         digests[table] = {
@@ -384,7 +405,7 @@ export async function stagePartitionSnapshot(input: {
               order by to_jsonb(t)::text
               limit $4
            ) batch`,
-            [context.matchId, context.members, last, chunk],
+            [context.matchIds, context.members, last, chunk],
           )) as { x: string }[];
           if (batchRows.length === 0) break;
           const payload = batchRows.map((row) => row.x);
@@ -462,6 +483,7 @@ export async function promoteStagedPartition(input: {
 }): Promise<{ rows: number; checksums: number; digest: string }> {
   const { target, snapshot } = input;
   const { partitionKey, transferId, context } = snapshot;
+  const scopeMatchIds = context.matchIds?.length ? context.matchIds : [context.matchId];
   for (const table of INSERT_ORDER) await assertTableExists(target, table);
 
   return target.sql.begin(async (tx) => {
@@ -474,7 +496,7 @@ export async function promoteStagedPartition(input: {
       const scope = scopeFor(table);
       await tx.unsafe(
         `delete from ${quoteIdent(table)} where ${scope.predicate} ${PARAM_GUARD}`,
-        [context.matchId, context.members],
+        [scopeMatchIds, context.members],
       );
     }
     await input.onAfterDelete?.();
@@ -569,7 +591,7 @@ export async function promoteStagedPartition(input: {
                 md5(coalesce(string_agg(to_jsonb(t)::text, '|' order by to_jsonb(t)::text), '')) as hash
            from ${quoteIdent(table)} t
           where ${scopeFor(table).predicate} ${PARAM_GUARD}`,
-        [context.matchId, context.members],
+        [scopeMatchIds, context.members],
       );
       const actual = result[0] as unknown as { count: string; hash: string };
       if (expected.rows !== Number(actual.count) || expected.checksum !== actual.hash) {

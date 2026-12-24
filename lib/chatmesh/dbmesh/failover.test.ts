@@ -866,5 +866,81 @@ describe.skipIf(!hasDb)(
       await resetAppMeshForTests();
       await useContext();
     }, 60_000);
+
+    it("B113: baseline copies every conversation that hashes to the same partition", async () => {
+      const first = await seed("collision-a", 2);
+      const userA2 = `fo-a-collision-b-${suffix}`;
+      const userB2 = `fo-b-collision-b-${suffix}`;
+      let secondMatchId = "";
+      for (let attempt = 0; attempt < 5000; attempt += 1) {
+        const candidate = randomUUID();
+        if (DatabaseMesh.partitionForConversation(candidate) === first.partitionKey) {
+          secondMatchId = candidate;
+          break;
+        }
+      }
+      expect(secondMatchId).not.toBe("");
+      await withWriterContext({ partitionKey: first.partitionKey, epoch: 1 }, () =>
+        adapterA.db.transaction(async (tx) => {
+          await tx.execute(sql`
+            select set_config('chatmesh.partition_key', ${first.partitionKey}, true),
+                   set_config('chatmesh.writer_epoch', '1', true)
+          `);
+          await tx.insert(users).values([
+            {
+              id: userA2,
+              name: "FO Collision B A",
+              email: `fo-collision-b-a-${suffix}@test.invalid`,
+              ageVerifiedAt: new Date(),
+            },
+            {
+              id: userB2,
+              name: "FO Collision B B",
+              email: `fo-collision-b-b-${suffix}@test.invalid`,
+              ageVerifiedAt: new Date(),
+            },
+          ]);
+          await tx
+            .insert(matches)
+            .values({ id: secondMatchId, userA: userA2, userB: userB2 });
+          await ensureConversation(tx, {
+            matchId: secondMatchId,
+            userA: userA2,
+            userB: userB2,
+          });
+        }),
+      );
+      const secondClientId = `fo-collision-b-m-1-${suffix}`;
+      const appended = await mesh.runOnWriter(first.partitionKey, (db) =>
+        db.transaction((tx) =>
+          appendMessage(tx, {
+            matchId: secondMatchId,
+            senderId: userA2,
+            clientId: secondClientId,
+            body: "collision partition second conversation",
+            kind: "text",
+          }),
+        ),
+      );
+      expect(appended.status).toBe("created");
+
+      const baseline = await establishReplicationBaseline({
+        partitionKey: first.partitionKey,
+        targetNodeId: nodeBId,
+      });
+      expect(baseline.checksums).toBeGreaterThan(10);
+      expect(await messageIds(adapterB, first.matchId)).toEqual(
+        [...first.clientIds].sort(),
+      );
+      const replicaSecond = await adapterB.sql<{ client_id: string }[]>`
+        select client_id from messages where match_id = ${secondMatchId}::uuid order by client_id
+      `;
+      expect(replicaSecond.map((row) => row.client_id)).toEqual([secondClientId]);
+      const streams = await adapterB.sql<{ count: string }[]>`
+        select count(*)::text as count from conversation_streams
+         where conversation_id in (${first.matchId}::uuid, ${secondMatchId}::uuid)
+      `;
+      expect(Number(streams[0]!.count)).toBe(2);
+    }, 60_000);
   },
 );

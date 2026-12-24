@@ -324,14 +324,16 @@ export class DatabaseMesh {
       //    the source and on the target are never read for replacement or
       //    truncated.
       step = "sync";
+      const matchIds = input.partitionKey.startsWith("conv-")
+        ? await this.resolveMatchIdsForPartition(input.partitionKey)
+        : [input.partitionKey];
       const snapshot = await stagePartitionSnapshot({
         source,
         target,
         partitionKey: input.partitionKey,
         sourceEpoch: placement.ownershipEpoch,
-        matchId: input.partitionKey.startsWith("conv-")
-          ? await this.resolveMatchIdForPartition(input.partitionKey)
-          : input.partitionKey,
+        matchId: matchIds[0]!,
+        matchIds,
         onProgress: async (table) => {
           if (input.onDuringCopy) await input.onDuringCopy(table);
         },
@@ -345,6 +347,7 @@ export class DatabaseMesh {
           stagingTransferId: snapshot.transferId,
           context: {
             matchId: snapshot.context.matchId,
+            matchIds: snapshot.context.matchIds,
             members: snapshot.context.members,
           },
         },
@@ -573,28 +576,28 @@ export class DatabaseMesh {
   }
 
   /**
-   * Resolves the conversation match id for a derived partition key. Partition
-   * keys are derived from match ids, so this scans placement metadata first and
-   * falls back to querying nodes for a matching match id prefix mapping is not
-   * stored; the deterministic hash is verified directly.
+   * Resolves all conversation match ids for a derived partition key.
+   * Partition keys are derived from match ids; more than one match can hash to
+   * the same two-byte prefix, so callers must move the whole set.
    */
-  private async resolveMatchIdForPartition(partitionKey: string): Promise<string> {
+  private async resolveMatchIdsForPartition(partitionKey: string): Promise<string[]> {
     const known = await this.control
       .select({ partitionKey: databasePlacements.partitionKey })
       .from(databasePlacements)
       .where(eq(databasePlacements.partitionKey, partitionKey))
       .limit(1);
     if (!known[0]) throw new Error(`mesh_unknown_partition:${partitionKey}`);
-    // The source node holds the partition's match row. Find the match whose
+    // The source node holds the partition's match rows. Find every match whose
     // derived partition key equals the requested key.
     for (const adapter of this.adapters.values()) {
       try {
         const rows = await adapter.sql<{ id: string }[]>`
-          select id::text as id from matches
+          select id::text as id from matches order by id
         `;
-        for (const row of rows) {
-          if (partitionForConversationId(row.id) === partitionKey) return row.id;
-        }
+        const matchIds = rows
+          .map((row) => row.id)
+          .filter((id) => partitionForConversationId(id) === partitionKey);
+        if (matchIds.length > 0) return matchIds;
       } catch {
         // Ignore unreachable nodes.
       }

@@ -240,3 +240,18 @@ project-3 quota unknown, Ably channel quota stop), NOVA recovery root-only
 diagnostics and Linux/Android device gaps remain open gates. Close the open
 items in `production-readiness-checklist.md` and obtain explicit owner
 authorization before scheduling this runbook.
+
+**Phase 7 update (2026-12-25, code `e8140a1`):** decision remains **NO-GO**.
+The final restore and verification passed on the staging dataset after the
+checksum-portability fix (14/14 tables on control and both nodes; original
+restore artifact `ok=false` retained), RPO/RTO were measured (chat RPO 0 ms for
+an idle window, quota telemetry 45 min, restore RTO 776 s), CI is green, and a
+bounded observer regression plus SIGKILL persistence test passed. Open gates:
+one owner-assisted POCO session (Google OAuth consent/callback, discovery,
+messaging, Delivered/Seen receipts, real microphone/camera call under 5 min,
+backgrounding/reconnect, logout/account-switch isolation), unknown cause of
+the 137 soak failures, provider quota estimates/unknowns, verified maximum of
+50 concurrent HTTP users, production-size restore, and explicit owner
+approval. See `docs/chatmesh/phase7-final-report.md` §9, §10, §12 for the exact
+one-session checklist and the prepared merge, migration, deployment,
+monitoring and rollback sequence. No production or NOVA setting was changed.

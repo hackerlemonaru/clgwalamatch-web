@@ -14,8 +14,8 @@
  *     --levels=50,100,200,500 --stage-seconds=10 --soak-seconds=0 \
  *     --out=.secrets/final-load.json
  */
-import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import postgres from "postgres";
 import { hashPassword } from "better-auth/crypto";
 import { assertDatabaseTarget } from "@/lib/chatmesh/safety/database-identity";
@@ -44,6 +44,7 @@ const SOAK_USERS = Number(arg("soak-users", "50"));
 const THINK_MS = Number(arg("think-ms", "300"));
 const SOAK_THINK_MS = Number(arg("soak-think-ms", "2500"));
 const OUT = arg("out", ".secrets/final-load.json");
+const FAILURES_LOG = OUT.replace(/\.json$/i, "") + ".failures.jsonl";
 // Optional reusable synthetic fixture set (users, cookie sessions, matches).
 // Reusing signed-in sessions avoids tripping the production sign-in rate limit
 // (10/60s per client IP) for every repeat run and the soak.
@@ -73,6 +74,35 @@ if (MAX_USERS < 2 || MAX_USERS > 1000) throw new Error("users must be 2..1000");
 const sql = postgres(DATABASE_URL, { max: 2, prepare: false });
 const writerSql = WRITER_URLS.map((url) => postgres(url, { max: 2, prepare: false }));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+type OpDiagnostic = {
+  /** Server request id when returned, otherwise the generated client request id. */
+  requestId: string;
+  clientRequestId: string;
+  serverRequestId: string | null;
+  vercelId: string | null;
+  vercelError: string | null;
+  contentType: string | null;
+  bodyBytes: number;
+  bodySnippet: string | null;
+  code: string | null;
+  /** timeout | network:<code> | fetch_error | http_<status> | replay_not_duplicate */
+  errorClass: string;
+  errorMessage: string | null;
+  errorCause: string | null;
+  /** HTTP load harness does not select a realtime provider; explicit value. */
+  provider: string | null;
+  databaseNode: string | null;
+  clientId: string | null;
+  matchId: string | null;
+  userId: string | null;
+  userIndex: number | null;
+  /** not_retried | recovered_* | retry_failed | committed_in_db... */
+  retryOutcome: string;
+  committedInDatabase?: boolean;
+  startedAt: string;
+  at: string;
+  durationMs: number;
+};
 type Op = {
   feature: string;
   ms: number;
@@ -80,17 +110,16 @@ type Op = {
   ok: boolean;
   rateLimited: boolean;
   serverError: boolean;
-  // Content-free failure sample for tracing cloud 5xx (request id only).
-  diagnostic?: {
-    requestId: string | null;
-    vercelId: string | null;
-    vercelError: string | null;
-    contentType: string | null;
-    bodyBytes: number;
-    bodySnippet: string | null;
-    code: string | null;
-    at: string;
-  };
+  // Content-free failure diagnostics. Always populated for a failed op.
+  diagnostic?: OpDiagnostic;
+};
+type OpContext = {
+  provider?: string | null;
+  databaseNode?: string | null;
+  clientId?: string | null;
+  matchId?: string | null;
+  userId?: string | null;
+  userIndex?: number | null;
 };
 type Fixture = {
   userId: string;
@@ -126,14 +155,25 @@ function summarize(ops: Op[]) {
       p99Ms: percentile(fl, 99),
     };
   }
-  const failureSamples = ops
-    .filter((o) => !o.ok && o.diagnostic)
-    .slice(0, 12)
-    .map((o) => ({
-      feature: o.feature,
-      status: o.status,
-      ...o.diagnostic,
-    }));
+  const failed = ops.filter((o) => !o.ok);
+  const failureList = failed.map((o) => ({
+    feature: o.feature,
+    status: o.status,
+    ms: Math.round(o.ms * 100) / 100,
+    rateLimited: o.rateLimited,
+    serverError: o.serverError,
+    ...(o.diagnostic ?? {
+      errorClass: "unclassified_failure",
+      requestId: null,
+      startedAt: null,
+      at: null,
+    }),
+  }));
+  const errorClasses: Record<string, number> = {};
+  for (const item of failureList) {
+    const key = String((item as { errorClass?: string }).errorClass ?? "unknown");
+    errorClasses[key] = (errorClasses[key] ?? 0) + 1;
+  }
   return {
     attempted: ops.length,
     successful: okOps.length,
@@ -145,7 +185,9 @@ function summarize(ops: Op[]) {
     p99Ms: percentile(lat, 99),
     maxMs: percentile(lat, 100),
     byFeature,
-    failureSamples,
+    errorClasses,
+    failureSamples: failureList.slice(0, 12),
+    failures: failureList,
   };
 }
 
@@ -264,14 +306,92 @@ async function setupFixtures(): Promise<Fixture[]> {
   return { rows, signinsOk, signins429, signInErrors, matches } as unknown as Fixture[];
 }
 
+function appendFailureLog(op: Op): void {
+  if (op.ok || !op.diagnostic) return;
+  try {
+    appendFileSync(
+      FAILURES_LOG,
+      JSON.stringify({
+        feature: op.feature,
+        status: op.status,
+        ms: Math.round(op.ms * 100) / 100,
+        ...op.diagnostic,
+      }) + "\n",
+    );
+  } catch {
+    // Failure logging must never break the load loop.
+  }
+}
+
+function classifyFetchError(error: unknown): {
+  errorClass: string;
+  errorMessage: string | null;
+  errorCause: string | null;
+} {
+  const e = error as {
+    name?: unknown;
+    message?: unknown;
+    code?: unknown;
+    cause?: { code?: unknown; message?: unknown; name?: unknown };
+  } | null;
+  const name = typeof e?.name === "string" ? e.name : "Error";
+  const message = typeof e?.message === "string" ? e.message.slice(0, 240) : null;
+  const code = typeof e?.code === "string" ? e.code : null;
+  const causeCode = typeof e?.cause?.code === "string" ? e.cause.code : null;
+  const causeName = typeof e?.cause?.name === "string" ? e.cause.name : null;
+  const causeMessage =
+    typeof e?.cause?.message === "string" ? e.cause.message.slice(0, 240) : null;
+  const combined = `${name} ${message ?? ""} ${causeCode ?? ""} ${causeName ?? ""} ${causeMessage ?? ""}`;
+  let errorClass: string;
+  if (
+    name === "TimeoutError" ||
+    /timed? out|timeout|aborted due to timeout/i.test(combined)
+  ) {
+    errorClass = "timeout";
+  } else if (code || causeCode) {
+    errorClass = `network:${code ?? causeCode}`;
+  } else if (/abort/i.test(name)) {
+    errorClass = "aborted";
+  } else if (/fetch failed|network|socket|connect/i.test(combined)) {
+    errorClass = "fetch_error";
+  } else {
+    errorClass = `client_exception:${name}`;
+  }
+  return {
+    errorClass,
+    errorMessage: message,
+    errorCause: causeCode || causeMessage || causeName || null,
+  };
+}
+
 async function timed(
   ops: Op[],
   feature: string,
   url: string,
   init: RequestInit,
+  context: OpContext = {},
   timeoutMs = 20_000,
 ): Promise<{ status: number; body: unknown }> {
+  const startedAt = new Date().toISOString();
   const t0 = performance.now();
+  const clientRequestId = randomUUID();
+  const base = {
+    clientRequestId,
+    serverRequestId: null as string | null,
+    vercelId: null as string | null,
+    vercelError: null as string | null,
+    contentType: null as string | null,
+    bodyBytes: 0,
+    bodySnippet: null as string | null,
+    code: null as string | null,
+    provider: context.provider === undefined ? "not_used_http_only" : context.provider,
+    databaseNode: context.databaseNode ?? "unknown",
+    clientId: context.clientId ?? null,
+    matchId: context.matchId ?? null,
+    userId: context.userId ?? null,
+    userIndex: context.userIndex ?? null,
+    startedAt,
+  };
   try {
     const r = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
     const text = await r.text();
@@ -284,6 +404,13 @@ async function timed(
     const bodyObj =
       body && typeof body === "object" ? (body as Record<string, unknown>) : null;
     const ok = r.status >= 200 && r.status < 300 && bodyObj?.ok !== false;
+    const serverRequestId = r.headers.get("x-request-id");
+    const responseProvider =
+      r.headers.get("x-chatmesh-provider") ??
+      (bodyObj && typeof bodyObj.provider === "string" ? bodyObj.provider : null);
+    const responseNode =
+      r.headers.get("x-chatmesh-node") ??
+      (bodyObj && typeof bodyObj.dbNode === "string" ? bodyObj.dbNode : null);
     const op: Op = {
       feature,
       ms: performance.now() - t0,
@@ -292,29 +419,63 @@ async function timed(
       rateLimited: r.status === 429,
       serverError: r.status >= 500,
     };
-    if (!ok && r.status !== 429) {
+    if (!ok) {
+      const code = bodyObj && typeof bodyObj.code === "string" ? bodyObj.code : null;
+      const message =
+        bodyObj && typeof bodyObj.message === "string"
+          ? bodyObj.message.slice(0, 200)
+          : null;
       op.diagnostic = {
-        requestId: r.headers.get("x-request-id"),
+        ...base,
+        requestId: serverRequestId ?? clientRequestId,
+        serverRequestId,
         vercelId: r.headers.get("x-vercel-id"),
         vercelError: r.headers.get("x-vercel-error"),
         contentType: r.headers.get("content-type"),
         bodyBytes: text.length,
         bodySnippet: r.status >= 500 ? text.replace(/\s+/g, " ").slice(0, 240) : null,
-        code: bodyObj && typeof bodyObj.code === "string" ? bodyObj.code : null,
+        code,
+        errorClass:
+          r.status === 429
+            ? "http_429_rate_limited"
+            : r.status >= 500
+              ? `http_${r.status}_server_error`
+              : `http_${r.status}_client_error`,
+        errorMessage: message ?? code,
+        errorCause: null,
+        provider: responseProvider ?? base.provider,
+        databaseNode: responseNode ?? base.databaseNode,
+        retryOutcome: "not_retried",
         at: new Date().toISOString(),
+        durationMs: Math.round((performance.now() - t0) * 100) / 100,
       };
+      appendFailureLog(op);
     }
     ops.push(op);
     return { status: r.status, body };
-  } catch {
-    ops.push({
+  } catch (error) {
+    const classified = classifyFetchError(error);
+    const ms = performance.now() - t0;
+    const op: Op = {
       feature,
-      ms: performance.now() - t0,
+      ms,
       status: 0,
       ok: false,
       rateLimited: false,
       serverError: false,
-    });
+      diagnostic: {
+        ...base,
+        requestId: clientRequestId,
+        errorClass: classified.errorClass,
+        errorMessage: classified.errorMessage,
+        errorCause: classified.errorCause,
+        retryOutcome: "not_retried",
+        at: new Date().toISOString(),
+        durationMs: Math.round(ms * 100) / 100,
+      },
+    };
+    appendFailureLog(op);
+    ops.push(op);
     return { status: 0, body: null };
   }
 }
@@ -420,6 +581,41 @@ async function dbSnapshot(
   };
 }
 
+async function resolveDatabaseNodes(matchIds: string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  try {
+    const rows = await sql<{ partition_key: string; node_name: string | null }[]>`
+      select p.partition_key, n.name as node_name
+        from database_placements p
+        left join provider_nodes n on n.id = p.writer_node_id`;
+    const byPartition = new Map(
+      rows.map((row) => [row.partition_key, row.node_name ?? "unknown"]),
+    );
+    for (const id of matchIds) {
+      const partitionKey = `conv-${createHash("sha256").update(id).digest("hex").slice(0, 2)}`;
+      out.set(id, byPartition.get(partitionKey) ?? "unknown");
+    }
+  } catch {
+    for (const id of matchIds) out.set(id, "unknown");
+  }
+  return out;
+}
+
+async function committedClientIds(clientIds: string[]): Promise<Set<string>> {
+  const found = new Set<string>();
+  if (clientIds.length === 0) return found;
+  for (const client of [sql, ...writerSql]) {
+    try {
+      const rows = await client<{ client_id: string | null }[]>`
+        select client_id from messages where client_id = any(${clientIds}::text[])`;
+      for (const row of rows) if (row.client_id) found.add(row.client_id);
+    } catch {
+      // Control database may not hold canonical messages; check all writers.
+    }
+  }
+  return found;
+}
+
 async function runStage(
   name: string,
   fixtures: Fixture[],
@@ -431,6 +627,14 @@ async function runStage(
   matchIds: string[],
 ) {
   const before = await dbSnapshot(runId, matchIds, stageTag);
+  const nodeByMatch = await resolveDatabaseNodes([
+    ...new Set(
+      fixtures
+        .filter(Boolean)
+        .slice(0, users)
+        .map((f) => f.matchId),
+    ),
+  ]);
   const ops: Op[] = [];
   const end = Date.now() + seconds * 1000;
   const safetyStop: string | null = null;
@@ -465,6 +669,13 @@ async function runStage(
       "x-forwarded-for": `10.${100 + Math.floor(i / 65536)}.${Math.floor((i / 256) % 256)}.${i % 256}`,
       ...extra,
     });
+    const ctx: OpContext = {
+      provider: "not_used_http_only",
+      databaseNode: nodeByMatch.get(f.matchId) ?? "unknown",
+      matchId: f.matchId,
+      userId: f.userId,
+      userIndex: i,
+    };
     let seq = 0;
     let lastSequence = 0;
     let lastAuthCheck = 0;
@@ -477,17 +688,32 @@ async function runStage(
       // rate limit is a rolling window: polling faster than the 60s window
       // never resets the counter. Check once at start and every 5 minutes.
       if (lastAuthCheck === 0 || Date.now() - lastAuthCheck >= 300_000) {
-        await timed(ops, "auth_session", `${BASE}/api/auth/get-session`, {
-          headers: h(),
-        });
+        await timed(
+          ops,
+          "auth_session",
+          `${BASE}/api/auth/get-session`,
+          { headers: h() },
+          ctx,
+        );
         lastAuthCheck = Date.now();
       }
-      await timed(ops, "inbox", `${BASE}/api/chatmesh/inbox`, { headers: h() });
-      const sent = await timed(ops, "message_send", `${BASE}/api/chatmesh/messages`, {
-        method: "POST",
-        headers: h({ "content-type": "application/json" }),
-        body: JSON.stringify({ matchId: f.matchId, clientId, body: `load ${i}-${seq}` }),
-      });
+      await timed(ops, "inbox", `${BASE}/api/chatmesh/inbox`, { headers: h() }, ctx);
+      const sent = await timed(
+        ops,
+        "message_send",
+        `${BASE}/api/chatmesh/messages`,
+        {
+          method: "POST",
+          headers: h({ "content-type": "application/json" }),
+          body: JSON.stringify({
+            matchId: f.matchId,
+            clientId,
+            body: `load ${i}-${seq}`,
+          }),
+        },
+        { ...ctx, clientId },
+      );
+      const sentOp = ops[ops.length - 1]!;
       const sentBody = sent.body as {
         data?: { message?: { sequence?: number }; duplicate?: boolean };
       } | null;
@@ -505,12 +731,59 @@ async function runStage(
             body: `load ${i}-${seq}`,
           }),
         },
+        { ...ctx, clientId },
       );
+      const replayOp = ops[ops.length - 1]!;
       const replayBody = replay.body as {
         data?: { message?: { id?: string }; duplicate?: boolean };
       } | null;
-      if (replay.status === 200 && replayBody?.data?.duplicate !== true) {
-        ops[ops.length - 1]!.ok = false;
+      if (replay.status === 200) {
+        const duplicate = replayBody?.data?.duplicate === true;
+        if (duplicate) {
+          if (!sentOp.ok && sentOp.diagnostic) {
+            sentOp.diagnostic.retryOutcome = "recovered_duplicate_by_idempotent_replay";
+          }
+        } else if (!sentOp.ok) {
+          // The failed send did not commit; the idempotent replay created the
+          // message exactly once and recovered the operation.
+          replayOp.ok = true;
+          if (sentOp.diagnostic) {
+            sentOp.diagnostic.retryOutcome = "recovered_created_by_replay";
+          }
+        } else {
+          replayOp.ok = false;
+          const nowMs = performance.now();
+          replayOp.diagnostic = {
+            requestId: "replay_not_duplicate",
+            clientRequestId: "replay_not_duplicate",
+            serverRequestId: null,
+            vercelId: null,
+            vercelError: null,
+            contentType: null,
+            bodyBytes: 0,
+            bodySnippet: null,
+            code: null,
+            errorClass: "replay_not_duplicate",
+            errorMessage: "send succeeded but replay was not marked duplicate",
+            errorCause: null,
+            provider: ctx.provider ?? "not_used_http_only",
+            databaseNode: ctx.databaseNode ?? "unknown",
+            clientId,
+            matchId: f.matchId,
+            userId: f.userId,
+            userIndex: i,
+            retryOutcome: "not_retried",
+            startedAt: new Date(nowMs).toISOString(),
+            at: new Date(nowMs).toISOString(),
+            durationMs: 0,
+          };
+          appendFailureLog(replayOp);
+        }
+      } else if (!sentOp.ok && sentOp.diagnostic) {
+        sentOp.diagnostic.retryOutcome =
+          sentOp.diagnostic.retryOutcome === "not_retried"
+            ? "retry_failed"
+            : sentOp.diagnostic.retryOutcome;
       }
       const newSeq = messageSeq > 0 ? messageSeq : lastSequence;
       if (newSeq > 0) lastSequence = newSeq;
@@ -519,36 +792,96 @@ async function runStage(
         "message_sync",
         `${BASE}/api/chatmesh/sync?conversation=${f.matchId}&after=${Math.max(0, lastSequence - 1)}&limit=50`,
         { headers: h() },
+        ctx,
       );
       await timed(
         ops,
         "message_history",
         `${BASE}/api/chatmesh/conversations/${f.matchId}/history?limit=20`,
         { headers: h() },
+        ctx,
       );
-      await timed(ops, "receipt_delivered", `${BASE}/api/chatmesh/receipts`, {
-        method: "POST",
-        headers: h({ "content-type": "application/json" }),
-        body: JSON.stringify({
-          matchId: f.matchId,
-          kind: "delivered",
-          sequence: Math.max(1, lastSequence),
-        }),
-      });
-      await timed(ops, "receipt_read", `${BASE}/api/chatmesh/receipts`, {
-        method: "POST",
-        headers: h({ "content-type": "application/json" }),
-        body: JSON.stringify({
-          matchId: f.matchId,
-          kind: "read",
-          sequence: Math.max(1, lastSequence),
-        }),
-      });
+      await timed(
+        ops,
+        "receipt_delivered",
+        `${BASE}/api/chatmesh/receipts`,
+        {
+          method: "POST",
+          headers: h({ "content-type": "application/json" }),
+          body: JSON.stringify({
+            matchId: f.matchId,
+            kind: "delivered",
+            sequence: Math.max(1, lastSequence),
+          }),
+        },
+        ctx,
+      );
+      await timed(
+        ops,
+        "receipt_read",
+        `${BASE}/api/chatmesh/receipts`,
+        {
+          method: "POST",
+          headers: h({ "content-type": "application/json" }),
+          body: JSON.stringify({
+            matchId: f.matchId,
+            kind: "read",
+            sequence: Math.max(1, lastSequence),
+          }),
+        },
+        ctx,
+      );
       await sleep(thinkMs);
     }
   });
   await Promise.all(workers);
   clearInterval(monitor);
+  // Verify whether any failed message operation actually committed in
+  // PostgreSQL and refine the retry outcome before summarizing.
+  const failedClientIds = [
+    ...new Set(
+      ops
+        .filter(
+          (op) =>
+            !op.ok &&
+            op.diagnostic?.clientId &&
+            (op.feature === "message_send" || op.feature === "offline_queue_replay"),
+        )
+        .map((op) => op.diagnostic!.clientId!),
+    ),
+  ];
+  const committed = await committedClientIds(failedClientIds);
+  const retryUpdates: Record<string, unknown>[] = [];
+  for (const op of ops) {
+    if (op.ok || !op.diagnostic?.clientId) continue;
+    if (op.feature !== "message_send" && op.feature !== "offline_queue_replay") continue;
+    const isCommitted = committed.has(op.diagnostic.clientId);
+    op.diagnostic.committedInDatabase = isCommitted;
+    if (!isCommitted && op.diagnostic.retryOutcome.startsWith("recovered")) {
+      op.diagnostic.retryOutcome = "recovered_response_but_not_committed";
+    }
+    if (isCommitted && op.diagnostic.retryOutcome === "retry_failed") {
+      op.diagnostic.retryOutcome = "committed_in_db_but_replay_failed";
+    }
+    retryUpdates.push({
+      type: "retry_update",
+      feature: op.feature,
+      requestId: op.diagnostic.requestId,
+      clientId: op.diagnostic.clientId,
+      retryOutcome: op.diagnostic.retryOutcome,
+      committedInDatabase: isCommitted,
+    });
+  }
+  if (retryUpdates.length > 0) {
+    try {
+      appendFileSync(
+        FAILURES_LOG,
+        retryUpdates.map((item) => JSON.stringify(item)).join("\n") + "\n",
+      );
+    } catch {
+      // ignore log write failure
+    }
+  }
   const after = await dbSnapshot(runId, matchIds, stageTag);
   const summary = summarize(ops);
   const durationSeconds = Math.max(0.1, (Date.now() - (end - seconds * 1000)) / 1000);

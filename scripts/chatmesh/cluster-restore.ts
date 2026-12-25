@@ -103,6 +103,8 @@ async function restoreArtifact(input: {
     operation: "cluster-restore",
     connect: false,
   });
+  const startedAt = Date.now();
+  console.log(`cluster-restore: start database=${input.database} key=${input.key}`);
   const admin = postgres(input.adminUrl, { max: 1 });
   try {
     await admin.unsafe(`drop database if exists "${input.database}" with (force)`);
@@ -110,7 +112,13 @@ async function restoreArtifact(input: {
   } finally {
     await admin.end({ timeout: 3 }).catch(() => undefined);
   }
+  console.log(
+    `cluster-restore: created database=${input.database} elapsedMs=${Date.now() - startedAt}`,
+  );
   await applyMigrationsToUrl(targetUrlRaw);
+  console.log(
+    `cluster-restore: migrated database=${input.database} elapsedMs=${Date.now() - startedAt}`,
+  );
 
   const target = postgres(targetUrlRaw, { max: 1, connect_timeout: 20 });
   try {
@@ -133,6 +141,9 @@ async function restoreArtifact(input: {
       truncateTarget: true,
     });
     const actualSha256 = hasher.digest("hex");
+    console.log(
+      `cluster-restore: restored database=${input.database} elapsedMs=${Date.now() - startedAt} encryptedBytes=${encryptedBytes}`,
+    );
     const shaMatch =
       input.expectedSha256 === null ? null : actualSha256 === input.expectedSha256;
     if (shaMatch === false) failures.push("artifact_checksum_mismatch");
@@ -142,6 +153,9 @@ async function restoreArtifact(input: {
     const integrity = await verifyRestoredIntegrity(target, manifest);
     if (!integrity.ok)
       failures.push(`integrity_mismatches:${integrity.mismatches.join("|")}`);
+    console.log(
+      `cluster-restore: verified counts+integrity database=${input.database} elapsedMs=${Date.now() - startedAt}`,
+    );
     const restoredSchema = await collectSchemaVersion(target);
     const schemaCompatible = isSchemaCompatible(manifest.schemaVersion, restoredSchema);
     if (!schemaCompatible) failures.push("schema_incompatible");
@@ -188,6 +202,9 @@ async function restoreArtifact(input: {
   } finally {
     await target.end({ timeout: 3 }).catch(() => undefined);
   }
+  console.log(
+    `cluster-restore: done database=${input.database} elapsedMs=${Date.now() - startedAt}`,
+  );
 }
 
 async function main() {

@@ -149,8 +149,10 @@ async function chunkedRows<T>(
   query: (tx: postgres.TransactionSql) => Promise<T>,
 ): Promise<T> {
   return sql.begin("isolation level repeatable read read only", async (tx) => {
-    // Canonical checksums must not depend on the server/session timezone.
+    // Canonical checksums must not depend on the server/session timezone,
+    // database collation, or float text precision defaults.
     await tx.unsafe("set local timezone = 'UTC'");
+    await tx.unsafe("set local extra_float_digits = 3");
     return query(tx as unknown as postgres.TransactionSql);
   }) as Promise<T>;
 }
@@ -162,7 +164,7 @@ export async function computeTableChecksum(
   const result = await chunkedRows(sql, async (tx) => {
     const rows = await tx<{ count: string; hash: string }[]>`
       select count(*)::text as count,
-             md5(coalesce(string_agg(to_jsonb(t)::text, '|' order by to_jsonb(t)::text), '')) as hash
+             md5(coalesce(string_agg(to_jsonb(t)::text, '|' order by to_jsonb(t)::text collate "C"), '')) as hash
       from ${tx(table)} t
     `;
     return rows[0]!;
@@ -835,6 +837,7 @@ export async function* streamDailyDumpLines(
   try {
     await reserved.unsafe("begin isolation level repeatable read read only");
     await reserved.unsafe("set local timezone = 'UTC'");
+    await reserved.unsafe("set local extra_float_digits = 3");
     inTransaction = true;
     yield `${JSON.stringify({
       format: "chatmesh-dump",
@@ -867,7 +870,7 @@ export async function* streamDailyDumpLines(
             .map(
               (table) =>
                 `select ${quoteLiteral(table)}::text as name, ` +
-                `md5(coalesce(string_agg(to_jsonb(t)::text, '|' order by to_jsonb(t)::text), '')) as hash ` +
+                `md5(coalesce(string_agg(to_jsonb(t)::text, '|' order by to_jsonb(t)::text collate "C"), '')) as hash ` +
                 `from ${quoteIdent(table)} t`,
             )
             .join(" union all "),
@@ -1069,6 +1072,8 @@ export async function restoreEncryptedStream(input: {
   let manifest: DumpManifest | null = null;
   const restoredCounts: Record<string, number> = {};
   const columnCache = new Map<string, { columnList: string; overriding: string }>();
+  const restoreStartedAt = Date.now();
+  let chunkCount = 0;
 
   const handleLine = async (tx: postgres.TransactionSql, line: string): Promise<void> => {
     if (!line.trim()) return;
@@ -1122,6 +1127,13 @@ export async function restoreEncryptedStream(input: {
       );
     }
     restoredCounts[table] = (restoredCounts[table] ?? 0) + rows.length;
+    chunkCount += 1;
+    if (process.env.RESTORE_PROGRESS === "1" && chunkCount % 25 === 0) {
+      const doneRows = Object.values(restoredCounts).reduce((a, b) => a + b, 0);
+      console.error(
+        `restore progress: chunks=${chunkCount} rows=${doneRows} table=${table} elapsedMs=${Date.now() - restoreStartedAt}`,
+      );
+    }
   };
 
   try {
@@ -1160,6 +1172,12 @@ export async function restoreEncryptedStream(input: {
     );
   }
   await guardedDone;
+  if (process.env.RESTORE_PROGRESS === "1") {
+    const doneRows = Object.values(restoredCounts).reduce((a, b) => a + b, 0);
+    console.error(
+      `restore progress: done chunks=${chunkCount} rows=${doneRows} elapsedMs=${Date.now() - restoreStartedAt}`,
+    );
+  }
   if (!manifest) throw new Error("dump manifest missing");
   if ((manifest as DumpManifest).kind !== "daily") {
     throw new Error("restore requires a daily backup artifact");

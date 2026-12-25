@@ -35,6 +35,7 @@ import { CallScreen, type CallViewData } from "@/components/app/call-screen";
 import { MessageInfo, MessageMenu, type MenuItem } from "@/components/app/message-menu";
 import { SafetySheet } from "@/components/app/safety-sheet";
 import { Sheet } from "@/components/ui/sheet";
+import { postOutboxMessage } from "@/lib/chatmesh/client/outbox-send";
 import {
   cacheMessages,
   deleteCachedMessage,
@@ -44,6 +45,7 @@ import {
   listOutbox,
   patchCachedMessage,
   replaceConversationMessages,
+  updateOutbox,
   type CachedMessage,
   type OutboxItem,
   type OutboxPayload,
@@ -222,6 +224,8 @@ export function Thread({
   const syncingRef = useRef(false);
   const syncQueuedRef = useRef(false);
   const syncNowRef = useRef<() => Promise<void>>(async () => {});
+  const flushingRef = useRef(false);
+  const flushAgainRef = useRef(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -609,75 +613,55 @@ export function Thread({
   );
 
   /**
-   * Replays the persistent outbox in creation order. The server deduplicates
-   * by (matchId, sender, clientId), so a retry after reconnect or reload can
-   * never create a second message.
+   * Replays the persistent outbox in creation order. The shared sender keeps
+   * the original clientId/idempotencyKey, applies a 20 s request deadline and
+   * only removes an entry after a canonical ACK. The server deduplicates by
+   * (matchId, sender, clientId), so a retry after timeout, reconnect, reload or
+   * crash can never create a second message.
    */
   const flushQueue = useCallback(async () => {
     if (typeof indexedDB === "undefined") return;
-    await flushOutbox(
-      meId,
-      async (item) => {
-        try {
-          const response = await fetch("/api/chatmesh/messages", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              matchId: item.conversationId,
-              clientId: item.clientId,
-              ...item.payload,
-            }),
-          });
-          const result = (await response.json().catch(() => ({}))) as {
-            ok?: boolean;
-            message?: string;
-            data?: { message?: Record<string, unknown> };
-          };
-          if (response.ok && result.ok && result.data?.message) {
-            return { ok: true, message: normalizeMessage(result.data.message) };
-          }
-          if (response.status >= 500 || response.status === 429) {
-            return {
-              ok: false,
-              retryable: true,
-              error: result.message ?? "Service is busy. It will retry.",
-            };
-          }
-          return {
-            ok: false,
-            retryable: false,
-            error: result.message ?? "Couldn't send.",
-          };
-        } catch {
-          return { ok: false, retryable: true, error: "network" };
-        }
-      },
-      (item, message) => {
-        if (message) {
-          // Replace the optimistic row with the canonical durable ACK. The sync
-          // cursor is NOT moved by our own ACK; replay pulls peer events in order.
-          mergeMessage({ ...message, sender: message.sender || meId });
-          void cacheMessages(meId, matchId, [message]).catch(() => undefined);
-        }
-        setNotice(null);
-        void syncNow();
-        scheduleReadReceipt();
-      },
-      (item) => {
-        setMessages((current) =>
-          current.map((message) =>
-            message.clientId === item.clientId
-              ? { ...message, pending: false, failed: true }
-              : message,
-          ),
+    if (flushingRef.current) {
+      flushAgainRef.current = true;
+      return;
+    }
+    flushingRef.current = true;
+    try {
+      do {
+        flushAgainRef.current = false;
+        await flushOutbox(
+          meId,
+          (item) => postOutboxMessage(item),
+          (item, message) => {
+            if (message) {
+              // Replace the optimistic row with the canonical durable ACK. The sync
+              // cursor is NOT moved by our own ACK; replay pulls peer events in order.
+              mergeMessage({ ...message, sender: message.sender || meId });
+              void cacheMessages(meId, matchId, [message]).catch(() => undefined);
+            }
+            setNotice(null);
+            void syncNow();
+            scheduleReadReceipt();
+          },
+          (item) => {
+            setMessages((current) =>
+              current.map((message) =>
+                message.clientId === item.clientId
+                  ? { ...message, pending: false, failed: true }
+                  : message,
+              ),
+            );
+            setNotice(
+              item.error && item.error !== "network" && item.error !== "timeout"
+                ? item.error
+                : "Couldn't send. Check your connection and try again.",
+            );
+          },
         );
-        setNotice(
-          item.error && item.error !== "network"
-            ? item.error
-            : "Couldn't send. Check your connection and try again.",
-        );
-      },
-    );
+      } while (flushAgainRef.current && !cancelledRef.current);
+    } finally {
+      flushingRef.current = false;
+    }
   }, [matchId, meId, mergeMessage, scheduleReadReceipt, syncNow]);
 
   useEffect(() => {
@@ -693,19 +677,25 @@ export function Thread({
       void syncNow();
       void flushQueue();
     };
-    const timer = window.setInterval(
+    const syncTimer = window.setInterval(
       () => {
         if (document.visibilityState === "visible") void syncNow();
       },
       realtimeStatus === "connected" ? 60_000 : 15_000,
     );
+    // Pending outbox entries retry on a short cadence while the thread is
+    // visible, even if the realtime socket is already connected.
+    const outboxTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void flushQueue();
+    }, 12_000);
     document.addEventListener("visibilitychange", onForeground);
     window.addEventListener("focus", onForeground);
     window.addEventListener("online", onOnline);
     void syncNow();
     return () => {
       cancelledRef.current = true;
-      window.clearInterval(timer);
+      window.clearInterval(syncTimer);
+      window.clearInterval(outboxTimer);
       document.removeEventListener("visibilitychange", onForeground);
       window.removeEventListener("focus", onForeground);
       window.removeEventListener("online", onOnline);
@@ -713,10 +703,14 @@ export function Thread({
     };
   }, [flushQueue, realtimeStatus, scheduleReadReceipt, syncNow]);
 
-  // A newly connected realtime provider means missed hints may exist: sync once.
+  // A newly connected realtime provider means missed hints may exist and any
+  // queued outbox work should be replayed immediately.
   useEffect(() => {
-    if (realtimeStatus === "connected") void syncNow();
-  }, [realtimeStatus, syncNow]);
+    if (realtimeStatus === "connected") {
+      void syncNow();
+      void flushQueue();
+    }
+  }, [flushQueue, realtimeStatus, syncNow]);
 
   /**
    * Hydrate from the bounded IndexedDB cache, restore any queued offline
@@ -754,7 +748,7 @@ export function Thread({
   }, [flushQueue, matchId, meId, mergeMessage]);
 
   const deliver = useCallback(
-    async (payload: OutboxPayload) => {
+    async (payload: OutboxPayload): Promise<boolean> => {
       const clientId = crypto.randomUUID();
       const tempId = `temp-${clientId}`;
       const temp: Message = {
@@ -785,55 +779,45 @@ export function Thread({
             attempts: 0,
           });
           if (!queued) {
-            setMessages((current) =>
-              current.map((message) =>
-                message.id === tempId
-                  ? { ...message, pending: false, failed: true }
-                  : message,
-              ),
-            );
+            // Never silently drop the draft. For text, remove the optimistic
+            // bubble and let submit() restore the body to the composer.
+            if (payload.kind === "text") {
+              setMessages((current) =>
+                current.filter((message) => message.id !== tempId),
+              );
+            } else {
+              setMessages((current) =>
+                current.map((message) =>
+                  message.id === tempId
+                    ? { ...message, pending: false, failed: true }
+                    : message,
+                ),
+              );
+            }
             setNotice(
               "Too many messages are waiting to send. Wait for the connection, then try again.",
             );
-            return;
+            return false;
           }
           await flushQueue();
-          return;
+          return true;
         } catch {
           // IndexedDB write failed: fall through to a direct send.
         }
       }
 
-      // Direct send fallback when IndexedDB is unavailable.
-      try {
-        const response = await fetch("/api/chatmesh/messages", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ matchId, clientId, ...payload }),
-        });
-        const result = (await response.json()) as {
-          ok: boolean;
-          message?: string;
-          data?: { message: Record<string, unknown> };
-        };
-        if (!response.ok || !result.ok || !result.data?.message) {
-          setMessages((current) =>
-            current.map((message) =>
-              message.id === tempId
-                ? { ...message, pending: false, failed: true }
-                : message,
-            ),
-          );
-          setNotice(
-            result.message ?? "Couldn't send. Check your connection and try again.",
-          );
-          return;
-        }
-        mergeMessage(normalizeMessage(result.data.message));
-        setNotice(null);
-        void syncNow();
-        scheduleReadReceipt();
-      } catch {
+      // Direct send fallback when IndexedDB is unavailable. No durable queue
+      // exists in this mode, so failures stay visible with a Retry action.
+      const directItem: OutboxItem = {
+        clientId,
+        conversationId: matchId,
+        payload,
+        createdAt: Date.now(),
+        state: "pending",
+        attempts: 0,
+      };
+      const result = await postOutboxMessage(directItem);
+      if (!result.ok) {
         setMessages((current) =>
           current.map((message) =>
             message.id === tempId
@@ -841,10 +825,56 @@ export function Thread({
               : message,
           ),
         );
-        setNotice("Couldn't send. Check your connection and try again.");
+        setNotice(
+          result.error && result.error !== "network" && result.error !== "timeout"
+            ? result.error
+            : "Couldn't send. Check your connection and try again.",
+        );
+        return true;
       }
+      if (result.message) {
+        mergeMessage({ ...result.message, sender: result.message.sender || meId });
+        void cacheMessages(meId, matchId, [result.message]).catch(() => undefined);
+      }
+      setNotice(null);
+      void syncNow();
+      scheduleReadReceipt();
+      return true;
     },
     [flushQueue, matchId, meId, mergeMessage, scheduleReadReceipt, syncNow],
+  );
+
+  /** Requeues a failed outbox entry (or re-sends a direct fallback failure). */
+  const retryFailedMessage = useCallback(
+    async (message: Message) => {
+      const clientId = message.clientId;
+      if (!clientId) return;
+      const queued = await listOutbox(meId).catch(() => [] as OutboxItem[]);
+      const item = queued.find((entry) => entry.clientId === clientId);
+      if (item) {
+        await updateOutbox(meId, { ...item, state: "pending", error: undefined });
+        setMessages((current) =>
+          current.map((row) =>
+            row.clientId === clientId ? { ...row, pending: true, failed: false } : row,
+          ),
+        );
+        setNotice(null);
+        await flushQueue();
+        return;
+      }
+      // Not in the outbox (IndexedDB unavailable or queue was full): create a
+      // fresh draft with a new clientId. Nothing was ever accepted by the server.
+      setMessages((current) => current.filter((row) => row.id !== message.id));
+      await deliver({
+        body: message.body,
+        kind:
+          message.kind === "image" || message.kind === "audio" ? message.kind : "text",
+        mediaKey: message.mediaKey ?? undefined,
+        mediaMime: message.mediaMime ?? undefined,
+        durationMs: message.durationMs ?? undefined,
+      });
+    },
+    [deliver, flushQueue, meId],
   );
 
   const submit = useCallback(
@@ -895,7 +925,11 @@ export function Thread({
       }
 
       setText("");
-      await deliver({ body, kind: "text" });
+      const accepted = await deliver({ body, kind: "text" });
+      if (!accepted) {
+        // Queue full: keep the unsent message in the composer.
+        setText((current) => (current.length > 0 ? current : body));
+      }
     },
     [deliver, editing, syncNow, text],
   );
@@ -1510,7 +1544,17 @@ export function Thread({
                       </span>
                       {mine ? (
                         message.failed ? (
-                          <span className="text-danger text-[9px] font-bold">Failed</span>
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void retryFailedMessage(message);
+                            }}
+                            aria-label="Retry failed message"
+                            className="text-danger text-[9px] font-bold underline decoration-dotted underline-offset-2"
+                          >
+                            Failed · Retry
+                          </button>
                         ) : message.pending ? (
                           <Check size={12} aria-label="Pending" />
                         ) : seen ? (

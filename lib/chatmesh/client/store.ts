@@ -261,28 +261,19 @@ export async function listCachedConversations(
 }
 
 /**
- * Adds one operation to the durable outbox. Evicts failed entries first; when
- * the bound is full of pending operations it refuses instead of losing mail.
+ * Adds one operation to the durable outbox. Never evicts existing entries,
+ * including failed ones: when the bound is full it refuses so the caller can
+ * keep the message in the composer instead of losing mail.
  */
 export async function enqueueOutbox(userId: string, item: OutboxItem): Promise<boolean> {
   const db = await openChatDb(userId);
   const tx = db.transaction(STORE_OUTBOX, "readwrite");
   const store = tx.objectStore(STORE_OUTBOX);
   const existing = (await promisify(store.getAll())) as OutboxItem[];
-  if (existing.length >= CHATMESH_IDB_LIMITS.outbox) {
-    const failed = existing
-      .filter((entry) => entry.state === "failed")
-      .sort((a, b) => a.createdAt - b.createdAt);
-    let total = existing.length;
-    for (const entry of failed) {
-      if (total < CHATMESH_IDB_LIMITS.outbox) break;
-      store.delete(entry.clientId);
-      total -= 1;
-    }
-    if (total >= CHATMESH_IDB_LIMITS.outbox) {
-      await txDone(tx);
-      return false;
-    }
+  const replacing = existing.some((entry) => entry.clientId === item.clientId);
+  if (!replacing && existing.length >= CHATMESH_IDB_LIMITS.outbox) {
+    await txDone(tx);
+    return false;
   }
   store.put(item);
   await txDone(tx);

@@ -115,24 +115,62 @@ describe("persistent offline outbox", () => {
     expect(items.map((i) => i.clientId)).toEqual(["client-1", "client-2"]);
   });
 
-  it("bounds the queue and evicts failed items before refusing", async () => {
+  it("bounds the queue without evicting failed or pending entries", async () => {
     for (let i = 0; i < CHATMESH_IDB_LIMITS.outbox; i += 1) {
       expect(await enqueueOutbox("user-1", outboxItem(i))).toBe(true);
     }
     // Full of pending ops: refuse instead of dropping mail.
     expect(await enqueueOutbox("user-1", outboxItem(999))).toBe(false);
 
-    // One failed op: it is evicted to make room.
+    // One permanent rejection marks the item failed but never evicts it.
     const first = (await listOutbox("user-1"))[0]!;
-    const failedItem = await flushOutbox("user-1", async (item) => {
+    await flushOutbox("user-1", async (item) => {
       if (item.clientId === first.clientId) {
         return { ok: false, retryable: false, error: "rejected" };
       }
       return { ok: false, retryable: true, error: "offline" };
-    }).catch(() => null);
-    // flushOutbox returns after first failure; the failed item is now state=failed.
-    expect(failedItem).not.toBeNull();
-    expect(await enqueueOutbox("user-1", outboxItem(999))).toBe(true);
+    });
+    const afterFailure = await listOutbox("user-1");
+    expect(afterFailure).toHaveLength(CHATMESH_IDB_LIMITS.outbox);
+    expect(afterFailure.find((item) => item.clientId === first.clientId)).toMatchObject({
+      state: "failed",
+    });
+    expect(await enqueueOutbox("user-1", outboxItem(999))).toBe(false);
+    expect(
+      (await listOutbox("user-1")).some((item) => item.clientId === first.clientId),
+    ).toBe(true);
+  });
+
+  it("keeps six uncommitted entries through repeated ambiguous failures and replays original clientIds", async () => {
+    const six = Array.from({ length: 6 }, (_, i) => outboxItem(i + 1));
+    for (const item of six) expect(await enqueueOutbox("user-1", item)).toBe(true);
+
+    // Simulate offline/timeout/ambiguous responses: every attempt fails
+    // retryably, so the queue must stop in order and retain all six rows.
+    for (const error of ["timeout", "network", "incomplete"]) {
+      const result = await flushOutbox("user-1", async () => ({
+        ok: false,
+        retryable: true,
+        error,
+      }));
+      expect(result.sent).toBe(0);
+      expect(result.failed).toBe(0);
+      expect(result.remaining).toBe(6);
+      expect((await listOutbox("user-1")).map((item) => item.clientId)).toEqual(
+        six.map((item) => item.clientId),
+      );
+    }
+
+    const replayed: string[] = [];
+    const final = await flushOutbox("user-1", async (item) => {
+      replayed.push(item.clientId);
+      return { ok: true };
+    });
+    expect(final.sent).toBe(6);
+    expect(final.failed).toBe(0);
+    expect(final.remaining).toBe(0);
+    expect(replayed).toEqual(six.map((item) => item.clientId));
+    expect(await listOutbox("user-1")).toEqual([]);
   });
 
   it("replays in order with stable clientIds, stops on retryable errors, removes on ack", async () => {

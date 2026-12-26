@@ -28,7 +28,7 @@ export async function GET(
   }
 
   // A poll loop is a client that can also be a script; cap the rate per user.
-  if (!checkLimit("poll", userId)) {
+  if (!(await checkLimit("poll", userId))) {
     return NextResponse.json(
       { ok: false, code: "RATE_LIMITED", message: WARM_COPY.RATE_LIMITED },
       { status: 429 },
@@ -36,8 +36,10 @@ export async function GET(
   }
 
   const { id } = await context.params;
-  const since = new URL(request.url).searchParams.get("since");
-  const found = await getAnonMessages(id, userId, since);
+  const search = new URL(request.url).searchParams;
+  const since = search.get("since");
+  const afterId = search.get("afterId");
+  const found = await getAnonMessages(id, userId, since, afterId);
 
   if (!found) {
     return NextResponse.json(

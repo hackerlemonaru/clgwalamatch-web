@@ -37,6 +37,7 @@ import {
   profiles,
   users,
 } from "../lib/db/schema";
+import { assertDatabaseTarget } from "../lib/chatmesh/safety/database-identity";
 
 function loadEnvLocal(): void {
   for (const file of [".env.local", ".env"]) {
@@ -68,6 +69,7 @@ async function main(): Promise<void> {
   loadEnvLocal();
   const url = process.env.DATABASE_URL;
   if (!url) throw new Error("DATABASE_URL is not set. Add it to .env.local first.");
+  await assertDatabaseTarget({ url, operation: "seed-demo" });
 
   const client = postgres(url, { max: 1, prepare: false });
   const db = drizzle(client, { casing: "snake_case" });

@@ -1,7 +1,9 @@
 "use client";
 
 import { motion } from "framer-motion";
+import { formatClock, formatDay, formatDayLabel, dayKey } from "@/lib/format-time";
 import { haptic } from "@/lib/haptics";
+import { useMountedNow } from "@/lib/use-mounted-now";
 import {
   ArrowLeft,
   Bell,
@@ -33,16 +35,25 @@ import { CallScreen, type CallViewData } from "@/components/app/call-screen";
 import { MessageInfo, MessageMenu, type MenuItem } from "@/components/app/message-menu";
 import { SafetySheet } from "@/components/app/safety-sheet";
 import { Sheet } from "@/components/ui/sheet";
-import { firstName } from "@/lib/text";
+import { postOutboxMessage } from "@/lib/chatmesh/client/outbox-send";
 import {
-  deleteMessage,
-  deleteMessageForMe,
-  editMessage,
-  markConversationRead,
-  sendMessage,
-  setConversationMuted,
-  unmatch,
-} from "@/server/actions/chat";
+  cacheMessages,
+  deleteCachedMessage,
+  enqueueOutbox,
+  flushOutbox,
+  getCachedMessages,
+  listOutbox,
+  patchCachedMessage,
+  replaceConversationMessages,
+  updateOutbox,
+  type CachedMessage,
+  type OutboxItem,
+  type OutboxPayload,
+} from "@/lib/chatmesh/client/store";
+import { useRealtimeHint } from "@/lib/chatmesh/realtime/client";
+import type { RealtimeClientConfig } from "@/lib/chatmesh/realtime/client-types";
+import { firstName } from "@/lib/text";
+import { setConversationMuted, unmatch } from "@/server/actions/chat";
 
 type Message = {
   id: string;
@@ -56,8 +67,30 @@ type Message = {
   durationMs: number | null;
   editedAt?: string | null;
   deletedAt?: string | null;
+  sequence: number;
+  revision: number;
+  clientId?: string;
   pending?: boolean;
   failed?: boolean;
+};
+
+type Receipts = {
+  myReadSequence: number;
+  myDeliveredSequence: number;
+  partnerReadSequence: number;
+  partnerDeliveredSequence: number;
+};
+
+type SyncEnvelope = {
+  v: number;
+  eventId: string;
+  type: string;
+  seq: number;
+  entityId: string | null;
+  actorId: string | null;
+  revision: number;
+  occurredAt: string;
+  payload: Record<string, unknown>;
 };
 
 type Partner = {
@@ -76,27 +109,6 @@ type Attachment = {
   mime: string;
 };
 
-const DAY = new Intl.DateTimeFormat("en-IN", {
-  weekday: "short",
-  day: "numeric",
-  month: "short",
-});
-const CLOCK = new Intl.DateTimeFormat("en-IN", { hour: "numeric", minute: "2-digit" });
-
-function dayKey(iso: string) {
-  const date = new Date(iso);
-  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
-}
-
-function dayLabel(iso: string) {
-  const date = new Date(iso);
-  const today = new Date();
-  const yesterday = new Date(Date.now() - 86_400_000);
-  if (dayKey(iso) === dayKey(today.toISOString())) return "Today";
-  if (dayKey(iso) === dayKey(yesterday.toISOString())) return "Yesterday";
-  return DAY.format(date);
-}
-
 function mediaUrl(key: string) {
   return `/api/media/${key.split("/").map(encodeURIComponent).join("/")}`;
 }
@@ -106,6 +118,46 @@ function mmss(ms: number) {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
 }
 
+/** Normalizes a canonical API/event row into the thread's message shape. */
+function normalizeMessage(raw: Record<string, unknown>): Message {
+  const senderRaw = raw.sender ?? raw.senderId;
+  return {
+    id: String(raw.id),
+    body: String(raw.body ?? ""),
+    sender: String(senderRaw ?? ""),
+    createdAt: String(raw.createdAt ?? new Date().toISOString()),
+    readAt: (raw.readAt as string | null | undefined) ?? null,
+    kind: String(raw.kind ?? "text"),
+    mediaKey: (raw.mediaKey as string | null | undefined) ?? null,
+    mediaMime: (raw.mediaMime as string | null | undefined) ?? null,
+    durationMs: (raw.durationMs as number | null | undefined) ?? null,
+    editedAt: (raw.editedAt as string | null | undefined) ?? null,
+    deletedAt: (raw.deletedAt as string | null | undefined) ?? null,
+    sequence: Number(raw.sequence ?? 0),
+    revision: Number(raw.revision ?? 1),
+    clientId: (raw.clientId as string | undefined) ?? undefined,
+  };
+}
+
+/** Maps a queued offline operation to its optimistic bubble. */
+function outboxToMessage(item: OutboxItem, meId: string): Message {
+  return {
+    id: `temp-${item.clientId}`,
+    clientId: item.clientId,
+    sequence: 0,
+    revision: 0,
+    body: item.payload.body,
+    sender: meId,
+    createdAt: new Date(item.createdAt).toISOString(),
+    kind: item.payload.kind,
+    mediaKey: item.payload.mediaKey ?? null,
+    mediaMime: item.payload.mediaMime ?? null,
+    durationMs: item.payload.durationMs ?? null,
+    pending: item.state === "pending",
+    failed: item.state === "failed",
+  };
+}
+
 const RECORDING_WAVE = [9, 15, 21, 12, 18, 24, 13, 10, 17, 11];
 
 export function Thread({
@@ -113,19 +165,39 @@ export function Thread({
   meId,
   partner,
   initialMessages,
-  initialReadAt,
+  initialReceipts,
+  initialCursor,
   initialMuted,
+  realtime,
 }: {
   matchId: string;
   meId: string;
   partner: Partner;
   initialMessages: Message[];
-  initialReadAt: string | null;
+  initialReceipts: Receipts;
+  initialCursor: number;
   initialMuted: boolean;
+  realtime: RealtimeClientConfig;
 }) {
   const router = useRouter();
+  const nowMs = useMountedNow();
   const [messages, setMessages] = useState<Message[]>(initialMessages);
-  const [partnerReadAt, setPartnerReadAt] = useState<string | null>(initialReadAt);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const [partnerSeenSeq, setPartnerSeenSeq] = useState(
+    initialReceipts.partnerReadSequence,
+  );
+  const [partnerDeliveredSeq, setPartnerDeliveredSeq] = useState(
+    initialReceipts.partnerDeliveredSequence,
+  );
+  const partnerSeenRef = useRef(initialReceipts.partnerReadSequence);
+  const partnerDeliveredRef = useRef(initialReceipts.partnerDeliveredSequence);
+  const receiptSeqRef = useRef(
+    Math.max(initialReceipts.myReadSequence, initialReceipts.myDeliveredSequence),
+  );
+  const readSeqRef = useRef(initialReceipts.myReadSequence);
+  const cursorRef = useRef(initialCursor);
+  const cancelledRef = useRef(false);
   const [muted, setMuted] = useState(initialMuted);
   const [text, setText] = useState("");
   const [editing, setEditing] = useState<Message | null>(null);
@@ -147,8 +219,13 @@ export function Thread({
   const [elapsed, setElapsed] = useState(0);
 
   const bottomRef = useRef<HTMLDivElement>(null);
-  const lastStamp = useRef<string | null>(initialMessages.at(-1)?.createdAt ?? null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const readTimerRef = useRef<number | null>(null);
+  const syncingRef = useRef(false);
+  const syncQueuedRef = useRef(false);
+  const syncNowRef = useRef<() => Promise<void>>(async () => {});
+  const flushingRef = useRef(false);
+  const flushAgainRef = useRef(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -201,70 +278,484 @@ export function Thread({
     return () => window.clearInterval(timer);
   }, [recording]);
 
-  /* Poll: new messages plus the partner's read watermark, so the second tick
-     lights up on the sender's phone without a separate request. */
-  useEffect(() => {
-    let cancelled = false;
-    const controller = new AbortController();
+  /** Highest non-pending message sequence currently rendered in this window. */
+  const maxDisplayedSeq = useCallback(() => {
+    let max = 0;
+    for (const message of messagesRef.current) {
+      if (!message.pending && !message.failed && message.sequence > max)
+        max = message.sequence;
+    }
+    return max;
+  }, []);
 
-    const tick = async () => {
+  const postReceipt = useCallback(
+    async (kind: "delivered" | "read", sequence: number) => {
       try {
-        const query = lastStamp.current
-          ? `?since=${encodeURIComponent(lastStamp.current)}`
-          : "";
-        const response = await fetch(`/api/matches/${matchId}/messages${query}`, {
-          signal: controller.signal,
-          cache: "no-store",
+        await fetch("/api/chatmesh/receipts", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ matchId, kind, sequence }),
         });
-        if (!response.ok || cancelled) return;
+      } catch {
+        // Receipts are retried by the next sync cycle.
+      }
+    },
+    [matchId],
+  );
 
+  /**
+   * Seen is only sent while this thread is visible and focused, and only after
+   * the display has settled (coalesced 800 ms), for the highest rendered
+   * contiguous sequence. Never on page render, never while hidden.
+   */
+  const scheduleReadReceipt = useCallback(() => {
+    if (document.visibilityState !== "visible" || !document.hasFocus()) return;
+    if (readTimerRef.current) window.clearTimeout(readTimerRef.current);
+    readTimerRef.current = window.setTimeout(() => {
+      if (document.visibilityState !== "visible" || !document.hasFocus()) return;
+      const seq = maxDisplayedSeq();
+      // Read is tracked separately from delivered: a message that arrives while
+      // this tab is unfocused advances delivered first, and Seen must still be
+      // sent when the tab is focused again.
+      if (seq > readSeqRef.current) {
+        readSeqRef.current = seq;
+        void postReceipt("read", seq);
+      }
+    }, 800);
+  }, [maxDisplayedSeq, postReceipt]);
+
+  const mergeMessage = useCallback((incoming: Message) => {
+    setMessages((current) => {
+      const byServer = current.findIndex((message) => message.id === incoming.id);
+      if (byServer >= 0) {
+        const next = [...current];
+        next[byServer] = {
+          ...next[byServer],
+          ...incoming,
+          pending: false,
+          failed: false,
+        };
+        return next;
+      }
+      const byClient = incoming.clientId
+        ? current.findIndex((message) => message.clientId === incoming.clientId)
+        : -1;
+      if (byClient >= 0) {
+        const next = [...current];
+        next[byClient] = { ...incoming, pending: false, failed: false };
+        return next;
+      }
+      const merged = [...current, incoming].sort((a, b) => {
+        const as = a.sequence > 0 ? a.sequence : Number.MAX_SAFE_INTEGER;
+        const bs = b.sequence > 0 ? b.sequence : Number.MAX_SAFE_INTEGER;
+        return as - bs;
+      });
+      // Bounded in-memory thread window; older history is paged on demand.
+      return merged.slice(-300);
+    });
+  }, []);
+
+  const applyEvent = useCallback(
+    (event: SyncEnvelope) => {
+      if (event.type === "message.created") {
+        const raw = event.payload.message as
+          (Partial<Message> & { senderId?: string; id?: string }) | undefined;
+        if (!raw?.id) return;
+        const created = normalizeMessage({
+          ...raw,
+          id: raw.id,
+          createdAt: raw.createdAt ?? event.occurredAt,
+          sequence: raw.sequence ?? event.seq,
+        });
+        mergeMessage(created);
+        void cacheMessages(meId, matchId, [created]).catch(() => undefined);
+        return;
+      }
+      if (event.type === "message.edited") {
+        const messageId = event.payload.messageId as string | undefined;
+        if (!messageId) return;
+        setMessages((current) =>
+          current.map((message) =>
+            message.id === messageId && event.revision >= message.revision
+              ? {
+                  ...message,
+                  body: (event.payload.body as string) ?? message.body,
+                  editedAt:
+                    (event.payload.editedAt as string) ?? message.editedAt ?? null,
+                  revision: event.revision,
+                }
+              : message,
+          ),
+        );
+        const editPatch: Partial<CachedMessage> = { revision: event.revision };
+        if (typeof event.payload.body === "string") editPatch.body = event.payload.body;
+        if (typeof event.payload.editedAt === "string") {
+          editPatch.editedAt = event.payload.editedAt;
+        }
+        void patchCachedMessage(meId, matchId, messageId, editPatch).catch(
+          () => undefined,
+        );
+        return;
+      }
+      if (event.type === "message.deleted") {
+        const messageId = event.payload.messageId as string | undefined;
+        if (!messageId) return;
+        setMessages((current) =>
+          current.map((message) =>
+            message.id === messageId
+              ? {
+                  ...message,
+                  body: "",
+                  mediaKey: null,
+                  mediaMime: null,
+                  durationMs: null,
+                  deletedAt: (event.payload.deletedAt as string) ?? event.occurredAt,
+                  revision: event.revision,
+                }
+              : message,
+          ),
+        );
+        void patchCachedMessage(meId, matchId, messageId, {
+          body: "",
+          mediaKey: null,
+          mediaMime: null,
+          durationMs: null,
+          deletedAt: (event.payload.deletedAt as string) ?? event.occurredAt,
+          revision: event.revision,
+        }).catch(() => undefined);
+        return;
+      }
+      if (event.type === "message.hidden") {
+        if (event.actorId === meId && typeof event.payload.messageId === "string") {
+          setMessages((current) =>
+            current.filter((message) => message.id !== event.payload.messageId),
+          );
+          void deleteCachedMessage(meId, matchId, event.payload.messageId).catch(
+            () => undefined,
+          );
+        }
+        return;
+      }
+      if (event.type === "receipt.read" || event.type === "receipt.delivered") {
+        if (event.actorId === meId) return;
+        const seq = Number(event.payload.sequence ?? 0);
+        if (event.type === "receipt.read") {
+          if (seq > partnerSeenRef.current) {
+            partnerSeenRef.current = seq;
+            setPartnerSeenSeq(seq);
+          }
+          if (seq > partnerDeliveredRef.current) {
+            partnerDeliveredRef.current = seq;
+            setPartnerDeliveredSeq(seq);
+          }
+        } else if (seq > partnerDeliveredRef.current) {
+          partnerDeliveredRef.current = seq;
+          setPartnerDeliveredSeq(seq);
+        }
+      }
+    },
+    [matchId, meId, mergeMessage],
+  );
+
+  const loadSnapshot = useCallback(async () => {
+    try {
+      const [historyRes, receiptRes] = await Promise.all([
+        fetch(`/api/chatmesh/conversations/${matchId}/history?limit=50`, {
+          cache: "no-store",
+        }),
+        fetch(`/api/chatmesh/receipts?matchId=${matchId}`, { cache: "no-store" }),
+      ]);
+      if (historyRes.ok) {
+        const payload = (await historyRes.json()) as {
+          ok: boolean;
+          data?: { messages: Array<Record<string, unknown>> };
+        };
+        if (payload.ok && payload.data) {
+          const restored: Message[] = payload.data.messages.map((row) =>
+            normalizeMessage(row),
+          );
+          setMessages(restored);
+          messagesRef.current = restored;
+          cursorRef.current = restored.reduce((max, m) => Math.max(max, m.sequence), 0);
+          void replaceConversationMessages(
+            meId,
+            matchId,
+            restored.filter((m) => m.sequence > 0),
+          ).catch(() => undefined);
+        }
+      }
+      if (receiptRes.ok) {
+        const payload = (await receiptRes.json()) as { ok: boolean; data?: Receipts };
+        if (payload.ok && payload.data) {
+          partnerSeenRef.current = payload.data.partnerReadSequence;
+          partnerDeliveredRef.current = payload.data.partnerDeliveredSequence;
+          setPartnerSeenSeq(payload.data.partnerReadSequence);
+          setPartnerDeliveredSeq(payload.data.partnerDeliveredSequence);
+          receiptSeqRef.current = Math.max(
+            receiptSeqRef.current,
+            payload.data.myReadSequence,
+            payload.data.myDeliveredSequence,
+          );
+          readSeqRef.current = Math.max(readSeqRef.current, payload.data.myReadSequence);
+        }
+      }
+    } catch {
+      // The next sync tick tries again.
+    }
+  }, [matchId, meId]);
+
+  /**
+   * Contiguous event replay on one shared transport. Phase 2 subscribes to the
+   * dynamic realtime providers; hints only trigger this canonical sync. When a
+   * provider is connected the safety poll is 60 s; without realtime it is 15 s.
+   * Hidden tabs make zero requests; a send triggers an immediate sync.
+   */
+  const syncNow = useCallback(async () => {
+    if (cancelledRef.current) return;
+    if (syncingRef.current) {
+      // A hint that arrives while a sync is in flight must not be lost: the
+      // connected safety poll is 60 s, so run one more sync as soon as this
+      // one finishes.
+      syncQueuedRef.current = true;
+      return;
+    }
+    syncingRef.current = true;
+    try {
+      for (let page = 0; page < 5; page += 1) {
+        let maxEventSeq = 0;
+        const response = await fetch(
+          `/api/chatmesh/sync?conversation=${matchId}&after=${cursorRef.current}`,
+          { cache: "no-store" },
+        );
+        if (response.status === 404 || !response.ok) return;
         const payload = (await response.json()) as {
           ok: boolean;
-          data?: { messages: Message[]; partnerReadAt: string | null; muted: boolean };
+          data?: {
+            reset: boolean;
+            events?: SyncEnvelope[];
+            nextCursor: number;
+            hasMore?: boolean;
+          };
         };
-        const readAt = payload.data?.partnerReadAt ?? null;
-        if (readAt && readAt !== partnerReadAt) setPartnerReadAt(readAt);
-
-        const incoming = payload.data?.messages ?? [];
-        if (incoming.length === 0) return;
-
-        setMessages((current) => {
-          const known = new Set(current.map((message) => message.id));
-          const fresh = incoming.filter((message) => !known.has(message.id));
-          if (fresh.length === 0) return current;
-          return [...current, ...fresh].sort(
-            (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
-          );
-        });
-
-        const newest = incoming.at(-1)?.createdAt;
-        if (newest) lastStamp.current = newest;
-        if (incoming.some((message) => message.sender !== meId)) {
-          void markConversationRead({ matchId });
+        if (!payload.ok || !payload.data) return;
+        if (payload.data.reset) {
+          await loadSnapshot();
+          return;
         }
-      } catch {
-        // Offline is not an error screen. The next tick retries.
+        const events = payload.data.events ?? [];
+        for (const event of events) {
+          if (event.type === "message.created") {
+            const raw = event.payload.message as { sequence?: unknown } | undefined;
+            const seq = Number(raw?.sequence ?? event.seq ?? 0);
+            if (Number.isFinite(seq) && seq > maxEventSeq) maxEventSeq = seq;
+          }
+          if (event.type === "message.hidden" && event.actorId === meId) {
+            setMessages((current) =>
+              current.filter((message) => message.id !== event.payload.messageId),
+            );
+          } else {
+            applyEvent(event);
+          }
+        }
+        if (payload.data.nextCursor > cursorRef.current) {
+          cursorRef.current = payload.data.nextCursor;
+        }
+        if (events.length > 0) {
+          // Use the applied event sequence because messagesRef updates on the
+          // next render; otherwise a freshly synced message can be skipped
+          // and delivered is never posted until another event arrives.
+          const seq = Math.max(maxDisplayedSeq(), maxEventSeq);
+          if (seq > receiptSeqRef.current) {
+            receiptSeqRef.current = Math.max(receiptSeqRef.current, seq);
+            void postReceipt("delivered", seq);
+          }
+        }
+        // Retry delivered on any later sync (for example after a failed POST
+        // or after a refocus) even when no new events arrived.
+        if (events.length === 0) {
+          const seq = maxDisplayedSeq();
+          if (seq > receiptSeqRef.current) {
+            receiptSeqRef.current = Math.max(receiptSeqRef.current, seq);
+            void postReceipt("delivered", seq);
+          }
+        }
+        if (events.length > 0 || document.hasFocus()) {
+          scheduleReadReceipt();
+        }
+        if (!payload.data.hasMore) break;
+      }
+    } catch {
+      // Offline is not an error screen. The next tick retries.
+    } finally {
+      syncingRef.current = false;
+      if (syncQueuedRef.current && !cancelledRef.current) {
+        syncQueuedRef.current = false;
+        void syncNowRef.current();
+      }
+    }
+  }, [
+    applyEvent,
+    loadSnapshot,
+    matchId,
+    maxDisplayedSeq,
+    meId,
+    postReceipt,
+    scheduleReadReceipt,
+  ]);
+  syncNowRef.current = syncNow;
+
+  const realtimeStatus = useRealtimeHint(
+    realtime,
+    useCallback(() => {
+      void syncNow();
+      scheduleReadReceipt();
+    }, [scheduleReadReceipt, syncNow]),
+  );
+
+  /**
+   * Replays the persistent outbox in creation order. The shared sender keeps
+   * the original clientId/idempotencyKey, applies a 20 s request deadline and
+   * only removes an entry after a canonical ACK. The server deduplicates by
+   * (matchId, sender, clientId), so a retry after timeout, reconnect, reload or
+   * crash can never create a second message.
+   */
+  const flushQueue = useCallback(async () => {
+    if (typeof indexedDB === "undefined") return;
+    if (flushingRef.current) {
+      flushAgainRef.current = true;
+      return;
+    }
+    flushingRef.current = true;
+    try {
+      do {
+        flushAgainRef.current = false;
+        await flushOutbox(
+          meId,
+          (item) => postOutboxMessage(item),
+          (item, message) => {
+            if (message) {
+              // Replace the optimistic row with the canonical durable ACK. The sync
+              // cursor is NOT moved by our own ACK; replay pulls peer events in order.
+              mergeMessage({ ...message, sender: message.sender || meId });
+              void cacheMessages(meId, matchId, [message]).catch(() => undefined);
+            }
+            setNotice(null);
+            void syncNow();
+            scheduleReadReceipt();
+          },
+          (item) => {
+            setMessages((current) =>
+              current.map((message) =>
+                message.clientId === item.clientId
+                  ? { ...message, pending: false, failed: true }
+                  : message,
+              ),
+            );
+            setNotice(
+              item.error && item.error !== "network" && item.error !== "timeout"
+                ? item.error
+                : "Couldn't send. Check your connection and try again.",
+            );
+          },
+        );
+      } while (flushAgainRef.current && !cancelledRef.current);
+    } finally {
+      flushingRef.current = false;
+    }
+  }, [matchId, meId, mergeMessage, scheduleReadReceipt, syncNow]);
+
+  useEffect(() => {
+    cancelledRef.current = false;
+    const onForeground = () => {
+      if (document.visibilityState === "visible") {
+        void syncNow();
+        void flushQueue();
+        scheduleReadReceipt();
       }
     };
+    const onOnline = () => {
+      void syncNow();
+      void flushQueue();
+    };
+    const syncTimer = window.setInterval(
+      () => {
+        if (document.visibilityState === "visible") void syncNow();
+      },
+      realtimeStatus === "connected" ? 60_000 : 15_000,
+    );
+    // Pending outbox entries retry on a short cadence while the thread is
+    // visible, even if the realtime socket is already connected.
+    const outboxTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void flushQueue();
+    }, 12_000);
+    document.addEventListener("visibilitychange", onForeground);
+    window.addEventListener("focus", onForeground);
+    window.addEventListener("online", onOnline);
+    void syncNow();
+    return () => {
+      cancelledRef.current = true;
+      window.clearInterval(syncTimer);
+      window.clearInterval(outboxTimer);
+      document.removeEventListener("visibilitychange", onForeground);
+      window.removeEventListener("focus", onForeground);
+      window.removeEventListener("online", onOnline);
+      if (readTimerRef.current) window.clearTimeout(readTimerRef.current);
+    };
+  }, [flushQueue, realtimeStatus, scheduleReadReceipt, syncNow]);
 
-    const timer = window.setInterval(() => void tick(), 2000);
+  // A newly connected realtime provider means missed hints may exist and any
+  // queued outbox work should be replayed immediately.
+  useEffect(() => {
+    if (realtimeStatus === "connected") {
+      void syncNow();
+      void flushQueue();
+    }
+  }, [flushQueue, realtimeStatus, syncNow]);
+
+  /**
+   * Hydrate from the bounded IndexedDB cache, restore any queued offline
+   * operations, then replay the queue. This is what makes a reload while
+   * offline show the last 50 messages and keep unsent messages pending.
+   */
+  useEffect(() => {
+    if (typeof indexedDB === "undefined") return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const cached = await getCachedMessages(meId, matchId);
+        if (!cancelled && cached.length > 0) {
+          for (const message of cached) mergeMessage(normalizeMessage(message));
+        }
+        const queued = await listOutbox(meId);
+        if (!cancelled) {
+          for (const item of queued.filter((entry) => entry.conversationId === matchId)) {
+            setMessages((current) => {
+              if (current.some((message) => message.clientId === item.clientId)) {
+                return current;
+              }
+              return [...current, outboxToMessage(item, meId)];
+            });
+          }
+        }
+        await flushQueue();
+      } catch {
+        // IndexedDB unavailable (private mode): online path still works.
+      }
+    })();
     return () => {
       cancelled = true;
-      controller.abort();
-      window.clearInterval(timer);
     };
-  }, [matchId, meId, partnerReadAt]);
+  }, [flushQueue, matchId, meId, mergeMessage]);
 
   const deliver = useCallback(
-    async (payload: {
-      body: string;
-      kind: "text" | "image" | "audio";
-      mediaKey?: string;
-      mediaMime?: string;
-      durationMs?: number;
-    }) => {
+    async (payload: OutboxPayload): Promise<boolean> => {
+      const clientId = crypto.randomUUID();
+      const tempId = `temp-${clientId}`;
       const temp: Message = {
-        id: `temp-${crypto.randomUUID()}`,
+        id: tempId,
+        clientId,
+        sequence: 0,
+        revision: 0,
         body: payload.body,
         sender: meId,
         createdAt: new Date().toISOString(),
@@ -277,41 +768,113 @@ export function Thread({
 
       setMessages((current) => [...current, temp]);
 
-      const result = await sendMessage({
-        matchId,
-        ...payload,
-        idempotencyKey: crypto.randomUUID(),
-      });
+      if (typeof indexedDB !== "undefined") {
+        try {
+          const queued = await enqueueOutbox(meId, {
+            clientId,
+            conversationId: matchId,
+            payload,
+            createdAt: Date.now(),
+            state: "pending",
+            attempts: 0,
+          });
+          if (!queued) {
+            // Never silently drop the draft. For text, remove the optimistic
+            // bubble and let submit() restore the body to the composer.
+            if (payload.kind === "text") {
+              setMessages((current) =>
+                current.filter((message) => message.id !== tempId),
+              );
+            } else {
+              setMessages((current) =>
+                current.map((message) =>
+                  message.id === tempId
+                    ? { ...message, pending: false, failed: true }
+                    : message,
+                ),
+              );
+            }
+            setNotice(
+              "Too many messages are waiting to send. Wait for the connection, then try again.",
+            );
+            return false;
+          }
+          await flushQueue();
+          return true;
+        } catch {
+          // IndexedDB write failed: fall through to a direct send.
+        }
+      }
 
+      // Direct send fallback when IndexedDB is unavailable. No durable queue
+      // exists in this mode, so failures stay visible with a Retry action.
+      const directItem: OutboxItem = {
+        clientId,
+        conversationId: matchId,
+        payload,
+        createdAt: Date.now(),
+        state: "pending",
+        attempts: 0,
+      };
+      const result = await postOutboxMessage(directItem);
       if (!result.ok) {
         setMessages((current) =>
           current.map((message) =>
-            message.id === temp.id
+            message.id === tempId
               ? { ...message, pending: false, failed: true }
               : message,
           ),
         );
-        setNotice(result.message);
+        setNotice(
+          result.error && result.error !== "network" && result.error !== "timeout"
+            ? result.error
+            : "Couldn't send. Check your connection and try again.",
+        );
+        return true;
+      }
+      if (result.message) {
+        mergeMessage({ ...result.message, sender: result.message.sender || meId });
+        void cacheMessages(meId, matchId, [result.message]).catch(() => undefined);
+      }
+      setNotice(null);
+      void syncNow();
+      scheduleReadReceipt();
+      return true;
+    },
+    [flushQueue, matchId, meId, mergeMessage, scheduleReadReceipt, syncNow],
+  );
+
+  /** Requeues a failed outbox entry (or re-sends a direct fallback failure). */
+  const retryFailedMessage = useCallback(
+    async (message: Message) => {
+      const clientId = message.clientId;
+      if (!clientId) return;
+      const queued = await listOutbox(meId).catch(() => [] as OutboxItem[]);
+      const item = queued.find((entry) => entry.clientId === clientId);
+      if (item) {
+        await updateOutbox(meId, { ...item, state: "pending", error: undefined });
+        setMessages((current) =>
+          current.map((row) =>
+            row.clientId === clientId ? { ...row, pending: true, failed: false } : row,
+          ),
+        );
+        setNotice(null);
+        await flushQueue();
         return;
       }
-
-      const sent: Message = {
-        ...result.data,
-        kind: result.data.kind,
-        mediaKey: result.data.mediaKey,
-        mediaMime: result.data.mediaMime,
-        durationMs: result.data.durationMs,
-        readAt: null,
-      };
-      setMessages((current) =>
-        current.map((message) => (message.id === temp.id ? sent : message)),
-      );
-      lastStamp.current = sent.createdAt;
-      // No router.refresh() here: it re-rendered the whole thread from the
-      // server on every send. The optimistic bubble is already correct and
-      // the 2s poll keeps the other side in sync.
+      // Not in the outbox (IndexedDB unavailable or queue was full): create a
+      // fresh draft with a new clientId. Nothing was ever accepted by the server.
+      setMessages((current) => current.filter((row) => row.id !== message.id));
+      await deliver({
+        body: message.body,
+        kind:
+          message.kind === "image" || message.kind === "audio" ? message.kind : "text",
+        mediaKey: message.mediaKey ?? undefined,
+        mediaMime: message.mediaMime ?? undefined,
+        durationMs: message.durationMs ?? undefined,
+      });
     },
-    [matchId, meId],
+    [deliver, flushQueue, meId],
   );
 
   const submit = useCallback(
@@ -324,47 +887,110 @@ export function Thread({
         const target = editing;
         setEditing(null);
         setText("");
-        const result = await editMessage({ messageId: target.id, body });
-        if (!result.ok) {
-          setNotice(result.message);
-          return;
+        try {
+          const response = await fetch(`/api/chatmesh/messages/${target.id}`, {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ body, expectedRevision: target.revision }),
+          });
+          const result = (await response.json()) as {
+            ok: boolean;
+            message?: string;
+            data?: {
+              message: { body: string; editedAt: string | null; revision: number };
+            };
+          };
+          if (!response.ok || !result.ok || !result.data) {
+            setNotice(result.message ?? "Couldn't edit that message.");
+            return;
+          }
+          const updated = result.data.message;
+          setMessages((current) =>
+            current.map((message) =>
+              message.id === target.id
+                ? {
+                    ...message,
+                    body: updated.body,
+                    editedAt: updated.editedAt,
+                    revision: updated.revision,
+                  }
+                : message,
+            ),
+          );
+          void syncNow();
+        } catch {
+          setNotice("Couldn't edit that message. Check your connection and try again.");
         }
-        setMessages((current) =>
-          current.map((message) =>
-            message.id === target.id
-              ? { ...message, body, editedAt: result.data.editedAt }
-              : message,
-          ),
-        );
         return;
       }
 
       setText("");
-      await deliver({ body, kind: "text" });
+      const accepted = await deliver({ body, kind: "text" });
+      if (!accepted) {
+        // Queue full: keep the unsent message in the composer.
+        setText((current) => (current.length > 0 ? current : body));
+      }
     },
-    [deliver, editing, text],
+    [deliver, editing, syncNow, text],
   );
 
+  /**
+   * Direct-to-R2 upload: ask for a scoped intent, PUT bytes straight to
+   * storage (never through the Next function, so 8 MB photos fit under the
+   * 4.5 MB Hobby body limit), then ask the server to verify the stored object.
+   */
   async function uploadAttachment(file: File | Blob, kind: "image" | "audio") {
-    const form = new FormData();
-    const named =
-      file instanceof File
-        ? file
-        : new File([file], kind === "audio" ? "voice.webm" : "photo.jpg", {
-            type: file.type,
-          });
-    form.append("file", named);
-    form.append("kind", kind);
+    const mime = (file.type || (kind === "audio" ? "audio/webm" : "image/jpeg"))
+      .split(";")[0]!
+      .trim()
+      .toLowerCase();
+    try {
+      const intentRes = await fetch("/api/chat/upload", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "intent", kind, mime, size: file.size }),
+      });
+      const intent = (await intentRes.json()) as {
+        ok: boolean;
+        message?: string;
+        data?: {
+          key: string;
+          uploadUrl: string;
+          headers: Record<string, string>;
+          mime: string;
+        };
+      };
+      if (!intentRes.ok || !intent.ok || !intent.data) {
+        setNotice(intent.message ?? "Upload failed.");
+        return null;
+      }
 
-    const response = await fetch("/api/chat/upload", { method: "POST", body: form });
-    const payload = (await response.json()) as
-      { ok: true; data: Attachment } | { ok: false; message: string };
+      const putRes = await fetch(intent.data.uploadUrl, {
+        method: "PUT",
+        headers: intent.data.headers,
+        body: file,
+      });
+      if (!putRes.ok) {
+        setNotice("Upload failed. Check your connection and try again.");
+        return null;
+      }
 
-    if (!response.ok || !payload.ok) {
-      setNotice(payload.ok ? "Upload failed." : payload.message);
+      const completeRes = await fetch("/api/chat/upload", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "complete", key: intent.data.key }),
+      });
+      const complete = (await completeRes.json()) as
+        { ok: true; data: Attachment } | { ok: false; message: string };
+      if (!completeRes.ok || !complete.ok) {
+        setNotice(complete.ok ? "Upload failed." : complete.message);
+        return null;
+      }
+      return complete.data;
+    } catch {
+      setNotice("Upload failed. Check your connection and try again.");
       return null;
     }
-    return payload.data;
   }
 
   async function sendPhoto(file: File) {
@@ -514,14 +1140,31 @@ export function Thread({
     setMessages((current) =>
       current.map((item) =>
         item.id === message.id
-          ? { ...item, deletedAt: new Date().toISOString(), body: "", mediaKey: null }
+          ? {
+              ...item,
+              deletedAt: new Date().toISOString(),
+              body: "",
+              mediaKey: null,
+              mediaMime: null,
+              durationMs: null,
+            }
           : item,
       ),
     );
-    const result = await deleteMessage({ messageId: message.id });
-    if (!result.ok) {
+    try {
+      const response = await fetch(`/api/chatmesh/messages/${message.id}`, {
+        method: "DELETE",
+      });
+      const result = (await response.json()) as { ok: boolean; message?: string };
+      if (!response.ok || !result.ok) {
+        setMessages(snapshot);
+        setNotice(result.message ?? "Couldn't delete that message.");
+        return;
+      }
+      void syncNow();
+    } catch {
       setMessages(snapshot);
-      setNotice(result.message);
+      setNotice("Couldn't delete that message. Check your connection and try again.");
     }
   }
 
@@ -530,10 +1173,23 @@ export function Thread({
     setMenu(null);
     const snapshot = messages;
     setMessages((current) => current.filter((item) => item.id !== message.id));
-    const result = await deleteMessageForMe({ messageId: message.id });
-    if (!result.ok) {
+    try {
+      const response = await fetch(`/api/chatmesh/messages/${message.id}`, {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ scope: "me" }),
+      });
+      const result = (await response.json()) as { ok: boolean; message?: string };
+      if (!response.ok || !result.ok) {
+        setMessages(snapshot);
+        setNotice(result.message ?? "Couldn't hide that message.");
+        return;
+      }
+      messagesRef.current = messagesRef.current.filter((item) => item.id !== message.id);
+      void syncNow();
+    } catch {
       setMessages(snapshot);
-      setNotice(result.message);
+      setNotice("Couldn't hide that message. Check your connection and try again.");
     }
   }
 
@@ -548,12 +1204,12 @@ export function Thread({
     return rows;
   }, [messages]);
 
-  const readTimeFor = (message: Message) => {
-    if (message.sender !== meId || !partnerReadAt) return null;
-    return Date.parse(partnerReadAt) >= Date.parse(message.createdAt)
-      ? new Date(partnerReadAt)
-      : null;
-  };
+  const seenFor = (message: Message) =>
+    message.sender === meId && message.sequence > 0 && partnerSeenSeq >= message.sequence;
+  const deliveredFor = (message: Message) =>
+    message.sender === meId &&
+    message.sequence > 0 &&
+    partnerDeliveredSeq >= message.sequence;
 
   /** Long-press opens the menu where the finger is; a plain tap opens it too. */
   const startLongPress = (message: Message, at: { x: number; y: number }) => {
@@ -649,32 +1305,36 @@ export function Thread({
         },
         {
           label: "Sent",
-          value: `${DAY.format(new Date(infoTarget.createdAt))} · ${CLOCK.format(
-            new Date(infoTarget.createdAt),
-          )}`,
+          value: `${formatDay(infoTarget.createdAt)} · ${formatClock(infoTarget.createdAt)}`,
         },
         ...(infoTarget.sender === meId
           ? [
               {
-                label: "Read",
-                value: readTimeFor(infoTarget)
-                  ? CLOCK.format(readTimeFor(infoTarget) as Date)
-                  : "Not yet",
+                label: "Receipt",
+                value: seenFor(infoTarget)
+                  ? "Seen"
+                  : deliveredFor(infoTarget)
+                    ? "Delivered"
+                    : "Sent",
               },
             ]
           : []),
         ...(infoTarget.editedAt
-          ? [{ label: "Edited", value: CLOCK.format(new Date(infoTarget.editedAt)) }]
+          ? [{ label: "Edited", value: formatClock(infoTarget.editedAt) }]
           : []),
         {
           label: "Status",
           value: infoTarget.deletedAt
             ? "Deleted"
-            : infoTarget.pending
-              ? "Sending"
-              : infoTarget.failed
-                ? "Failed"
-                : "Delivered",
+            : infoTarget.failed
+              ? "Failed"
+              : infoTarget.pending
+                ? "Pending"
+                : seenFor(infoTarget)
+                  ? "Seen"
+                  : deliveredFor(infoTarget)
+                    ? "Delivered"
+                    : "Sent",
         },
       ]
     : [];
@@ -789,17 +1449,18 @@ export function Thread({
             <div className="my-2 flex items-center gap-3">
               <span className="h-px flex-1 bg-white/6" />
               <span className="text-disabled bg-white/5 px-2 py-0.5 text-[9.5px] font-bold tracking-wide uppercase">
-                {dayLabel(group.messages[0]?.createdAt ?? new Date().toISOString())}
+                {formatDayLabel(
+                  group.messages[0]?.createdAt ?? new Date().toISOString(),
+                  nowMs,
+                )}
               </span>
               <span className="h-px flex-1 bg-white/6" />
             </div>
 
             {group.messages.map((message) => {
               const mine = message.sender === meId;
-              const read =
-                mine &&
-                Boolean(partnerReadAt) &&
-                Date.parse(partnerReadAt as string) >= Date.parse(message.createdAt);
+              const seen = seenFor(message);
+              const delivered = deliveredFor(message);
 
               return (
                 <div
@@ -879,21 +1540,33 @@ export function Thread({
                         <span className="text-[8.5px] italic">edited</span>
                       ) : null}
                       <span className="text-[9px] font-medium tabular-nums">
-                        {CLOCK.format(new Date(message.createdAt))}
+                        {formatClock(message.createdAt)}
                       </span>
                       {mine ? (
                         message.failed ? (
-                          <span className="text-danger text-[9px] font-bold">Failed</span>
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void retryFailedMessage(message);
+                            }}
+                            aria-label="Retry failed message"
+                            className="text-danger text-[9px] font-bold underline decoration-dotted underline-offset-2"
+                          >
+                            Failed · Retry
+                          </button>
                         ) : message.pending ? (
-                          <Check size={12} aria-hidden />
-                        ) : read ? (
+                          <Check size={12} aria-label="Pending" />
+                        ) : seen ? (
                           <CheckCheck
                             size={13}
                             className="text-[#7fb6ff]"
-                            aria-label="Read"
+                            aria-label="Seen"
                           />
-                        ) : (
+                        ) : delivered ? (
                           <CheckCheck size={13} aria-label="Delivered" />
+                        ) : (
+                          <Check size={12} aria-label="Sent" />
                         )
                       ) : null}
                     </div>

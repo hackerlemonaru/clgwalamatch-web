@@ -37,6 +37,17 @@ export function GoogleButton({
   async function go() {
     setPending(true);
     onStart?.();
+
+    // Inside the Android shell the WebView must never start OAuth itself: the
+    // Custom Tab has its own cookie jar, so the whole start + callback + token
+    // handoff runs there and returns over the clgwalamatch:// deep link.
+    const appShell =
+      typeof navigator !== "undefined" && /clgwalamatchApp\//i.test(navigator.userAgent);
+    if (appShell) {
+      window.location.href = `/api/app/google-start?next=${encodeURIComponent(next)}`;
+      return;
+    }
+
     try {
       await authClient.signIn.social({ provider: "google", callbackURL: next });
     } catch {

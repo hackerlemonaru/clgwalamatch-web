@@ -21,7 +21,7 @@ android {
         buildConfigField(
             "String",
             "APP_URL",
-            "\"${System.getenv("APP_URL") ?: "https://clgwalamatch.in"}\"",
+            "\"${System.getenv("APP_URL") ?: "https://www.clgwalamatch.in"}\"",
         )
     }
 

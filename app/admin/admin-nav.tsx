@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import {
   BarChart3,
   HeartHandshake,
+  Server,
   History,
   LayoutDashboard,
   MessageSquare,
@@ -18,6 +19,7 @@ const LINKS = [
   { href: "/admin/matches", label: "Matches", icon: HeartHandshake },
   { href: "/admin/chats", label: "Chats", icon: MessageSquare },
   { href: "/admin/aggregate", label: "Aggregate", icon: BarChart3 },
+  { href: "/admin/infrastructure", label: "Infrastructure", icon: Server },
   { href: "/admin/audit", label: "Audit", icon: History },
   { href: "/admin/orphans", label: "Orphans", icon: Trash2 },
 ] as const;

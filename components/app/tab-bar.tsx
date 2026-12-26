@@ -36,18 +36,11 @@ export function TabBar() {
   const [pending, setPending] = useState<string | null>(null);
 
   useEffect(() => {
-    // Warm every tab once the first page is interactive, in idle time so it
-    // never competes with the page the student is actually looking at.
-    const warm = () => {
-      for (const tab of TABS) router.prefetch(tab.href);
-    };
-    const idle = window.requestIdleCallback?.(warm) ?? window.setTimeout(warm, 400);
+    // Prefetch only the tab that was actually touched (see onPointerDown).
+    // The old code warmed all five destinations after every navigation, which
+    // multiplied server renders and DB reads for pages nobody opened.
     setPending(null);
-    return () => {
-      window.cancelIdleCallback?.(idle as number);
-      window.clearTimeout(idle as number);
-    };
-  }, [pathname, router]);
+  }, [pathname]);
 
   const current =
     TABS.find((tab) => pathname === tab.href || pathname.startsWith(`${tab.href}/`))
@@ -73,8 +66,9 @@ export function TabBar() {
             <li key={href} className="relative flex-1">
               <Link
                 href={href}
-                prefetch={true}
+                prefetch={false}
                 aria-current={current === href ? "page" : undefined}
+                onPointerEnter={() => router.prefetch(href)}
                 onPointerDown={() => {
                   // A thumb that is already on the glass is a certain tap:
                   // start warming the route now, not on the click event.

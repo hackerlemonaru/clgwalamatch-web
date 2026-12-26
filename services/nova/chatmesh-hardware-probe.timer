@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh ChatMesh NOVA hardware health every 10 minutes
+
+[Timer]
+OnCalendar=*-*-* *:0/10:00
+RandomizedDelaySec=20
+AccuracySec=15s
+Persistent=true
+Unit=chatmesh-hardware-probe.service
+
+[Install]
+WantedBy=timers.target

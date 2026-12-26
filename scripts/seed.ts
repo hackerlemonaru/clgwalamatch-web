@@ -7,6 +7,7 @@ import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { COLLEGES, METROS } from "../lib/db/seed/colleges";
+import { assertDatabaseTarget } from "../lib/chatmesh/safety/database-identity";
 import { colleges } from "../lib/db/schema";
 
 /**
@@ -42,6 +43,7 @@ async function main(): Promise<void> {
   if (!url) {
     throw new Error("DATABASE_URL is not set. Add it to .env.local first.");
   }
+  await assertDatabaseTarget({ url, operation: "seed" });
 
   const client = postgres(url, { max: 1, prepare: false });
   const db = drizzle(client);

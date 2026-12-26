@@ -39,7 +39,7 @@ export async function POST(request: Request) {
     );
   }
 
-  if (!checkLimit("loginBeacon", userId)) {
+  if (!(await checkLimit("loginBeacon", userId))) {
     return NextResponse.json(
       { ok: false, code: "RATE_LIMITED", message: WARM_COPY.RATE_LIMITED },
       { status: 429 },

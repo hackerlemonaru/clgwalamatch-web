@@ -1,0 +1,11 @@
+[Unit]
+Description=Collect ChatMesh provider quota samples
+
+[Timer]
+OnCalendar=*-*-* *:0/30:00
+RandomizedDelaySec=60
+Persistent=true
+Unit=chatmesh-quota.service
+
+[Install]
+WantedBy=timers.target

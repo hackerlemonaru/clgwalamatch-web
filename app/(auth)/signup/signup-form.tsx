@@ -1,18 +1,25 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
+import { VerifyEmailWait } from "@/components/app/verify-email-wait";
 import { GoogleButton } from "@/components/app/google-button";
 import { Button } from "@/components/ui/button";
 import { CollegeCombobox } from "@/components/ui/college-combobox";
+import { DobField } from "@/components/ui/dob-field";
 import { Input } from "@/components/ui/input";
+import { PickerField } from "@/components/ui/picker-field";
 import { authClient } from "@/lib/auth/client";
 import { ensureCollegeRow, type PickedCollege } from "@/lib/colleges/client";
 import { isErrorCode, WARM_COPY } from "@/lib/contracts/result";
 
+const GENDER_OPTIONS = [
+  { value: "woman", label: "Woman" },
+  { value: "man", label: "Man" },
+  { value: "other", label: "Other / prefer to self-describe" },
+] as const;
+
 export function SignupForm({ googleEnabled }: { googleEnabled: boolean }) {
-  const router = useRouter();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
@@ -23,6 +30,12 @@ export function SignupForm({ googleEnabled }: { googleEnabled: boolean }) {
    */
   const [consent, setConsent] = useState(false);
   const [college, setCollege] = useState<PickedCollege | null>(null);
+  const [dob, setDob] = useState("");
+  const [gender, setGender] = useState("");
+  /** Set once the account exists and its confirmation email has been sent. */
+  const [waiting, setWaiting] = useState<{ email: string; password: string } | null>(
+    null,
+  );
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -32,15 +45,15 @@ export function SignupForm({ googleEnabled }: { googleEnabled: boolean }) {
     const name = String(form.get("name") ?? "").trim();
     const email = String(form.get("email") ?? "").trim();
     const password = String(form.get("password") ?? "");
-    const dob = String(form.get("dob") ?? "");
-    const gender = String(form.get("gender") ?? "");
     const collegeIdRaw = String(form.get("collegeId") ?? "");
 
     const nextFieldErrors: Record<string, string> = {};
     if (name.length < 2) nextFieldErrors.name = "What should people call you?";
     if (!email.includes("@")) nextFieldErrors.email = "That email looks incomplete.";
     if (password.length < 8) nextFieldErrors.password = "At least 8 characters.";
-    if (!dob) nextFieldErrors.dob = "We need your date of birth.";
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dob)) {
+      nextFieldErrors.dob = "Enter your full date of birth — day, month and year.";
+    }
     if (gender !== "woman" && gender !== "man" && gender !== "other") {
       nextFieldErrors.gender = "Pick one — this is required.";
     }
@@ -74,6 +87,8 @@ export function SignupForm({ googleEnabled }: { googleEnabled: boolean }) {
       collegeId: Number(collegeIdRaw),
       /** Read by the user.create.before hook; never a column the client sets. */
       consent: "yes" as const,
+      /** Where the link in the confirmation email lands. */
+      callbackURL: "/email-verified",
     };
 
     const { error: authError } = await authClient.signUp.email(
@@ -91,8 +106,20 @@ export function SignupForm({ googleEnabled }: { googleEnabled: boolean }) {
       return;
     }
 
-    router.replace("/onboarding");
-    router.refresh();
+    // The account exists now. No session yet: the student confirms the link
+    // in their inbox first, and this screen signs them in when they do.
+    setPending(false);
+    setWaiting({ email, password });
+  }
+
+  if (waiting) {
+    return (
+      <VerifyEmailWait
+        email={waiting.email}
+        password={waiting.password}
+        next="/onboarding"
+      />
+    );
   }
 
   return (
@@ -100,8 +127,8 @@ export function SignupForm({ googleEnabled }: { googleEnabled: boolean }) {
       <header className="flex flex-col gap-2">
         <h1 className="text-xl font-bold">Create your profile</h1>
         <p className="text-muted text-sm">
-          Takes about a minute. Your date of birth stays private — we only use it to keep
-          this 18+.
+          Takes about a minute. We send a confirmation link to your email. Your date of
+          birth stays private — we only use it to keep this 18+.
         </p>
       </header>
 
@@ -130,41 +157,27 @@ export function SignupForm({ googleEnabled }: { googleEnabled: boolean }) {
           hint="8 characters minimum."
           error={fieldErrors.password}
         />
-        <Input
-          name="dob"
-          type="date"
-          label="Date of birth"
-          autoComplete="bday"
-          error={fieldErrors.dob}
+
+        <DobField
+          value={dob}
+          onChange={(next) => {
+            setDob(next);
+            setFieldErrors((current) => ({ ...current, dob: "" }));
+          }}
+          error={fieldErrors.dob || undefined}
         />
 
-        <div className="flex flex-col gap-1.5">
-          <label htmlFor="gender" className="text-muted text-sm font-medium">
-            Gender
-          </label>
-          <select
-            id="gender"
-            name="gender"
-            defaultValue=""
-            aria-invalid={fieldErrors.gender ? true : undefined}
-            className={[
-              "bg-surface text-ink h-12 w-full appearance-none rounded-xl border px-4",
-              fieldErrors.gender ? "border-danger" : "border-line",
-            ].join(" ")}
-          >
-            <option value="" disabled>
-              Select your gender
-            </option>
-            <option value="woman">Woman</option>
-            <option value="man">Man</option>
-            <option value="other">Other / prefer to self-describe</option>
-          </select>
-          {fieldErrors.gender ? (
-            <p role="alert" className="text-danger text-xs">
-              {fieldErrors.gender}
-            </p>
-          ) : null}
-        </div>
+        <PickerField
+          label="Gender"
+          value={gender}
+          options={GENDER_OPTIONS}
+          placeholder="Select your gender"
+          onChange={(next) => {
+            setGender(next);
+            setFieldErrors((current) => ({ ...current, gender: "" }));
+          }}
+          error={fieldErrors.gender || undefined}
+        />
 
         <CollegeCombobox onPick={setCollege} error={fieldErrors.collegeId} />
 

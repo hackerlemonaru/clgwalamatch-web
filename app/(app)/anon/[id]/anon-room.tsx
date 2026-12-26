@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { Fragment, useEffect, useRef, useState } from "react";
+import { dayKey, formatClock, formatWeekdayDate } from "@/lib/format-time";
 import { Sheet } from "@/components/ui/sheet";
 import {
   leaveAnonymousChat,
@@ -28,8 +29,6 @@ type Message = {
   createdAt: string;
   pending?: boolean;
 };
-
-const CLOCK = new Intl.DateTimeFormat("en-IN", { hour: "numeric", minute: "2-digit" });
 
 const REPORT_REASONS = [
   { value: "harassment", label: "Harassment or threats" },
@@ -82,17 +81,26 @@ export function AnonRoom({
     });
   }, [messages.length]);
 
-  // Poll while open. Stops the moment either side ends it.
+  // Visible-only, single-flight sync. Stops the moment either side ends it.
   useEffect(() => {
     if (ended) return;
     let cancelled = false;
+    let inFlight = false;
 
     const poll = async () => {
+      if (inFlight || document.visibilityState !== "visible") return;
+      inFlight = true;
       const last = messagesRef.current.at(-1);
       const since = last && !last.pending ? last.createdAt : null;
+      const afterId =
+        last && !last.pending && !last.id.startsWith("temp-") ? last.id : null;
       try {
+        const params = new URLSearchParams();
+        if (since) params.set("since", since);
+        if (afterId) params.set("afterId", afterId);
+        const query = params.toString();
         const response = await fetch(
-          `/api/anon/${threadId}/messages${since ? `?since=${encodeURIComponent(since)}` : ""}`,
+          `/api/anon/${threadId}/messages${query ? `?${query}` : ""}`,
           { cache: "no-store" },
         );
         if (!response.ok || cancelled) return;
@@ -109,18 +117,26 @@ export function AnonRoom({
             const fresh = payload.data!.messages.filter(
               (message) => !known.has(message.id),
             );
-            return fresh.length > 0 ? [...current, ...fresh] : current;
+            return fresh.length > 0 ? [...current, ...fresh].slice(-300) : current;
           });
         }
       } catch {
         // A dropped poll on campus wifi is normal; the next tick catches up.
+      } finally {
+        inFlight = false;
       }
     };
 
-    const timer = window.setInterval(() => void poll(), 2400);
+    const timer = window.setInterval(() => void poll(), 4000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void poll();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    void poll();
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [ended, threadId]);
 
@@ -268,20 +284,14 @@ export function AnonRoom({
               const mine = message.sender === "me";
               const previous = messages[index - 1];
               const newDay =
-                !previous ||
-                new Date(previous.createdAt).toDateString() !==
-                  new Date(message.createdAt).toDateString();
+                !previous || dayKey(previous.createdAt) !== dayKey(message.createdAt);
               return (
                 <Fragment key={message.id}>
                   {newDay ? (
                     // Full-width separator: a date inside a bubble column sits
                     // off to one side and reads like part of the message.
                     <li className="text-disabled my-2 text-center text-[10px] font-semibold tracking-wide uppercase">
-                      {new Date(message.createdAt).toLocaleDateString("en-IN", {
-                        weekday: "short",
-                        day: "numeric",
-                        month: "short",
-                      })}
+                      {formatWeekdayDate(message.createdAt)}
                     </li>
                   ) : null}
                   <motion.li
@@ -308,7 +318,7 @@ export function AnonRoom({
                           mine ? "text-right" : "text-left",
                         ].join(" ")}
                       >
-                        {CLOCK.format(new Date(message.createdAt))}
+                        {formatClock(message.createdAt)}
                       </span>
                     </div>
                   </motion.li>

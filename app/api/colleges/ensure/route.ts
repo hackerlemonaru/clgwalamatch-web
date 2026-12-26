@@ -61,7 +61,7 @@ const STATE_METRO: Record<string, string> = {
  */
 export async function POST(request: Request) {
   const ip = clientIp(request);
-  if (!checkLimit("signup", `college:${ip}`)) {
+  if (!(await checkLimit("signup", `college:${ip}`))) {
     return NextResponse.json({ ok: false, code: "RATE_LIMITED" }, { status: 429 });
   }
 

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run ChatMesh encrypted daily backup
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+RandomizedDelaySec=300
+Persistent=true
+Unit=chatmesh-backup-daily.service
+
+[Install]
+WantedBy=timers.target

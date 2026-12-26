@@ -45,25 +45,37 @@ export function AnonLobby({ justEnded }: { justEnded: boolean }) {
 
   useEffect(() => {
     if (phase !== "searching") return;
+    let inFlight = false;
+    let elapsed = 0;
 
     const poll = async () => {
-      const result = await pollAnonymousStatus();
-      if (!result.ok) return;
-      if (result.data.status === "matched" && result.data.threadId) {
-        stopPolling();
-        router.push(`/anon/${result.data.threadId}`);
-        return;
-      }
-      if (result.data.status === "idle" && seconds > 20) {
-        // The queue row expired server-side; drop back to the button.
-        stopPolling();
-        setPhase("idle");
+      // Hidden tabs do not poll; a single request is in flight at a time.
+      if (inFlight || document.visibilityState !== "visible") return;
+      inFlight = true;
+      try {
+        const result = await pollAnonymousStatus();
+        if (!result.ok) return;
+        if (result.data.status === "matched" && result.data.threadId) {
+          stopPolling();
+          router.push(`/anon/${result.data.threadId}`);
+          return;
+        }
+        if (result.data.status === "idle" && elapsed > 20) {
+          // The queue row expired or the server says we are not queued.
+          stopPolling();
+          setPhase("idle");
+        }
+      } finally {
+        inFlight = false;
       }
     };
 
-    pollRef.current = window.setInterval(() => void poll(), 2500);
+    pollRef.current = window.setInterval(() => {
+      elapsed += 1;
+      void poll();
+    }, 4000);
     return stopPolling;
-  }, [phase, router, seconds, stopPolling]);
+  }, [phase, router, stopPolling]);
 
   useEffect(() => stopPolling, [stopPolling]);
 

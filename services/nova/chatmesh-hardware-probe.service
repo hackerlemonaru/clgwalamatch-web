@@ -1,0 +1,27 @@
+[Unit]
+Description=ChatMesh NOVA sanitized hardware probe (SMART + temperature)
+After=local-fs.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+Slice=novachatmesh-critical.slice
+RuntimeDirectory=chatmesh
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+Environment=NOVA_HARDWARE_PATH=/run/chatmesh/hardware.json
+ExecStart=/opt/chatmesh/bin/hardware-probe.sh
+TimeoutStartSec=20
+MemoryMax=32M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/run/chatmesh
+StandardOutput=journal
+StandardError=journal

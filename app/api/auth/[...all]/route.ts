@@ -1,3 +1,4 @@
+import { withDbFeature } from "@/lib/db/metrics";
 import { toNextJsHandler } from "better-auth/next-js";
 import { getAuth } from "@/lib/auth/server";
 
@@ -11,9 +12,13 @@ function handler(): Handler {
 }
 
 export async function GET(request: Request) {
-  return handler().GET(request);
+  return withDbFeature("authentication", async () => {
+    return handler().GET(request);
+  });
 }
 
 export async function POST(request: Request) {
-  return handler().POST(request);
+  return withDbFeature("authentication", async () => {
+    return handler().POST(request);
+  });
 }

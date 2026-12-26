@@ -1,0 +1,272 @@
+{
+  "generatedAt": "2026-12-20T19:49:06.643Z",
+  "gatewayUrl": "wss://chatmesh.clgwalamatch.in/ws",
+  "channel": "chatmesh:loadtest:1797796092903",
+  "publishesPerLevel": 3,
+  "results": [
+    {
+      "users": 50,
+      "connected": 50,
+      "failedConnects": 0,
+      "connectDurationMs": 2198,
+      "connectLatencyMs": {
+        "count": 50,
+        "min": 358.71,
+        "p50": 502.76,
+        "p95": 906.42,
+        "p99": 1433.99,
+        "max": 1433.99,
+        "avg": 555.59
+      },
+      "publishes": 3,
+      "expectedFrames": 150,
+      "receivedFrames": 150,
+      "publishFailures": 0,
+      "deliveryLatencyMs": {
+        "count": 3,
+        "min": 154.24,
+        "p50": 192.85,
+        "p95": 193.23,
+        "p99": 193.23,
+        "max": 193.23,
+        "avg": 180.11
+      },
+      "completeDeliveries": 3,
+      "reconnect": {
+        "attempted": 50,
+        "connected": 50,
+        "failed": 0,
+        "durationMs": 1463,
+        "connectLatencyMs": {
+          "count": 50,
+          "min": 377.61,
+          "p50": 436.83,
+          "p95": 695.62,
+          "p99": 1453.91,
+          "max": 1453.91,
+          "avg": 470.19
+        }
+      },
+      "gatewayHealthBefore": {
+        "ok": true,
+        "connections": 0,
+        "maxConnections": 750,
+        "publishes": 1,
+        "delivered": 2,
+        "rejected": 0,
+        "authFailures": 0,
+        "uptimeSeconds": 834,
+        "memoryRssMiB": 52
+      },
+      "gatewayHealthAfter": {
+        "ok": true,
+        "connections": 0,
+        "maxConnections": 750,
+        "publishes": 4,
+        "delivered": 152,
+        "rejected": 0,
+        "authFailures": 0,
+        "uptimeSeconds": 840,
+        "memoryRssMiB": 58
+      }
+    },
+    {
+      "users": 100,
+      "connected": 100,
+      "failedConnects": 0,
+      "connectDurationMs": 2863,
+      "connectLatencyMs": {
+        "count": 100,
+        "min": 364.13,
+        "p50": 428.1,
+        "p95": 751.47,
+        "p99": 1479.95,
+        "max": 1968.44,
+        "avg": 486.32
+      },
+      "publishes": 3,
+      "expectedFrames": 300,
+      "receivedFrames": 300,
+      "publishFailures": 0,
+      "deliveryLatencyMs": {
+        "count": 3,
+        "min": 132.92,
+        "p50": 143.57,
+        "p95": 249.88,
+        "p99": 249.88,
+        "max": 249.88,
+        "avg": 175.46
+      },
+      "completeDeliveries": 3,
+      "reconnect": {
+        "attempted": 100,
+        "connected": 100,
+        "failed": 0,
+        "durationMs": 2317,
+        "connectLatencyMs": {
+          "count": 100,
+          "min": 377.59,
+          "p50": 422.4,
+          "p95": 512.53,
+          "p99": 696.56,
+          "max": 1437.62,
+          "avg": 440.19
+        }
+      },
+      "gatewayHealthBefore": {
+        "ok": true,
+        "connections": 0,
+        "maxConnections": 750,
+        "publishes": 4,
+        "delivered": 152,
+        "rejected": 0,
+        "authFailures": 0,
+        "uptimeSeconds": 841,
+        "memoryRssMiB": 58
+      },
+      "gatewayHealthAfter": {
+        "ok": true,
+        "connections": 0,
+        "maxConnections": 750,
+        "publishes": 7,
+        "delivered": 452,
+        "rejected": 0,
+        "authFailures": 0,
+        "uptimeSeconds": 849,
+        "memoryRssMiB": 61
+      }
+    },
+    {
+      "users": 250,
+      "connected": 250,
+      "failedConnects": 0,
+      "connectDurationMs": 4538,
+      "connectLatencyMs": {
+        "count": 250,
+        "min": 366.91,
+        "p50": 423.69,
+        "p95": 488.37,
+        "p99": 732.44,
+        "max": 1417.17,
+        "avg": 433.83
+      },
+      "publishes": 3,
+      "expectedFrames": 750,
+      "receivedFrames": 750,
+      "publishFailures": 0,
+      "deliveryLatencyMs": {
+        "count": 3,
+        "min": 305.35,
+        "p50": 409.31,
+        "p95": 643.1,
+        "p99": 643.1,
+        "max": 643.1,
+        "avg": 452.59
+      },
+      "completeDeliveries": 3,
+      "reconnect": {
+        "attempted": 250,
+        "connected": 250,
+        "failed": 0,
+        "durationMs": 5195,
+        "connectLatencyMs": {
+          "count": 250,
+          "min": 374.6,
+          "p50": 431.48,
+          "p95": 749.98,
+          "p99": 1423.42,
+          "max": 1553.66,
+          "avg": 472.15
+        }
+      },
+      "gatewayHealthBefore": {
+        "ok": true,
+        "connections": 0,
+        "maxConnections": 750,
+        "publishes": 7,
+        "delivered": 452,
+        "rejected": 0,
+        "authFailures": 0,
+        "uptimeSeconds": 850,
+        "memoryRssMiB": 61
+      },
+      "gatewayHealthAfter": {
+        "ok": true,
+        "connections": 0,
+        "maxConnections": 750,
+        "publishes": 10,
+        "delivered": 1202,
+        "rejected": 0,
+        "authFailures": 0,
+        "uptimeSeconds": 863,
+        "memoryRssMiB": 67
+      }
+    },
+    {
+      "users": 500,
+      "connected": 500,
+      "failedConnects": 0,
+      "connectDurationMs": 10274,
+      "connectLatencyMs": {
+        "count": 500,
+        "min": 368.02,
+        "p50": 435.29,
+        "p95": 577.76,
+        "p99": 1462.24,
+        "max": 2048.12,
+        "avg": 470.1
+      },
+      "publishes": 3,
+      "expectedFrames": 1500,
+      "receivedFrames": 1500,
+      "publishFailures": 0,
+      "deliveryLatencyMs": {
+        "count": 3,
+        "min": 297.01,
+        "p50": 469.39,
+        "p95": 529.22,
+        "p99": 529.22,
+        "max": 529.22,
+        "avg": 431.87
+      },
+      "completeDeliveries": 3,
+      "reconnect": {
+        "attempted": 500,
+        "connected": 500,
+        "failed": 0,
+        "durationMs": 9534,
+        "connectLatencyMs": {
+          "count": 500,
+          "min": 353.69,
+          "p50": 424.53,
+          "p95": 516.42,
+          "p99": 1429.98,
+          "max": 1514,
+          "avg": 451.42
+        }
+      },
+      "gatewayHealthBefore": {
+        "ok": true,
+        "connections": 0,
+        "maxConnections": 750,
+        "publishes": 10,
+        "delivered": 1202,
+        "rejected": 0,
+        "authFailures": 0,
+        "uptimeSeconds": 864,
+        "memoryRssMiB": 67
+      },
+      "gatewayHealthAfter": {
+        "ok": true,
+        "connections": 0,
+        "maxConnections": 750,
+        "publishes": 13,
+        "delivered": 2702,
+        "rejected": 0,
+        "authFailures": 0,
+        "uptimeSeconds": 886,
+        "memoryRssMiB": 72
+      }
+    }
+  ]
+}

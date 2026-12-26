@@ -1,0 +1,43 @@
+[Unit]
+Description=ChatMesh NOVA API (prebuilt Next.js standalone)
+After=network-online.target chatmesh-pg.service
+Wants=network-online.target chatmesh-pg.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=chatmesh
+Group=chatmesh
+Slice=novachatmesh-critical.slice
+EnvironmentFile=/etc/chatmesh/chatmesh.env
+Environment=NODE_ENV=production
+Environment=PORT=3101
+Environment=HOSTNAME=127.0.0.1
+Environment=NODE_OPTIONS=--max-old-space-size=256
+Environment=NEXT_TELEMETRY_DISABLED=1
+WorkingDirectory=/opt/chatmesh/api
+ExecStart=/usr/bin/node /opt/chatmesh/api/server.js
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+MemoryHigh=320M
+MemoryMax=448M
+MemorySwapMax=64M
+CPUWeight=150
+IOWeight=150
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/chatmesh /opt/chatmesh/api/.next/cache
+LimitNOFILE=2048
+TasksMax=256
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

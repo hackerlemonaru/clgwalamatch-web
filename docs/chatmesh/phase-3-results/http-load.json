@@ -1,0 +1,98 @@
+{
+  "generatedAt": "2026-12-20T19:49:33.959Z",
+  "target": "http://127.0.0.1:3101",
+  "results": [
+    {
+      "concurrentUsers": 50,
+      "requests": 200,
+      "failed": 0,
+      "durationMs": 1479,
+      "requestsPerSec": 135.23,
+      "healthzLatencyMs": {
+        "count": 100,
+        "p50": 39.99,
+        "p95": 303.3,
+        "p99": 341.18,
+        "max": 489.58,
+        "avg": 107.05
+      },
+      "readyzProbeLatencyMs": {
+        "count": 100,
+        "p50": 546.52,
+        "p95": 806.86,
+        "p99": 1027.45,
+        "max": 1047.82,
+        "avg": 536.37
+      }
+    },
+    {
+      "concurrentUsers": 100,
+      "requests": 400,
+      "failed": 0,
+      "durationMs": 2140,
+      "requestsPerSec": 186.92,
+      "healthzLatencyMs": {
+        "count": 200,
+        "p50": 41.38,
+        "p95": 1249.97,
+        "p99": 1691.27,
+        "max": 1784.24,
+        "avg": 191.74
+      },
+      "readyzProbeLatencyMs": {
+        "count": 200,
+        "p50": 726.57,
+        "p95": 1961,
+        "p99": 2049.34,
+        "max": 2059.64,
+        "avg": 809.9
+      }
+    },
+    {
+      "concurrentUsers": 250,
+      "requests": 1000,
+      "failed": 0,
+      "durationMs": 4628,
+      "requestsPerSec": 216.08,
+      "healthzLatencyMs": {
+        "count": 500,
+        "p50": 34.52,
+        "p95": 3209.21,
+        "p99": 4006.82,
+        "max": 4049.48,
+        "avg": 454.85
+      },
+      "readyzProbeLatencyMs": {
+        "count": 500,
+        "p50": 1442.74,
+        "p95": 4374.83,
+        "p99": 4484.2,
+        "max": 4514.77,
+        "avg": 1720.48
+      }
+    },
+    {
+      "concurrentUsers": 500,
+      "requests": 2000,
+      "failed": 0,
+      "durationMs": 7860,
+      "requestsPerSec": 254.45,
+      "healthzLatencyMs": {
+        "count": 1000,
+        "p50": 29.79,
+        "p95": 4590.3,
+        "p99": 6176.67,
+        "max": 6489.39,
+        "avg": 623.72
+      },
+      "readyzProbeLatencyMs": {
+        "count": 1000,
+        "p50": 2748.42,
+        "p95": 7237.99,
+        "p99": 7557.54,
+        "max": 7590.21,
+        "avg": 3066.71
+      }
+    }
+  ]
+}

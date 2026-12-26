@@ -7,6 +7,7 @@ import { PhotoUploader } from "@/components/app/photo-uploader";
 import { Button } from "@/components/ui/button";
 import { CollegeCombobox } from "@/components/ui/college-combobox";
 import { Input } from "@/components/ui/input";
+import { PickerField } from "@/components/ui/picker-field";
 import { ensureCollegeRow, type PickedCollege } from "@/lib/colleges/client";
 import { completeOnboarding } from "@/server/actions/profile";
 type Intent = "dating" | "friends" | "see-where-it-goes";
@@ -38,6 +39,16 @@ const INTENTS: { value: Intent; title: string; body: string }[] = [
 ];
 
 const STEPS = ["Basics", "Photo", "Prompts", "Intent"] as const;
+
+const YEAR_OPTIONS = [1, 2, 3, 4, 5, 6].map((value) => ({
+  value: String(value),
+  label: `Year ${value}`,
+}));
+
+const PROMPT_OPTIONS = [
+  ...PROMPT_QUESTIONS.map((question) => ({ value: question, label: question })),
+  { value: "__custom", label: "Something of my own…" },
+];
 
 export function Wizard({
   initialCollege,
@@ -199,23 +210,13 @@ export function Wizard({
             />
 
             <div className="grid grid-cols-2 gap-3">
-              <label className="flex flex-col gap-1.5">
-                <span className="text-muted text-sm font-medium">Year</span>
-                <select
-                  value={year ?? ""}
-                  onChange={(event) => setYear(Number(event.target.value))}
-                  className="bg-surface border-line focus:border-accent h-12 rounded-xl border px-3"
-                >
-                  <option value="" disabled>
-                    Pick
-                  </option>
-                  {[1, 2, 3, 4, 5, 6].map((value) => (
-                    <option key={value} value={value}>
-                      Year {value}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <PickerField
+                label="Year"
+                value={year === null ? "" : String(year)}
+                options={YEAR_OPTIONS}
+                placeholder="Pick"
+                onChange={(next) => setYear(Number(next))}
+              />
               <Input
                 label="Branch"
                 value={branch}
@@ -272,10 +273,12 @@ export function Wizard({
                 key={index}
                 className="bg-surface border-line flex flex-col gap-2 rounded-2xl border p-3"
               >
-                <select
+                <PickerField
+                  compact
                   value={prompt.custom ? "__custom" : prompt.question}
-                  onChange={(event) => {
-                    const value = event.target.value;
+                  options={PROMPT_OPTIONS}
+                  placeholder="Pick a question"
+                  onChange={(value) => {
                     setPrompts((current) =>
                       current.map((item, itemIndex) =>
                         itemIndex === index
@@ -288,15 +291,7 @@ export function Wizard({
                       ),
                     );
                   }}
-                  className="bg-raised text-ink rounded-xl px-3 py-2 text-sm"
-                >
-                  {PROMPT_QUESTIONS.map((question) => (
-                    <option key={question} value={question}>
-                      {question}
-                    </option>
-                  ))}
-                  <option value="__custom">Something of my own…</option>
-                </select>
+                />
 
                 {prompt.custom ? (
                   <input

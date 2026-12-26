@@ -92,6 +92,83 @@
       "when": 1796049126359,
       "tag": "0012_awesome_roland_deschain",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797745367054,
+      "tag": "0013_chatmesh_phase1",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1797751496583,
+      "tag": "0014_chatmesh_phase2",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1797792924458,
+      "tag": "0015_chatmesh_phase3",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1797827282599,
+      "tag": "0016_chatmesh_phase4",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1797833170417,
+      "tag": "0017_chatmesh_phase4b",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1797850000000,
+      "tag": "0018_chatmesh_phase4c",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1797860000000,
+      "tag": "0019_chatmesh_phase4c_fixes",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1797865000000,
+      "tag": "0020_chatmesh_final_hardening",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1797900000000,
+      "tag": "0021_chatmesh_outbox_coalescing",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1797950000000,
+      "tag": "0022_chatmesh_quota_counters",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1798005000000,
+      "tag": "0023_chatmesh_computemesh",
+      "breakpoints": true
     }
   ]
 }

@@ -1,0 +1,290 @@
+{
+  "note": "Android WebView results come from headless Chrome with an Android WebView user agent and 390x844 viewport, not from a physical Android device.",
+  "generatedAt": "2026-12-20T07:55:13.861Z",
+  "profiles": [
+    {
+      "label": "desktop-chrome",
+      "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+      "platform": "Win32",
+      "secureContext": true,
+      "crossOriginIsolated": false,
+      "devicePixelRatio": 1,
+      "viewport": {
+        "width": 504,
+        "height": 748
+      },
+      "results": [
+        {
+          "name": "indexedDB available",
+          "ok": true,
+          "detail": "wrote"
+        },
+        {
+          "name": "indexedDB read-back",
+          "ok": true,
+          "detail": "ok"
+        },
+        {
+          "name": "indexedDB delete",
+          "ok": true,
+          "detail": "deleted"
+        },
+        {
+          "name": "localStorage",
+          "ok": true,
+          "detail": "roundtrip"
+        },
+        {
+          "name": "fetch",
+          "ok": true,
+          "detail": "http 200"
+        },
+        {
+          "name": "WebSocket echo",
+          "ok": true,
+          "detail": "echo ok"
+        },
+        {
+          "name": "crypto.randomUUID",
+          "ok": true,
+          "detail": "c5c2f802…"
+        },
+        {
+          "name": "crypto.subtle AES-GCM + SHA-256",
+          "ok": true,
+          "detail": "digest bytes 32"
+        },
+        {
+          "name": "BroadcastChannel",
+          "ok": true,
+          "detail": "roundtrip"
+        },
+        {
+          "name": "structuredClone",
+          "ok": true,
+          "detail": "ok"
+        },
+        {
+          "name": "Blob + URL.createObjectURL",
+          "ok": true,
+          "detail": "ok"
+        },
+        {
+          "name": "AbortController + AbortSignal.timeout",
+          "ok": true,
+          "detail": "abort=AbortError timeout=true"
+        },
+        {
+          "name": "RTCPeerConnection (calls)",
+          "ok": true,
+          "detail": "available"
+        },
+        {
+          "name": "MediaRecorder (voice notes)",
+          "ok": true,
+          "detail": "available"
+        },
+        {
+          "name": "ResizeObserver",
+          "ok": true,
+          "detail": "available"
+        },
+        {
+          "name": "IntersectionObserver",
+          "ok": true,
+          "detail": "available"
+        },
+        {
+          "name": "navigator.onLine + visibilityState",
+          "ok": true,
+          "detail": "online=true visibility=visible"
+        },
+        {
+          "name": "Intl.RelativeTimeFormat",
+          "ok": true,
+          "detail": "1 minute ago"
+        },
+        {
+          "name": "modern language builtins",
+          "ok": true,
+          "detail": "at/hasOwn/replaceAll"
+        },
+        {
+          "name": "CSS: dvh",
+          "ok": true,
+          "detail": "supported"
+        },
+        {
+          "name": "CSS: aspect-ratio",
+          "ok": true,
+          "detail": "supported"
+        },
+        {
+          "name": "CSS: position sticky",
+          "ok": true,
+          "detail": "supported"
+        },
+        {
+          "name": "CSS: :has()",
+          "ok": true,
+          "detail": "supported"
+        },
+        {
+          "name": "CSS: backdrop-filter",
+          "ok": true,
+          "detail": "supported"
+        },
+        {
+          "name": "CSS: safe-area env()",
+          "ok": true,
+          "detail": "supported"
+        }
+      ],
+      "passed": 25,
+      "failed": 0,
+      "finishedAt": "2026-12-20T07:55:12.832Z"
+    },
+    {
+      "label": "android-webview-ua-emulation",
+      "userAgent": "Mozilla/5.0 (Linux; Android 14; Pixel 7 Build/AP2A.240605.024; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/126.0.6478.122 Mobile Safari/537.36",
+      "platform": "Win32",
+      "secureContext": true,
+      "crossOriginIsolated": false,
+      "devicePixelRatio": 1,
+      "viewport": {
+        "width": 504,
+        "height": 748
+      },
+      "results": [
+        {
+          "name": "indexedDB available",
+          "ok": true,
+          "detail": "wrote"
+        },
+        {
+          "name": "indexedDB read-back",
+          "ok": true,
+          "detail": "ok"
+        },
+        {
+          "name": "indexedDB delete",
+          "ok": true,
+          "detail": "deleted"
+        },
+        {
+          "name": "localStorage",
+          "ok": true,
+          "detail": "roundtrip"
+        },
+        {
+          "name": "fetch",
+          "ok": true,
+          "detail": "http 200"
+        },
+        {
+          "name": "WebSocket echo",
+          "ok": true,
+          "detail": "echo ok"
+        },
+        {
+          "name": "crypto.randomUUID",
+          "ok": true,
+          "detail": "1e0942cc…"
+        },
+        {
+          "name": "crypto.subtle AES-GCM + SHA-256",
+          "ok": true,
+          "detail": "digest bytes 32"
+        },
+        {
+          "name": "BroadcastChannel",
+          "ok": true,
+          "detail": "roundtrip"
+        },
+        {
+          "name": "structuredClone",
+          "ok": true,
+          "detail": "ok"
+        },
+        {
+          "name": "Blob + URL.createObjectURL",
+          "ok": true,
+          "detail": "ok"
+        },
+        {
+          "name": "AbortController + AbortSignal.timeout",
+          "ok": true,
+          "detail": "abort=AbortError timeout=true"
+        },
+        {
+          "name": "RTCPeerConnection (calls)",
+          "ok": true,
+          "detail": "available"
+        },
+        {
+          "name": "MediaRecorder (voice notes)",
+          "ok": true,
+          "detail": "available"
+        },
+        {
+          "name": "ResizeObserver",
+          "ok": true,
+          "detail": "available"
+        },
+        {
+          "name": "IntersectionObserver",
+          "ok": true,
+          "detail": "available"
+        },
+        {
+          "name": "navigator.onLine + visibilityState",
+          "ok": true,
+          "detail": "online=true visibility=visible"
+        },
+        {
+          "name": "Intl.RelativeTimeFormat",
+          "ok": true,
+          "detail": "1 minute ago"
+        },
+        {
+          "name": "modern language builtins",
+          "ok": true,
+          "detail": "at/hasOwn/replaceAll"
+        },
+        {
+          "name": "CSS: dvh",
+          "ok": true,
+          "detail": "supported"
+        },
+        {
+          "name": "CSS: aspect-ratio",
+          "ok": true,
+          "detail": "supported"
+        },
+        {
+          "name": "CSS: position sticky",
+          "ok": true,
+          "detail": "supported"
+        },
+        {
+          "name": "CSS: :has()",
+          "ok": true,
+          "detail": "supported"
+        },
+        {
+          "name": "CSS: backdrop-filter",
+          "ok": true,
+          "detail": "supported"
+        },
+        {
+          "name": "CSS: safe-area env()",
+          "ok": true,
+          "detail": "supported"
+        }
+      ],
+      "passed": 25,
+      "failed": 0,
+      "finishedAt": "2026-12-20T07:55:13.858Z"
+    }
+  ]
+}

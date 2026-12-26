@@ -1,21 +1,48 @@
+import { withDbFeature } from "@/lib/db/metrics";
 import { eq } from "drizzle-orm";
 import { getDb } from "@/lib/db";
 import { users } from "@/lib/db/schema";
+import { logger } from "@/lib/observability/logger";
+
+export type GateState =
+  "ok" | "underage" | "frozen" | "banned" | "revoked" | "unavailable";
 
 /**
- * Single source of truth for the 18+ gate.
+ * Single source of truth for the account gate: 18+, not deleted, not frozen or
+ * banned. One primary-key lookup returns all three fields, so a gated request
+ * pays for one query instead of separate verification and moderation reads.
  *
- * Deliberately a database read rather than a session field: Better Auth lets a
- * client-owned cookie carry the session payload, and an age decision must never
- * depend on what a cookie says, or on a field the adapter forgot to return.
- * One primary-key lookup, on every gate.
+ * Fail closed: a database error or a missing row returns `unavailable`.
  */
-export async function isAgeVerified(userId: string): Promise<boolean> {
-  const [row] = await getDb()
-    .select({ ageVerifiedAt: users.ageVerifiedAt, deletedAt: users.deletedAt })
-    .from(users)
-    .where(eq(users.id, userId))
-    .limit(1);
+export async function accountGate(userId: string): Promise<GateState> {
+  return withDbFeature("authentication", async () => {
+    try {
+      const [row] = await getDb()
+        .select({
+          ageVerifiedAt: users.ageVerifiedAt,
+          deletedAt: users.deletedAt,
+          accountStatus: users.accountStatus,
+        })
+        .from(users)
+        .where(eq(users.id, userId))
+        .limit(1);
 
-  return Boolean(row?.ageVerifiedAt) && !row?.deletedAt;
+      if (!row) return "unavailable";
+      if (row.deletedAt) return "revoked";
+      if (!row.ageVerifiedAt) return "underage";
+      if (row.accountStatus === "frozen" || row.accountStatus === "banned") {
+        return row.accountStatus;
+      }
+      if (row.accountStatus !== "active") return "unavailable";
+      return "ok";
+    } catch (error) {
+      logger.warn("account_gate_unavailable", { error: String(error) });
+      return "unavailable";
+    }
+  });
+}
+
+/** Backwards-compatible boolean check used outside the main gate. */
+export async function isAgeVerified(userId: string): Promise<boolean> {
+  return (await accountGate(userId)) === "ok";
 }

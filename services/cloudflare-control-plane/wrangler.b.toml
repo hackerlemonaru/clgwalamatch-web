@@ -1,0 +1,29 @@
+# B92 second isolated staging control-plane controller (separate Worker + DO).
+# It runs the same corrected protocol in observer/fenced-only mode: automatic
+# authority changes are paused and only an explicitly signed forceFence
+# recovery may advance authority. Production stays untouched.
+name = "chatmesh-control-plane-staging-b"
+main = "worker.mjs"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+[durable_objects]
+bindings = [
+  { name = "CONTROL", class_name = "ControlPlane" }
+]
+
+[[migrations]]
+tag = "v1-chatmesh-control-plane-b"
+new_sqlite_classes = ["ControlPlane"]
+
+[vars]
+ACCOUNT_LABEL = "staging-b"
+WORKER_NAME = "chatmesh-control-plane-staging-b"
+CONTROLLER_ID = "chatmesh-control-plane-staging-b"
+AUTHORITY_LEASE_MS = "30000"
+AUTHORITY_MAX_LEASE_MS = "120000"
+AUTHORITY_CLOCK_SKEW_MS = "2000"
+AUTHORITY_OP_MAX_SKEW_MS = "120000"
+AUTHORITY_OPERATOR_FENCED_ONLY = "1"
+
+# Set CONTROL_SIGNING_KEY as a Worker secret (wrangler secret put), never in git.

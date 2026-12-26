@@ -3,6 +3,8 @@
 import { Phone, PhoneOff, Video } from "lucide-react";
 import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useRealtimeHint } from "@/lib/chatmesh/realtime/client";
+import type { RealtimeClientConfig } from "@/lib/chatmesh/realtime/client-types";
 import { CallScreen, type CallViewData } from "./call-screen";
 
 type Pending = {
@@ -14,12 +16,13 @@ type Pending = {
 /**
  * The ringer, mounted once in the signed-in shell.
  *
- * A call has to reach you outside the chat it belongs to, so this polls the
- * pending endpoint while the app is in the foreground and shows the incoming
- * card over whatever screen you are on. It never polls while a call is already
+ * A call has to reach you outside the chat it belongs to, so this listens on
+ * the user's realtime channel (any connected provider) for an instant ring
+ * hint, with a slow poll as the fallback while realtime is connected and the
+ * original 4 s poll when it is not. It never polls while a call is already
  * open, and it stops while the tab is hidden.
  */
-export function CallRinger() {
+export function CallRinger({ realtime }: { realtime?: RealtimeClientConfig | null }) {
   const [incoming, setIncoming] = useState<Pending | null>(null);
   const [active, setActive] = useState<CallViewData | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -42,8 +45,18 @@ export function CallRinger() {
     }
   }, []);
 
+  const realtimeStatus = useRealtimeHint(
+    realtime ?? null,
+    useCallback(() => {
+      void poll();
+    }, [poll]),
+  );
+
   useEffect(() => {
-    const timer = window.setInterval(() => void poll(), 4000);
+    const timer = window.setInterval(
+      () => void poll(),
+      realtimeStatus === "connected" ? 30_000 : 4000,
+    );
     const onVisible = () => void poll();
     document.addEventListener("visibilitychange", onVisible);
     void poll();
@@ -51,7 +64,7 @@ export function CallRinger() {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [poll]);
+  }, [poll, realtimeStatus]);
 
   async function answer(call: Pending) {
     setError(null);

@@ -1,0 +1,12 @@
+[Unit]
+Description=Run ChatMesh encrypted checkpoint every 15 minutes
+
+[Timer]
+OnCalendar=*-*-* *:0/15:00
+RandomizedDelaySec=15
+AccuracySec=5s
+Persistent=true
+Unit=chatmesh-backup-checkpoint.service
+
+[Install]
+WantedBy=timers.target

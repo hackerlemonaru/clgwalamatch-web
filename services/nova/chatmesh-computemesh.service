@@ -1,0 +1,39 @@
+[Unit]
+Description=ChatMesh ComputeMesh NOVA companion daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=chatmesh
+Group=chatmesh
+WorkingDirectory=/opt/chatmesh/computemesh
+EnvironmentFile=/etc/chatmesh-computemesh/computemesh.env
+# Private Node.js runtime (supports node:sqlite) installed for this service only;
+# existing NOVA Node 20 services are not modified.
+ExecStart=/opt/chatmesh/computemesh/runtime/bin/node /opt/chatmesh/computemesh/chatmesh-computemesh.mjs
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+# Conservative resource limits: bounded workers and no maximum CPU forcing.
+MemoryHigh=96M
+MemoryMax=160M
+CPUQuota=30%
+TasksMax=64
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/chatmesh/computemesh /run/chatmesh-computemesh
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+StateDirectory=chatmesh/computemesh
+StateDirectoryMode=0750
+RuntimeDirectory=chatmesh-computemesh
+RuntimeDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target

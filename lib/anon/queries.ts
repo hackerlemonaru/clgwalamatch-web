@@ -11,6 +11,7 @@ import { anonMessages, anonQueue, anonThreads } from "@/lib/db/schema";
  */
 
 export const ANON_THREAD_HOURS = 12;
+export const ANON_MESSAGE_PAGE = 300;
 
 const liveWindow = sql`${anonThreads.createdAt} > now() - interval '12 hours'`;
 
@@ -24,14 +25,6 @@ export type AnonThreadView = {
   partnerId: string;
 };
 
-/**
- * `sender` is the literal "me" or "them" — never a user id.
- *
- * The real UUID used to travel to the client so it could compare `sender ===
- * meId`. That is a deanonymisation bridge: the id is actionable, and like/report
- * accept a target id. The comparison now happens in SQL, so the wire cannot
- * carry an identity at all.
- */
 export type AnonSender = "me" | "them";
 
 export type AnonMessageView = {
@@ -79,10 +72,19 @@ export async function getActiveAnonThread(
   };
 }
 
+/**
+ * Opening thread: loads the NEWEST `limit` messages (descending limit, then
+ * reversed). The old query loaded the OLDEST 300 ascending, so a long
+ * conversation opened on stale history and silently truncated new messages.
+ */
 export async function getAnonThread(
   id: string,
   userId: string,
-): Promise<{ thread: AnonThreadView; messages: AnonMessageView[] } | null> {
+): Promise<{
+  thread: AnonThreadView;
+  messages: AnonMessageView[];
+  hasMore: boolean;
+} | null> {
   const [row] = await getDb()
     .select({
       id: anonThreads.id,
@@ -101,7 +103,7 @@ export async function getAnonThread(
   if (!row) return null;
   if (row.userA !== userId && row.userB !== userId) return null;
 
-  const messages = await getDb()
+  const rows = await getDb()
     .select({
       id: anonMessages.id,
       body: anonMessages.body,
@@ -110,8 +112,11 @@ export async function getAnonThread(
     })
     .from(anonMessages)
     .where(eq(anonMessages.threadId, id))
-    .orderBy(asc(anonMessages.createdAt))
-    .limit(300);
+    .orderBy(desc(anonMessages.createdAt), desc(anonMessages.id))
+    .limit(ANON_MESSAGE_PAGE + 1);
+
+  const hasMore = rows.length > ANON_MESSAGE_PAGE;
+  const messages = (hasMore ? rows.slice(0, ANON_MESSAGE_PAGE) : rows).reverse();
 
   return {
     thread: {
@@ -124,6 +129,7 @@ export async function getAnonThread(
       partnerId: row.userA === userId ? row.userB : row.userA,
     },
     messages,
+    hasMore,
   };
 }
 
@@ -131,7 +137,8 @@ export async function getAnonMessages(
   threadId: string,
   userId: string,
   sinceIso?: string | null,
-): Promise<{ messages: AnonMessageView[]; status: string } | null> {
+  afterId?: string | null,
+): Promise<{ messages: AnonMessageView[]; status: string; hasMore: boolean } | null> {
   const [row] = await getDb()
     .select({
       id: anonThreads.id,
@@ -148,8 +155,9 @@ export async function getAnonMessages(
 
   const since = sinceIso ? new Date(sinceIso) : null;
   const after = since && !Number.isNaN(since.getTime()) ? since : null;
+  const parsedAfterId = afterId && /^[0-9a-f-]{36}$/i.test(afterId) ? afterId : null;
 
-  const messages = await getDb()
+  const rows = await getDb()
     .select({
       id: anonMessages.id,
       body: anonMessages.body,
@@ -160,13 +168,20 @@ export async function getAnonMessages(
     .where(
       and(
         eq(anonMessages.threadId, threadId),
-        after ? gt(anonMessages.createdAt, after) : undefined,
+        after
+          ? parsedAfterId
+            ? sql`(${anonMessages.createdAt}, ${anonMessages.id}) > (${after}, ${parsedAfterId}::uuid)`
+            : sql`${anonMessages.createdAt} >= ${after}`
+          : undefined,
       ),
     )
-    .orderBy(asc(anonMessages.createdAt))
-    .limit(300);
+    .orderBy(asc(anonMessages.createdAt), asc(anonMessages.id))
+    .limit(ANON_MESSAGE_PAGE + 1);
 
-  return { messages, status: row.status };
+  const hasMore = rows.length > ANON_MESSAGE_PAGE;
+  const messages = hasMore ? rows.slice(0, ANON_MESSAGE_PAGE) : rows;
+
+  return { messages, status: row.status, hasMore };
 }
 
 export async function getQueueEntry(
@@ -179,3 +194,5 @@ export async function getQueueEntry(
     .limit(1);
   return row ?? null;
 }
+
+export { gt };

@@ -1,11 +1,15 @@
 import { notFound } from "next/navigation";
 import type { Metadata } from "next";
 import { requireEligibleUser } from "@/lib/auth/session";
-import { getConversation, getMessages, markRead } from "@/lib/social/queries";
+import { receiptState } from "@/lib/chatmesh/core/chat";
+import { buildRealtimeClientConfig } from "@/lib/chatmesh/realtime/select";
+import { getConversation, getMessages } from "@/lib/social/queries";
 import { Thread } from "./thread";
 
 export const metadata: Metadata = { title: "Chat" };
 export const dynamic = "force-dynamic";
+
+const INITIAL_PAGE = 50;
 
 export default async function ThreadPage({
   params,
@@ -15,17 +19,25 @@ export default async function ThreadPage({
   const { matchId } = await params;
   const session = await requireEligibleUser();
 
-  // Both reads are independent; running them together removes one full
-  // round trip from every thread open (the "sent message takes ages" case).
-  const [partner, messages] = await Promise.all([
-    getConversation(matchId, session.user.id),
-    getMessages(matchId, session.user.id),
-  ]);
-
+  const partner = await getConversation(matchId, session.user.id);
   if (!partner) notFound();
 
-  await markRead(matchId, session.user.id);
+  const [messages, receipts, realtime] = await Promise.all([
+    getMessages(matchId, session.user.id, null, INITIAL_PAGE),
+    receiptState(matchId, session.user.id, partner.userId),
+    buildRealtimeClientConfig({ userId: session.user.id, conversationId: matchId }),
+  ]);
 
+  const lastSequence = messages.reduce(
+    (max, message) => Math.max(max, message.sequence),
+    0,
+  );
+
+  /**
+   * No markRead during render. Opening a page (or a server prefetch) must not
+   * mark messages seen; the client sends a seen watermark only after the thread
+   * is visible, focused and the messages are actually rendered.
+   */
   return (
     <Thread
       matchId={matchId}
@@ -46,8 +58,10 @@ export default async function ThreadPage({
         editedAt: message.editedAt ? message.editedAt.toISOString() : null,
         deletedAt: message.deletedAt ? message.deletedAt.toISOString() : null,
       }))}
-      initialReadAt={partner.partnerReadAt ? partner.partnerReadAt.toISOString() : null}
+      initialReceipts={receipts}
+      initialCursor={lastSequence}
       initialMuted={partner.muted}
+      realtime={realtime}
     />
   );
 }

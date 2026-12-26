@@ -1,6 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 
 import { defineConfig } from "drizzle-kit";
+import {
+  classifyDatabaseTarget,
+  productionAuthorizationStatus,
+} from "./lib/chatmesh/safety/database-identity";
 
 /**
  * drizzle-kit only loads `.env`, but Next.js convention is `.env.local`.
@@ -24,10 +28,28 @@ loadLocalEnv();
 
 const databaseUrl = process.env.DATABASE_URL;
 
-if (!databaseUrl && process.argv[1]?.includes("drizzle-kit")) {
-  const command = process.argv[2];
-  if (command !== "generate") {
+if (process.argv[1]?.includes("drizzle-kit")) {
+  const command = process.argv[2] ?? "";
+  if (!databaseUrl && command !== "generate") {
     throw new Error("DATABASE_URL is required for drizzle-kit migrate/push/studio.");
+  }
+  if (databaseUrl && command !== "generate") {
+    const operation =
+      command === "push" ? "db:push" : command === "studio" ? "db:studio" : "db:migrate";
+    const classification = classifyDatabaseTarget(databaseUrl);
+    const target = `${classification.urlIdentity.hostname}/${classification.urlIdentity.database}`;
+    if (classification.production) {
+      const auth = productionAuthorizationStatus({ operation });
+      if (!auth.authorized) {
+        throw new Error(
+          `production_mutation_blocked:${operation}:${target}:missing=${auth.failures.join("|")}`,
+        );
+      }
+    } else if (classification.role === "unknown") {
+      throw new Error(
+        `database_target_blocked_unclassified_cloud_target:${operation}:${target}`,
+      );
+    }
   }
 }
 

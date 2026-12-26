@@ -4,6 +4,8 @@ import { LogOut } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { authClient } from "@/lib/auth/client";
+import { clearAllChatmeshCaches } from "@/lib/chatmesh/client/store";
+import { disconnectRealtime } from "@/lib/chatmesh/realtime/client";
 
 export function SignOutButton() {
   const router = useRouter();
@@ -15,6 +17,10 @@ export function SignOutButton() {
       disabled={pending}
       onClick={async () => {
         setPending(true);
+        // Close realtime sockets before the session ends so no connection or
+        // listener survives logout, then wipe the account-isolated cache.
+        disconnectRealtime();
+        await clearAllChatmeshCaches().catch(() => undefined);
         await authClient.signOut();
         router.replace("/");
         router.refresh();

@@ -15,6 +15,8 @@ import {
 import Image from "next/image";
 import Link from "next/link";
 import { useMemo, useState } from "react";
+import { relativeStamp } from "@/lib/format-time";
+import { useMountedNow } from "@/lib/use-mounted-now";
 import { MatchesSection, type LikeTile } from "./matches-section";
 
 type Conversation = {
@@ -32,20 +34,6 @@ type Conversation = {
   matchedAt: string;
 };
 
-/** Relative time computed on the client so it never goes stale in a cache. */
-function stamp(iso: string | null): string {
-  if (!iso) return "";
-  const date = new Date(iso);
-  const minutes = Math.round((Date.now() - date.getTime()) / 60000);
-  if (minutes < 1) return "now";
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours}h`;
-  const days = Math.round(hours / 24);
-  if (days < 7) return `${days}d`;
-  return date.toLocaleDateString("en-IN", { day: "numeric", month: "short" });
-}
-
 function firstName(name: string) {
   return name.split(" ")[0] ?? name;
 }
@@ -59,6 +47,7 @@ export function ChatList({
   anonThreadId: string | null;
   likes: LikeTile[];
 }) {
+  const nowMs = useMountedNow();
   const [query, setQuery] = useState("");
   const [onlyUnread, setOnlyUnread] = useState(false);
 
@@ -240,7 +229,7 @@ export function ChatList({
                     {firstName(conversation.name)}
                   </span>
                   <span className="text-disabled block text-[9.5px] font-medium">
-                    {stamp(conversation.matchedAt)}
+                    {relativeStamp(conversation.matchedAt, nowMs)}
                   </span>
                 </Link>
               </motion.li>
@@ -323,7 +312,10 @@ export function ChatList({
                           </span>
                         </span>
                         <span className="text-disabled shrink-0 text-[10px] font-semibold">
-                          {stamp(conversation.lastMessageAt ?? conversation.matchedAt)}
+                          {relativeStamp(
+                            conversation.lastMessageAt ?? conversation.matchedAt,
+                            nowMs,
+                          )}
                         </span>
                       </span>
                       <span className="mt-0.5 flex items-center gap-1.5">

@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "manifestVersion": 1,
+  "description": "Cloud-native emergency routing manifest served by each Cloudflare controller at GET /v1/routing. Contains no secrets and requires neither NOVA nor the POCO. Deploy the real controller URLs as the Worker env var ROUTING_MANIFEST_JSON (same shape).",
+  "controllers": [
+    {
+      "label": "A",
+      "url": "https://chatmesh-control-a.jc-bose.workers.dev",
+      "provider": "cloudflare"
+    },
+    {
+      "label": "B",
+      "url": "https://chatmesh-control-b.renu8059r.workers.dev",
+      "provider": "cloudflare"
+    },
+    {
+      "label": "C",
+      "url": "https://chatmesh-control-c.coresync-hub.workers.dev",
+      "provider": "cloudflare"
+    }
+  ],
+  "policy": {
+    "maxAttemptsPerEndpoint": 1,
+    "maxTotalAttempts": 4,
+    "requestTimeoutMs": 4000,
+    "failureThreshold": 3,
+    "cooldownMs": 15000,
+    "staleRejectMs": 30000
+  }
+}

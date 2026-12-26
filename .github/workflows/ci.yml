@@ -18,6 +18,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: cwm
+          POSTGRES_PASSWORD: cwm
+          POSTGRES_DB: cwm_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cwm -d cwm_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    env:
+      # Isolated disposable PostgreSQL only. Never use staging/production URLs in CI.
+      TEST_DATABASE_URL: postgres://cwm:cwm@127.0.0.1:5432/cwm_test
+      DATABASE_POOL_MAX: "2"
+
     steps:
       # Pinned to commit SHAs, not tags: a tag can be re-pointed at new code
       # after it was reviewed, which is exactly what Semgrep flagged here.
@@ -41,7 +61,10 @@ jobs:
       - name: Lint
         run: pnpm lint
 
-      - name: Unit tests
+      - name: Prepare integration test database
+        run: pnpm exec tsx scripts/chatmesh/ci-prepare-test-db.ts
+
+      - name: Unit and integration tests
         run: pnpm test
 
       - name: Build

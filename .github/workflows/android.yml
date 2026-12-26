@@ -10,6 +10,12 @@ on:
       - "android/**"
       - ".github/workflows/android.yml"
   workflow_dispatch:
+    inputs:
+      app_url:
+        description: "Optional WebView URL override for a staging test build (defaults to vars.APP_URL or production)"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: android-${{ github.ref }}
@@ -47,7 +53,7 @@ jobs:
         env:
           # The shell loads this URL. Override the repo variable to point a build
           # at a preview deployment instead of production.
-          APP_URL: ${{ vars.APP_URL || 'https://clgwalamatch.in' }}
+          APP_URL: ${{ inputs.app_url || vars.APP_URL || 'https://www.clgwalamatch.in' }}
           ANDROID_VERSION_CODE: ${{ github.run_number }}
           ANDROID_VERSION_NAME: "1.0.${{ github.run_number }}"
         run: gradle --no-daemon assembleDebug

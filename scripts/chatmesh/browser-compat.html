@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>ChatMesh compatibility probe</title>
+    <style>
+      body { font-family: system-ui, sans-serif; padding: 16px; }
+      .ok { color: #0a7a2f; }
+      .fail { color: #b00020; }
+    </style>
+  </head>
+  <body>
+    <h1>ChatMesh compatibility probe</h1>
+    <pre id="out">running…</pre>
+    <script>
+      (async function () {
+        const results = [];
+        const record = (name, ok, detail) => results.push({ name, ok: Boolean(ok), detail: String(detail ?? "") });
+        const probe = async (name, fn) => {
+          try {
+            const detail = await fn();
+            record(name, true, detail ?? "ok");
+          } catch (error) {
+            record(name, false, error && error.message ? error.message : String(error));
+          }
+        };
+
+        function idb(mode, fn) {
+          return new Promise((resolve, reject) => {
+            const request = indexedDB.open("chatmesh-compat", 1);
+            request.onupgradeneeded = () => {
+              const db = request.result;
+              if (!db.objectStoreNames.contains("kv")) db.createObjectStore("kv");
+              if (!db.objectStoreNames.contains("messages")) db.createObjectStore("messages", { keyPath: "id" });
+            };
+            request.onerror = () => reject(request.error || new Error("idb open failed"));
+            request.onsuccess = () => {
+              const db = request.result;
+              let tx;
+              try {
+                tx = db.transaction(["kv", "messages"], mode);
+              } catch (error) {
+                db.close();
+                reject(error);
+                return;
+              }
+              let output;
+              try {
+                output = fn(tx.objectStore("kv"), tx.objectStore("messages"));
+              } catch (error) {
+                db.close();
+                reject(error);
+                return;
+              }
+              tx.oncomplete = () => {
+                db.close();
+                resolve(output);
+              };
+              tx.onerror = () => {
+                db.close();
+                reject(tx.error || new Error("idb tx error"));
+              };
+              tx.onabort = () => {
+                db.close();
+                reject(tx.error || new Error("idb tx aborted"));
+              };
+            };
+          });
+        }
+
+        await probe("indexedDB available", async () => {
+          await idb("readwrite", (kv, messages) => {
+            kv.put({ cachedAt: Date.now(), list: [{ id: "m1", body: "hello", at: 1 }] }, "messages-key");
+            messages.put({ id: "m1", body: "hello" });
+          });
+          return "wrote";
+        });
+
+        await probe("indexedDB read-back", async () => {
+          const value = await idb("readonly", (kv, messages) => {
+            return new Promise((resolve, reject) => {
+              const req = kv.get("messages-key");
+              const req2 = messages.get("m1");
+              let first;
+              let second;
+              const maybeDone = () => {
+                if (first && second) resolve({ first, second });
+              };
+              req.onsuccess = () => {
+                first = req.result;
+                maybeDone();
+              };
+              req2.onsuccess = () => {
+                second = req2.result;
+                maybeDone();
+              };
+              req.onerror = () => reject(req.error);
+              req2.onerror = () => reject(req2.error);
+            });
+          });
+          if (!value || !value.first || value.first.list[0].body !== "hello" || value.second.id !== "m1") {
+            throw new Error("read-back mismatch");
+          }
+          return "ok";
+        });
+
+        await probe("indexedDB delete", async () => {
+          await idb("readwrite", (kv) => {
+            kv.delete("messages-key");
+          });
+          return "deleted";
+        });
+
+        await probe("localStorage", async () => {
+          localStorage.setItem("chatmesh-probe", "1");
+          if (localStorage.getItem("chatmesh-probe") !== "1") throw new Error("roundtrip failed");
+          localStorage.removeItem("chatmesh-probe");
+          return "roundtrip";
+        });
+
+        await probe("fetch", async () => {
+          const res = await fetch("/health");
+          if (!res.ok) throw new Error("http " + res.status);
+          const data = await res.json();
+          if (!data.ok) throw new Error("bad payload");
+          return "http " + res.status;
+        });
+
+        await probe("WebSocket echo", async () => {
+          return await new Promise((resolve, reject) => {
+            const proto = location.protocol === "https:" ? "wss:" : "ws:";
+            const socket = new WebSocket(proto + "//" + location.host + "/ws");
+            const timer = setTimeout(() => reject(new Error("websocket timeout")), 4000);
+            socket.onopen = () => socket.send(JSON.stringify({ type: "ping", n: 1 }));
+            socket.onmessage = (event) => {
+              clearTimeout(timer);
+              try {
+                const msg = JSON.parse(String(event.data));
+                socket.close();
+                if (msg && msg.type === "pong") resolve("echo ok");
+                else reject(new Error("unexpected message"));
+              } catch (error) {
+                reject(error);
+              }
+            };
+            socket.onerror = () => {
+              clearTimeout(timer);
+              reject(new Error("websocket error"));
+            };
+          });
+        });
+
+        await probe("crypto.randomUUID", async () => {
+          const id = crypto.randomUUID();
+          if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error("bad uuid");
+          return id.slice(0, 8) + "…";
+        });
+
+        await probe("crypto.subtle AES-GCM + SHA-256", async () => {
+          if (!crypto.subtle) throw new Error("subtle unavailable");
+          const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+          const iv = crypto.getRandomValues(new Uint8Array(12));
+          const plain = new TextEncoder().encode("chatmesh");
+          const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain);
+          const back = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher));
+          const digest = await crypto.subtle.digest("SHA-256", plain);
+          if (new TextDecoder().decode(back) !== "chatmesh") throw new Error("decrypt mismatch");
+          return "digest bytes " + digest.byteLength;
+        });
+
+        await probe("BroadcastChannel", async () => {
+          const sender = new BroadcastChannel("chatmesh-probe");
+          const receiver = new BroadcastChannel("chatmesh-probe");
+          try {
+            const message = await new Promise((resolve, reject) => {
+              const timer = setTimeout(() => reject(new Error("no message")), 1500);
+              receiver.onmessage = (event) => {
+                clearTimeout(timer);
+                resolve(event.data);
+              };
+              sender.postMessage({ hello: 1 });
+            });
+            return message && message.hello === 1 ? "roundtrip" : "bad";
+          } finally {
+            sender.close();
+            receiver.close();
+          }
+        });
+
+        await probe("structuredClone", async () => {
+          const copy = structuredClone({ a: [1, 2, { b: 3 }] });
+          if (copy.a[2].b !== 3) throw new Error("bad clone");
+          return "ok";
+        });
+
+        await probe("Blob + URL.createObjectURL", async () => {
+          const blob = new Blob(["hello"], { type: "text/plain" });
+          const text = await blob.text();
+          const url = URL.createObjectURL(blob);
+          URL.revokeObjectURL(url);
+          if (text !== "hello") throw new Error("blob text failed");
+          return "ok";
+        });
+
+        await probe("AbortController + AbortSignal.timeout", async () => {
+          const controller = new AbortController();
+          const pending = fetch("/health?slow=1", { signal: controller.signal }).catch((e) => e.name);
+          controller.abort();
+          const name = await pending;
+          const hasTimeout = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function";
+          return "abort=" + name + " timeout=" + hasTimeout;
+        });
+
+        await probe("RTCPeerConnection (calls)", async () => {
+          if (typeof RTCPeerConnection === "undefined") throw new Error("missing");
+          const pc = new RTCPeerConnection();
+          pc.close();
+          return "available";
+        });
+
+        await probe("MediaRecorder (voice notes)", async () => {
+          if (typeof MediaRecorder === "undefined") throw new Error("missing");
+          return "available";
+        });
+
+        await probe("ResizeObserver", async () => {
+          if (typeof ResizeObserver === "undefined") throw new Error("missing");
+          const observer = new ResizeObserver(() => {});
+          observer.observe(document.body);
+          observer.disconnect();
+          return "available";
+        });
+
+        await probe("IntersectionObserver", async () => {
+          if (typeof IntersectionObserver === "undefined") throw new Error("missing");
+          return "available";
+        });
+
+        await probe("navigator.onLine + visibilityState", async () =>
+          "online=" + navigator.onLine + " visibility=" + document.visibilityState);
+
+        await probe("Intl.RelativeTimeFormat", async () => {
+          const format = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
+          return format.format(-1, "minute");
+        });
+
+        await probe("modern language builtins", async () => {
+          const value = [1, 2, 3].at(-1);
+          const hasOwn = Object.hasOwn({ a: 1 }, "a");
+          const replaced = "a-b".replaceAll("-", "_");
+          if (value !== 3 || !hasOwn || replaced !== "a_b") throw new Error("missing builtin");
+          return "at/hasOwn/replaceAll";
+        });
+
+        await probe("CSS: dvh", async () => (CSS.supports("height", "100dvh") ? "supported" : "no"));
+        await probe("CSS: aspect-ratio", async () => (CSS.supports("aspect-ratio", "1 / 1") ? "supported" : "no"));
+        await probe("CSS: position sticky", async () => (CSS.supports("position", "sticky") ? "supported" : "no"));
+        await probe("CSS: :has()", async () => (CSS.supports("selector(:has(*))") ? "supported" : "no"));
+        await probe("CSS: backdrop-filter", async () =>
+          CSS.supports("backdrop-filter", "blur(4px)") || CSS.supports("-webkit-backdrop-filter", "blur(4px)") ? "supported" : "no");
+        await probe("CSS: safe-area env()", async () =>
+          CSS.supports("padding-top", "env(safe-area-inset-top)") ? "supported" : "no");
+
+        const report = {
+          userAgent: navigator.userAgent,
+          platform: navigator.platform,
+          secureContext: window.isSecureContext,
+          crossOriginIsolated: window.crossOriginIsolated,
+          devicePixelRatio: window.devicePixelRatio,
+          viewport: { width: window.innerWidth, height: window.innerHeight },
+          results,
+          passed: results.filter((r) => r.ok).length,
+          failed: results.filter((r) => !r.ok).length,
+          finishedAt: new Date().toISOString(),
+        };
+        document.getElementById("out").textContent = JSON.stringify(report, null, 2);
+        document.getElementById("out").className = report.failed === 0 ? "ok" : "fail";
+        document.title = "DONE " + report.failed;
+        try {
+          await fetch("/report", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(report),
+          });
+        } catch (error) {
+          // ignore
+        }
+      })();
+    </script>
+  </body>
+</html>

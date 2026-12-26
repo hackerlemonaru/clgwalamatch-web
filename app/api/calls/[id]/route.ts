@@ -28,7 +28,7 @@ export async function GET(
       { status: 401 },
     );
   }
-  if (!checkLimit("poll", userId)) {
+  if (!(await checkLimit("poll", userId))) {
     return NextResponse.json(
       { ok: false, code: "RATE_LIMITED", message: WARM_COPY.RATE_LIMITED },
       { status: 429 },
@@ -87,7 +87,7 @@ export async function POST(
 
   // Every other mutating endpoint is bucketed; answering was not, so a script
   // could hammer accept/end at will. 40/hour is far above any real thumb.
-  if (!checkLimit("call", userId)) {
+  if (!(await checkLimit("call", userId))) {
     return NextResponse.json(
       { ok: false, code: "RATE_LIMITED", message: WARM_COPY.RATE_LIMITED },
       { status: 429, headers: { "Cache-Control": "no-store" } },

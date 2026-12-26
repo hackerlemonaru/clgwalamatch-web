@@ -1,15 +1,28 @@
 "use server";
 
-import { and, eq, or } from "drizzle-orm";
+import { and, asc, eq, inArray, or } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { requireVerifiedUserId } from "@/lib/auth/guard";
 import { fail, ok, type ActionResult } from "@/lib/contracts/result";
 import { getDb } from "@/lib/db";
 import { blocks, likes, matches, passes, reports, users } from "@/lib/db/schema";
-import { claimIdempotencyKey, releaseIdempotencyKey } from "@/lib/idempotency";
+import { payloadHash } from "@/lib/chatmesh/contracts";
+import { enqueueMatchMediaDeletion, ensureConversation } from "@/lib/chatmesh/core/chat";
+import {
+  claimIdempotencyKey,
+  completeIdempotencyKey,
+  releaseIdempotencyKey,
+} from "@/lib/idempotency";
+import { processDeletionJobs } from "@/lib/media/cleanup";
 import { logger, newRequestId } from "@/lib/observability/logger";
 import { checkLimit } from "@/lib/ratelimit";
+import {
+  meshAppRoutingEnabled,
+  provisionConversation,
+  syncBlockPair,
+  withConversationAdminTransaction,
+} from "@/lib/chatmesh/dbmesh/app-router";
 
 import { discoverBatch, loadViewer, type DiscoveryPage } from "@/lib/matching/discovery";
 
@@ -66,50 +79,60 @@ export async function likeUser(input: {
   if (!parsed.success) return fail("VALIDATION_FAILED");
   const { targetId } = parsed.data;
   if (targetId === userId) return fail("VALIDATION_FAILED");
-  if (!checkLimit("like", userId)) return fail("RATE_LIMITED");
+  if (!(await checkLimit("like", userId))) return fail("RATE_LIMITED");
 
   const db = getDb();
-
-  const [target] = await db
-    .select({ id: users.id, deletedAt: users.deletedAt })
-    .from(users)
-    .where(eq(users.id, targetId))
-    .limit(1);
-  if (!target || target.deletedAt) return fail("NOT_FOUND");
-
-  const [blocked] = await db
-    .select({ blocker: blocks.blocker })
-    .from(blocks)
-    .where(
-      or(
-        and(eq(blocks.blocker, userId), eq(blocks.blocked, targetId)),
-        and(eq(blocks.blocker, targetId), eq(blocks.blocked, userId)),
-      ),
-    )
-    .limit(1);
-  if (blocked) return fail("SAFETY_BLOCKED");
-
-  const claimed = await claimIdempotencyKey(db, {
-    userId,
-    key: parsed.data.idempotencyKey,
-    scope: "like",
-  });
-  if (!claimed) {
-    const [existing] = await db
-      .select({ id: matches.id })
-      .from(matches)
-      .where(
-        or(
-          and(eq(matches.userA, userId), eq(matches.userB, targetId)),
-          and(eq(matches.userA, targetId), eq(matches.userB, userId)),
-        ),
-      )
-      .limit(1);
-    return ok({ matched: Boolean(existing), matchId: existing?.id ?? null });
-  }
+  const hash = payloadHash({ targetId, note: parsed.data.note ?? null });
 
   try {
-    const result = await db.transaction(async (tx) => {
+    const outcome = await db.transaction(async (tx) => {
+      // Lock both people in a stable order so like/pass/block never interleave.
+      const [a, b] = orderedPair(userId, targetId);
+      await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(inArray(users.id, [a, b]))
+        .orderBy(asc(users.id))
+        .for("update");
+
+      const [target] = await tx
+        .select({
+          id: users.id,
+          deletedAt: users.deletedAt,
+          accountStatus: users.accountStatus,
+        })
+        .from(users)
+        .where(eq(users.id, targetId))
+        .limit(1);
+      if (!target || target.deletedAt || target.accountStatus !== "active") {
+        return { kind: "not_found" as const };
+      }
+
+      const [blocked] = await tx
+        .select({ blocker: blocks.blocker })
+        .from(blocks)
+        .where(
+          or(
+            and(eq(blocks.blocker, userId), eq(blocks.blocked, targetId)),
+            and(eq(blocks.blocker, targetId), eq(blocks.blocked, userId)),
+          ),
+        )
+        .limit(1);
+      if (blocked) return { kind: "blocked" as const };
+
+      const claim = await claimIdempotencyKey(tx, {
+        userId,
+        key: parsed.data.idempotencyKey,
+        scope: "like",
+        scopeId: targetId,
+        hash,
+      });
+      if (claim.status === "duplicate") {
+        return { kind: "ok" as const, value: claim.response as LikeResult };
+      }
+      if (claim.status === "conflict") return { kind: "conflict" as const };
+      if (claim.status === "in_progress") return { kind: "in_progress" as const };
+
       await tx
         .insert(likes)
         .values({
@@ -125,36 +148,70 @@ export async function likeUser(input: {
         .where(and(eq(likes.fromUser, targetId), eq(likes.toUser, userId)))
         .limit(1);
 
-      if (!reciprocal) return { matched: false, matchId: null };
+      let value: LikeResult = { matched: false, matchId: null };
 
-      const [a, b] = orderedPair(userId, targetId);
-      const [created] = await tx
-        .insert(matches)
-        .values({ userA: a, userB: b })
-        .onConflictDoNothing()
-        .returning({ id: matches.id });
+      if (reciprocal) {
+        const [created] = await tx
+          .insert(matches)
+          .values({ userA: a, userB: b })
+          .onConflictDoNothing()
+          .returning({ id: matches.id });
 
-      if (created) return { matched: true, matchId: created.id };
+        if (created) {
+          if (!meshAppRoutingEnabled()) {
+            await ensureConversation(tx, { matchId: created.id, userA: a, userB: b });
+          }
+          value = { matched: true, matchId: created.id };
+        } else {
+          const [existing] = await tx
+            .select({ id: matches.id })
+            .from(matches)
+            .where(and(eq(matches.userA, a), eq(matches.userB, b)))
+            .limit(1);
+          value = { matched: true, matchId: existing?.id ?? null };
+        }
+      }
 
-      const [existing] = await tx
-        .select({ id: matches.id })
-        .from(matches)
-        .where(and(eq(matches.userA, a), eq(matches.userB, b)))
-        .limit(1);
-
-      return { matched: true, matchId: existing?.id ?? null };
+      await completeIdempotencyKey(tx, {
+        userId,
+        key: parsed.data.idempotencyKey,
+        response: value,
+      });
+      return { kind: "ok" as const, value };
     });
 
-    logger.info("like_created", { requestId, userId, targetId, matched: result.matched });
+    if (outcome.kind === "not_found") return fail("NOT_FOUND");
+    if (outcome.kind === "blocked") return fail("SAFETY_BLOCKED");
+    if (outcome.kind === "conflict") {
+      return fail("CONFLICT", "That like was retried with different details.");
+    }
+    if (outcome.kind === "in_progress") {
+      return fail("CONFLICT", "That like is still being saved. Try again in a second.");
+    }
+
+    logger.info("like_created", {
+      requestId,
+      userId,
+      targetId,
+      matched: outcome.value.matched,
+    });
     // Deliberately no revalidatePath("/discover"): the deck already advanced
-    // optimistically, and re-rendering the whole page on every like is a
-    // round trip the phone should not pay for (or fail on).
-    if (result.matched) {
+    // optimistically. Only a new match touches the chat list.
+    if (outcome.value.matched && outcome.value.matchId && meshAppRoutingEnabled()) {
+      try {
+        await provisionConversation(outcome.value.matchId);
+      } catch (error) {
+        logger.error("match_partition_provision_failed", {
+          matchId: outcome.value.matchId,
+          error: String(error),
+        });
+      }
+    }
+    if (outcome.value.matched) {
       revalidatePath("/chat");
     }
-    return ok(result);
+    return ok(outcome.value);
   } catch (error) {
-    await releaseIdempotencyKey(db, { userId, key: parsed.data.idempotencyKey });
     logger.error("like_failed", { requestId, userId, error: String(error) });
     return fail("INTERNAL");
   }
@@ -175,22 +232,45 @@ export async function passUser(input: {
     .safeParse(input);
   if (!parsed.success) return fail("VALIDATION_FAILED");
   if (parsed.data.targetId === userId) return fail("VALIDATION_FAILED");
-  if (!checkLimit("pass", userId)) return fail("RATE_LIMITED");
+  if (!(await checkLimit("pass", userId))) return fail("RATE_LIMITED");
 
   const db = getDb();
-  const claimed = await claimIdempotencyKey(db, {
-    userId,
-    key: parsed.data.idempotencyKey,
-    scope: "pass",
-  });
-  if (!claimed) return ok(null);
+  const hash = payloadHash({ targetId: parsed.data.targetId });
 
-  await db
-    .insert(passes)
-    .values({ fromUser: userId, toUser: parsed.data.targetId })
-    .onConflictDoNothing();
+  try {
+    const outcome = await db.transaction(async (tx) => {
+      const claim = await claimIdempotencyKey(tx, {
+        userId,
+        key: parsed.data.idempotencyKey,
+        scope: "pass",
+        scopeId: parsed.data.targetId,
+        hash,
+      });
+      if (claim.status === "conflict") return "conflict" as const;
+      if (claim.status === "in_progress") return "in_progress" as const;
+      if (claim.status === "duplicate") return "ok" as const;
 
-  return ok(null);
+      await tx
+        .insert(passes)
+        .values({ fromUser: userId, toUser: parsed.data.targetId })
+        .onConflictDoNothing();
+      await completeIdempotencyKey(tx, {
+        userId,
+        key: parsed.data.idempotencyKey,
+        response: null,
+      });
+      return "ok" as const;
+    });
+    if (outcome === "conflict") return fail("CONFLICT");
+    if (outcome === "in_progress") return fail("CONFLICT");
+    return ok(null);
+  } catch (error) {
+    await releaseIdempotencyKey(db, { userId, key: parsed.data.idempotencyKey }).catch(
+      () => undefined,
+    );
+    logger.error("pass_failed", { userId, error: String(error) });
+    return fail("INTERNAL");
+  }
 }
 
 /** Block is one row, but it revokes every surface at once. */
@@ -210,8 +290,18 @@ export async function blockUser(input: {
 
   const db = getDb();
   const [a, b] = orderedPair(userId, targetId);
+  const mesh = meshAppRoutingEnabled();
+  let meshMatchId: string | null = null;
 
   await db.transaction(async (tx) => {
+    // Same lock order as like/pass: both people first, sorted by id.
+    await tx
+      .select({ id: users.id })
+      .from(users)
+      .where(inArray(users.id, [a, b]))
+      .orderBy(asc(users.id))
+      .for("update");
+
     await tx
       .insert(blocks)
       .values({ blocker: userId, blocked: targetId })
@@ -224,10 +314,64 @@ export async function blockUser(input: {
           and(eq(likes.fromUser, targetId), eq(likes.toUser, userId)),
         ),
       );
-    await tx.delete(matches).where(and(eq(matches.userA, a), eq(matches.userB, b)));
+
+    const [existing] = await tx
+      .select({ id: matches.id })
+      .from(matches)
+      .where(and(eq(matches.userA, a), eq(matches.userB, b)))
+      .limit(1);
+    if (existing) {
+      await tx
+        .select({ id: matches.id })
+        .from(matches)
+        .where(eq(matches.id, existing.id))
+        .for("update");
+      if (mesh) {
+        meshMatchId = existing.id;
+      } else {
+        await enqueueMatchMediaDeletion(tx, {
+          matchId: existing.id,
+          actorId: userId,
+          reason: "block",
+        });
+        await tx.delete(matches).where(eq(matches.id, existing.id));
+      }
+    }
   });
 
+  if (mesh) {
+    if (meshMatchId) {
+      const matchId = meshMatchId;
+      try {
+        await withConversationAdminTransaction(matchId, async (tx) => {
+          await tx
+            .insert(blocks)
+            .values({ blocker: userId, blocked: targetId })
+            .onConflictDoNothing();
+          await enqueueMatchMediaDeletion(tx, {
+            matchId,
+            actorId: userId,
+            reason: "block",
+          });
+          await tx.delete(matches).where(eq(matches.id, matchId));
+        });
+      } catch (error) {
+        logger.error("block_partition_delete_failed", {
+          userId,
+          matchId: meshMatchId,
+          error: String(error),
+        });
+        // Durable retry: global block is already authoritative; propagate the
+        // partition block and conversation cleanup when the node returns.
+        await syncBlockPair(userId, targetId, true, [matchId]).catch(() => undefined);
+      }
+    } else {
+      await syncBlockPair(userId, targetId, true).catch(() => undefined);
+    }
+  }
+
   logger.info("user_blocked", { userId, targetId });
+  void processDeletionJobs(10).catch(() => undefined);
   revalidatePath("/discover");
   revalidatePath("/chat");
   revalidatePath("/settings");
@@ -246,6 +390,9 @@ export async function unblockUser(input: {
   await getDb()
     .delete(blocks)
     .where(and(eq(blocks.blocker, userId), eq(blocks.blocked, parsed.data.targetId)));
+  if (meshAppRoutingEnabled()) {
+    await syncBlockPair(userId, parsed.data.targetId, false).catch(() => undefined);
+  }
 
   revalidatePath("/settings");
   return ok(null);
@@ -271,7 +418,7 @@ export async function reportUser(input: {
     .safeParse(input);
   if (!parsed.success) return fail("VALIDATION_FAILED");
   if (parsed.data.targetId === userId) return fail("VALIDATION_FAILED");
-  if (!checkLimit("report", userId)) return fail("RATE_LIMITED");
+  if (!(await checkLimit("report", userId))) return fail("RATE_LIMITED");
 
   await getDb()
     .insert(reports)

@@ -8,6 +8,7 @@ coverage/
 .env
 .env.*
 !.env.example
+.secrets/
 # local credentials / paste-ready env for the host; never committed
 .vercel-token
 vercel-env.txt
@@ -32,3 +33,9 @@ screenshots/
 /android/local.properties
 *.jks
 *.keystore
+
+# ComputeMesh Android build
+computemesh/android/local.properties
+computemesh/android/**/build/
+computemesh/android/.gradle/
+computemesh/android/app/build/

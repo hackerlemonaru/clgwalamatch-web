@@ -1,0 +1,38 @@
+[Unit]
+Description=ChatMesh NOVA telemetry node agent
+After=network-online.target chatmesh-api.service chatmesh-gateway.service
+Wants=network-online.target chatmesh-api.service chatmesh-gateway.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=chatmesh
+Group=chatmesh
+# Control-plane telemetry is latency-sensitive and tiny; keep it out of the
+# background reclaim slice.
+Slice=novachatmesh-critical.slice
+EnvironmentFile=/etc/chatmesh/chatmesh.env
+Environment=NODE_ENV=production
+WorkingDirectory=/var/lib/chatmesh
+ExecStart=/usr/bin/node /opt/chatmesh/bin/nova-node-agent.mjs
+Restart=always
+RestartSec=5
+MemoryHigh=64M
+MemoryMax=128M
+MemorySwapMax=64M
+CPUWeight=100
+IOWeight=100
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadOnlyPaths=/run/chatmesh /run/nova-memory
+TasksMax=32
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -2,8 +2,13 @@ import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { APIError, createEmailVerificationToken } from "better-auth/api";
 import { nextCookies } from "better-auth/next-js";
+import { oneTimeToken } from "better-auth/plugins/one-time-token";
 import { evaluateDob } from "@/lib/auth/age";
 import { sendAccountVerificationEmail } from "@/lib/auth/email-verification";
+import {
+  sendPasswordChangedEmail,
+  sendPasswordResetEmail,
+} from "@/lib/auth/password-reset-email";
 import { getDb } from "@/lib/db";
 import { accounts, sessions, users, verifications } from "@/lib/db/schema";
 import { appOrigin, env, googleAuthEnabled } from "@/lib/env";
@@ -87,7 +92,8 @@ function buildAuth() {
         "/sign-in/email": { window: 60, max: 10 },
         "/sign-up/email": { window: 3600, max: 5 },
         "/sign-in/social": { window: 60, max: 20 },
-        "/forget-password": { window: 3600, max: 5 },
+        "/request-password-reset": { window: 3600, max: 5 },
+        "/reset-password": { window: 900, max: 10 },
       },
     },
     emailAndPassword: {
@@ -100,6 +106,17 @@ function buildAuth() {
        * Google accounts arrive verified by Google and are not affected.
        */
       requireEmailVerification: true,
+      /**
+       * Forgot-password mail and the "your password changed" security notice.
+       * The reset link works for 1 hour and can be used once.
+       */
+      resetPasswordTokenExpiresIn: 60 * 60,
+      sendResetPassword: async ({ user, url }) => {
+        await sendPasswordResetEmail({ user, url });
+      },
+      onPasswordReset: async ({ user }) => {
+        await sendPasswordChangedEmail({ user });
+      },
       /**
        * A repeat signup for an account that never confirmed its email sends a
        * fresh confirmation link. Verified accounts get nothing (and the
@@ -288,7 +305,16 @@ function buildAuth() {
         },
       },
     },
-    plugins: [nextCookies()],
+    plugins: [
+      /**
+       * One-time sign-in tokens move a Google session from the Custom Tab
+       * (where OAuth has to run) into the app WebView: /app-handoff creates
+       * the token, /app-auth verifies it inside the WebView cookie jar.
+       * Hashed at rest, valid for 10 minutes, single use.
+       */
+      oneTimeToken({ expiresIn: 10, storeToken: "hashed" }),
+      nextCookies(),
+    ],
   });
 }
 

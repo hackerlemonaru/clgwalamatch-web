@@ -92,6 +92,14 @@ export function SigninForm({
           label="Password"
           autoComplete="current-password"
         />
+        <div className="-mt-1 flex justify-end">
+          <Link
+            href="/forgot-password"
+            className="text-muted hover:text-ink text-xs underline underline-offset-2"
+          >
+            Forgot password?
+          </Link>
+        </div>
 
         {error ? (
           <p

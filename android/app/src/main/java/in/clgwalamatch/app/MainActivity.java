@@ -4,10 +4,13 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
@@ -24,31 +27,40 @@ import android.widget.FrameLayout;
 import androidx.browser.customtabs.CustomTabsIntent;
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * The Android shell.
  *
  * A WebView with exactly the bridges a Next.js app needs to feel native:
- * geolocation (the sign-in safety beacon), a file chooser (photo upload), a
- * microphone (voice notes), pull-to-refresh and OAuth-friendly cookies.
- * Everything the product does lives on the server, so a web deploy updates
- * every installed app with no store review — see android/README.md.
+ * geolocation (city discovery + the sign-in safety beacon), a file chooser
+ * (photo upload), microphone + camera (voice notes and calls), pull-to-refresh
+ * and OAuth-friendly cookies. Everything the product does lives on the server,
+ * so a web deploy updates every installed app with no store review.
  *
  * Google sign-in does not run in this WebView. Google's OAuth endpoint answers
  * `disallowed_useragent` to any embedded WebView, and its policy forbids it
- * outright, so accounts.google.* is handed to a Chrome Custom Tab and the
- * callback comes back to us over an https App Link (see
- * app/api/assetlinks/route.ts). Email and password stay in the WebView.
+ * outright. The Chrome Custom Tab runs the whole OAuth exchange (state cookie,
+ * Google consent, callback, session cookie), lands on /app-handoff, and that
+ * page sends a single-use one-time token back over clgwalamatch://auth. This
+ * activity turns that deep link into /app-auth in the WebView, which swaps the
+ * token for a session cookie in the WebView's own cookie jar. Email and
+ * password stay in the WebView.
  *
  * Deliberately absent: native network code, analytics SDKs, background
  * services, and any location listener. The only way location can be read is the
- * page's own getCurrentPosition, after the in-app rationale sheet and the
- * Android prompt. There is no continuous tracking in this app.
+ * Android permission the user grants plus the page's own getCurrentPosition.
+ * There is no continuous tracking in this app.
  */
 public class MainActivity extends Activity {
 
     private static final int FILE_CHOOSER_REQUEST = 1001;
     private static final int LOCATION_PERMISSION_REQUEST = 1002;
-    private static final int AUDIO_PERMISSION_REQUEST = 1003;
+    private static final int MEDIA_PERMISSION_REQUEST = 1003;
+    private static final int STARTUP_PERMISSION_REQUEST = 1004;
+    private static final String PREFS = "cwm_shell";
+    private static final String PREF_PERMISSIONS_ASKED = "permissions_asked_v1";
 
     private String startUrl;
     private WebView webView;
@@ -106,7 +118,21 @@ public class MainActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
+                String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
                 String host = uri.getHost() == null ? "" : uri.getHost();
+                String path = uri.getPath() == null ? "" : uri.getPath();
+
+                // Our own deep link is handled by the intent filter; never load
+                // it in the WebView.
+                if ("clgwalamatch".equals(scheme)) return true;
+
+                // Google sign-in started from the app: the whole start has to
+                // happen in the Custom Tab so Chrome owns the state cookie and
+                // the callback, then /app-handoff returns the token here.
+                if (isOurHost(host) && path.startsWith("/api/app/google-start")) {
+                    openInCustomTab(uri);
+                    return true;
+                }
 
                 // Never let Google see a WebView: it answers `disallowed_useragent`
                 // and its OAuth policy forbids embedded user-agents outright.
@@ -150,22 +176,39 @@ public class MainActivity extends Activity {
                         LOCATION_PERMISSION_REQUEST);
             }
 
+            /**
+             * Microphone (voice notes, calls) and camera (video calls). Android
+             * needs the runtime permission before the WebView can be granted
+             * the capture resource.
+             */
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
                 boolean wantsAudio = false;
+                boolean wantsVideo = false;
                 for (String resource : request.getResources()) {
                     if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)) wantsAudio = true;
+                    if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)) wantsVideo = true;
                 }
-                if (!wantsAudio) {
+                if (!wantsAudio && !wantsVideo) {
                     request.deny();
                     return;
                 }
-                if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
-                    request.grant(new String[] {PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+
+                List<String> missing = new ArrayList<>();
+                if (wantsAudio && !hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                    missing.add(Manifest.permission.RECORD_AUDIO);
+                }
+                if (wantsVideo && !hasPermission(Manifest.permission.CAMERA)) {
+                    missing.add(Manifest.permission.CAMERA);
+                }
+
+                if (missing.isEmpty()) {
+                    grantMedia(request);
                     return;
                 }
+                if (pendingPermissionRequest != null) pendingPermissionRequest.deny();
                 pendingPermissionRequest = request;
-                requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, AUDIO_PERMISSION_REQUEST);
+                requestPermissions(missing.toArray(new String[0]), MEDIA_PERMISSION_REQUEST);
             }
 
             @Override
@@ -185,9 +228,19 @@ public class MainActivity extends Activity {
 
         refreshLayout.setOnRefreshListener(() -> webView.reload());
 
-        webView.loadUrl(startUrl);
-        // A launch from an App Link (the OAuth callback) has a URL to open.
-        handleViewIntent(getIntent());
+        // A cold start from clgwalamatch://auth goes straight to /app-auth.
+        String deepLink = authCompleteUrl(getIntent());
+        if (deepLink != null) {
+            webView.loadUrl(deepLink);
+        } else {
+            webView.loadUrl(startUrl);
+            // A launch from an https App Link (OAuth callback) has a URL to open.
+            handleViewIntent(getIntent());
+        }
+
+        // Ask for the app's required permissions once on first launch
+        // (location, microphone, camera, notifications on Android 13+).
+        requestStartupPermissionsOnce();
     }
 
     /** docs: accounts.google.com, and the ccTLD spellings like accounts.google.co.in. */
@@ -209,7 +262,8 @@ public class MainActivity extends Activity {
 
     /**
      * The browser gets a real, user-verifiable chrome:// tab with the user's own
-     * Google session. Verified App Links bring the callback back here.
+     * Google session. The handoff page sends the session back over our deep
+     * link.
      */
     private void openInCustomTab(Uri uri) {
         try {
@@ -227,9 +281,31 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * `/api/auth/callback/google` arriving from the Custom Tab. Loading it here
-     * means the session cookie is written into this WebView's cookie store, so
-     * the app is signed in when the shell comes back to the front.
+     * Turns clgwalamatch://auth?token=…&next=… into the WebView URL that
+     * exchanges the one-time token for a session cookie inside the app.
+     */
+    private String authCompleteUrl(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return null;
+        Uri data = intent.getData();
+        if (data == null) return null;
+        String scheme = data.getScheme() == null ? "" : data.getScheme().toLowerCase();
+        String host = data.getHost() == null ? "" : data.getHost().toLowerCase();
+        if (!"clgwalamatch".equals(scheme) || !"auth".equals(host)) return null;
+        String token = data.getQueryParameter("token");
+        if (token == null || token.isEmpty()) return null;
+        String next = data.getQueryParameter("next");
+        if (next == null || !next.startsWith("/") || next.startsWith("//")) {
+            next = "/discover";
+        }
+        String base = startUrl.endsWith("/")
+                ? startUrl.substring(0, startUrl.length() - 1)
+                : startUrl;
+        return base + "/app-auth?token=" + Uri.encode(token) + "&next=" + Uri.encode(next);
+    }
+
+    /**
+     * `/api/auth/callback/google` or another verified https App Link arriving
+     * while the app is running. Loading it here keeps the app on our domain.
      */
     private void handleViewIntent(Intent intent) {
         if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
@@ -244,11 +320,63 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        if (webView == null) return;
+        String deepLink = authCompleteUrl(intent);
+        if (deepLink != null) {
+            webView.loadUrl(deepLink);
+            return;
+        }
         handleViewIntent(intent);
     }
 
     private boolean hasPermission(String permission) {
         return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void grantMedia(PermissionRequest request) {
+        List<String> grant = new ArrayList<>();
+        for (String resource : request.getResources()) {
+            if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)
+                    && hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                grant.add(resource);
+            }
+            if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)
+                    && hasPermission(Manifest.permission.CAMERA)) {
+                grant.add(resource);
+            }
+        }
+        if (grant.isEmpty()) request.deny();
+        else request.grant(grant.toArray(new String[0]));
+    }
+
+    /**
+     * One prompt round for everything the product uses: location (city
+     * discovery), microphone (voice notes/calls), camera (video calls) and
+     * notifications on Android 13+. Asked once on first launch; denied
+     * permissions are asked again only when a feature needs them.
+     */
+    private void requestStartupPermissionsOnce() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (prefs.getBoolean(PREF_PERMISSIONS_ASKED, false)) return;
+        prefs.edit().putBoolean(PREF_PERMISSIONS_ASKED, true).apply();
+
+        List<String> wanted = new ArrayList<>();
+        if (!hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)) {
+            wanted.add(Manifest.permission.ACCESS_FINE_LOCATION);
+            wanted.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+        }
+        if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            wanted.add(Manifest.permission.RECORD_AUDIO);
+        }
+        if (!hasPermission(Manifest.permission.CAMERA)) {
+            wanted.add(Manifest.permission.CAMERA);
+        }
+        if (Build.VERSION.SDK_INT >= 33
+                && !hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
+            wanted.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
+        if (wanted.isEmpty()) return;
+        requestPermissions(wanted.toArray(new String[0]), STARTUP_PERMISSION_REQUEST);
     }
 
     @Override
@@ -263,14 +391,8 @@ public class MainActivity extends Activity {
             pendingGeoOrigin = null;
         }
 
-        if (requestCode == AUDIO_PERMISSION_REQUEST && pendingPermissionRequest != null) {
-            boolean granted = results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED;
-            if (granted) {
-                pendingPermissionRequest.grant(
-                        new String[] {PermissionRequest.RESOURCE_AUDIO_CAPTURE});
-            } else {
-                pendingPermissionRequest.deny();
-            }
+        if (requestCode == MEDIA_PERMISSION_REQUEST && pendingPermissionRequest != null) {
+            grantMedia(pendingPermissionRequest);
             pendingPermissionRequest = null;
         }
     }
@@ -297,6 +419,14 @@ public class MainActivity extends Activity {
             return;
         }
         super.onBackPressed();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (webView != null) {
+            CookieManager.getInstance().flush();
+        }
     }
 
     @Override

@@ -2,14 +2,24 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- The sign-in safety beacon: one fix, at sign-in, only after the in-app
-         rationale sheet and the system prompt. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Location: city discovery and the sign-in safety beacon. The shell asks
+         once on first launch; the page can also ask when it needs a fix. -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-    <!-- Voice notes in chat. -->
+    <!-- Voice notes and calls. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Video calls. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Android 13+ runtime permission for call/chat alerts. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- navigator.vibrate() inside the WebView is dropped without this. -->
     <uses-permission android:name="android.permission.VIBRATE" />
+
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
 
     <application
         android:allowBackup="false"
@@ -31,10 +41,24 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
             <!--
-                The OAuth callback returning from the Custom Tab. Verified against
-                /.well-known/assetlinks.json (app/api/assetlinks/route.ts), which
-                needs ANDROID_SHA256_FINGERPRINTS set in the deployment; while the
-                link is unverified the callback simply stays in the browser.
+                Google sign-in returns from the Chrome Custom Tab over our own
+                deep link. The Custom Tab finishes OAuth, creates a one-time
+                token at /app-handoff, then opens clgwalamatch://auth?token=…
+                which MainActivity loads as /app-auth in the WebView (that sets
+                the session cookie in the WebView cookie jar).
+            -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="clgwalamatch"
+                    android:host="auth" />
+            </intent-filter>
+            <!--
+                Verified https App Links on our production domains. They stay
+                for links opened from other apps; assetlinks.json is served by
+                app/api/assetlinks/route.ts and needs ANDROID_SHA256_FINGERPRINTS.
             -->
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />

@@ -53,7 +53,7 @@ jobs:
         env:
           # The shell loads this URL. Override the repo variable to point a build
           # at a preview deployment instead of production.
-          APP_URL: ${{ inputs.app_url || vars.APP_URL || 'https://clgwalamatch.in' }}
+          APP_URL: ${{ inputs.app_url || vars.APP_URL || 'https://www.clgwalamatch.in' }}
           ANDROID_VERSION_CODE: ${{ github.run_number }}
           ANDROID_VERSION_NAME: "1.0.${{ github.run_number }}"
         run: gradle --no-daemon assembleDebug

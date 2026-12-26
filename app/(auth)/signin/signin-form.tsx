@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { GoogleButton } from "@/components/app/google-button";
+import { VerifyEmailWait } from "@/components/app/verify-email-wait";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { authClient } from "@/lib/auth/client";
@@ -19,21 +20,34 @@ export function SigninForm({
   const router = useRouter();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** Set when Better Auth answers that the email still has to be confirmed. */
+  const [verification, setVerification] = useState<{
+    email: string;
+    password: string;
+  } | null>(null);
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(null);
     const form = new FormData(event.currentTarget);
+    const email = String(form.get("email") ?? "").trim();
+    const password = String(form.get("password") ?? "");
     setPending(true);
 
     const { error: authError } = await authClient.signIn.email({
-      email: String(form.get("email") ?? "").trim(),
-      password: String(form.get("password") ?? ""),
+      email,
+      password,
     });
 
     if (authError) {
       setPending(false);
       const code = String(authError.code ?? "");
+      // Better Auth also mails a fresh confirmation link on this attempt
+      // (sendOnSignIn). The waiting screen lets the student resend or wait.
+      if (code === "EMAIL_NOT_VERIFIED") {
+        setVerification({ email, password });
+        return;
+      }
       setError(
         isErrorCode(code)
           ? WARM_COPY[code]
@@ -44,6 +58,16 @@ export function SigninForm({
 
     router.replace(next);
     router.refresh();
+  }
+
+  if (verification) {
+    return (
+      <VerifyEmailWait
+        email={verification.email}
+        password={verification.password}
+        next={next}
+      />
+    );
   }
 
   return (

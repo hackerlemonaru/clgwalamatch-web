@@ -12,6 +12,10 @@ const serverSchema = z.object({
   GOOGLE_CLIENT_ID: z.string().min(1).optional(),
   GOOGLE_CLIENT_SECRET: z.string().min(1).optional(),
 
+  /** Transactional email (signup confirmation links). Sent through Resend. */
+  RESEND_API_KEY: z.string().min(1).optional(),
+  EMAIL_FROM: z.string().min(1).optional(),
+
   /**
    * Calls. LIVEKIT_* is the first project, _2 the spare, _3 a third if one is
    * ever added. Every complete triple is a provider; the app probes them in

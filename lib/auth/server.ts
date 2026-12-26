@@ -1,11 +1,12 @@
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
-import { APIError } from "better-auth/api";
+import { APIError, createEmailVerificationToken } from "better-auth/api";
 import { nextCookies } from "better-auth/next-js";
 import { evaluateDob } from "@/lib/auth/age";
+import { sendAccountVerificationEmail } from "@/lib/auth/email-verification";
 import { getDb } from "@/lib/db";
 import { accounts, sessions, users, verifications } from "@/lib/db/schema";
-import { env, googleAuthEnabled } from "@/lib/env";
+import { appOrigin, env, googleAuthEnabled } from "@/lib/env";
 import { recordLoginEvent } from "@/lib/safety/login-events";
 
 const globalForAuth = globalThis as unknown as { __cwmAuth?: Auth };
@@ -94,7 +95,44 @@ function buildAuth() {
       minPasswordLength: 8,
       maxPasswordLength: 128,
       autoSignIn: true,
-      requireEmailVerification: false,
+      /**
+       * A password signup has to confirm its email before a session exists.
+       * Google accounts arrive verified by Google and are not affected.
+       */
+      requireEmailVerification: true,
+      /**
+       * A repeat signup for an account that never confirmed its email sends a
+       * fresh confirmation link. Verified accounts get nothing (and the
+       * response is generic either way, so this reveals nothing).
+       */
+      onExistingUserSignUp: async ({ user }) => {
+        if (user.emailVerified) return;
+        const e = env();
+        if (!e.BETTER_AUTH_SECRET) return;
+        const token = await createEmailVerificationToken(
+          e.BETTER_AUTH_SECRET,
+          user.email,
+          undefined,
+          60 * 60,
+          { userId: user.id },
+        );
+        const url = `${appOrigin()}/api/auth/verify-email?token=${encodeURIComponent(token)}&callbackURL=${encodeURIComponent("/email-verified")}`;
+        await sendAccountVerificationEmail({ user, url });
+      },
+    },
+    /**
+     * Each password signup gets one confirmation link (valid for 1 hour).
+     * Opening it verifies the address and signs that browser in; the waiting
+     * screen in the app notices and signs the app in too.
+     */
+    emailVerification: {
+      sendOnSignUp: true,
+      sendOnSignIn: true,
+      autoSignInAfterVerification: true,
+      expiresIn: 60 * 60,
+      sendVerificationEmail: async ({ user, url }) => {
+        await sendAccountVerificationEmail({ user, url });
+      },
     },
     socialProviders: googleAuthEnabled()
       ? {

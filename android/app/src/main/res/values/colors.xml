@@ -3,4 +3,7 @@
     <!-- Same value as the canvas token in app/globals.css. Two hyphens in a row
          are illegal inside an XML comment, which is what broke this build. -->
     <color name="canvas">#121212</color>
+    <!-- Corner colour of the brand orbit artwork; keeps the adaptive icon
+         background seamless behind the foreground layer. -->
+    <color name="icon_background">#191b1f</color>
 </resources>
